@@ -46,7 +46,7 @@ impl Files {
     /// `..` are rejected; symlinks are followed only if they stay inside the root.
     // The error is the HTTP response to send, as is usual with axum.
     #[allow(clippy::result_large_err)]
-    fn resolve(&self, rel: &str, must_exist: bool) -> Result<PathBuf, Response> {
+    pub(crate) fn resolve(&self, rel: &str, must_exist: bool) -> Result<PathBuf, Response> {
         let bad = || err(StatusCode::BAD_REQUEST, "invalid path");
         let mut p = self.root.clone();
         for c in Path::new(rel).components() {

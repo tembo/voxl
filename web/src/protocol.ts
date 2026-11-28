@@ -25,6 +25,7 @@ export const Bin = {
 export type Stripe = [y: number, h: number];
 
 export interface FilesConfig {
+	drop?: boolean;
 	upload: boolean;
 	download: boolean;
 	/** Folder (relative to the shared root) the panel opens and uploads into. */

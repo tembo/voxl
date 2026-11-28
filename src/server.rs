@@ -18,6 +18,8 @@ use tokio::sync::mpsc;
 #[derive(Clone)]
 pub struct AppState {
     pub hub: Arc<Hub>,
+    #[cfg(target_os = "linux")]
+    pub display: Option<String>,
     pub audio: bool,
     pub epoch: Instant,
     pub files: Arc<crate::files::Files>,
@@ -148,8 +150,10 @@ pub fn router(state: AppState) -> Router {
     let wait_routes = Router::new()
         .route("/wait", get(crate::wait::wait))
         .with_state(state.hub.clone());
-    Router::new()
-        .route("/", get(index))
+    let app = Router::new();
+    #[cfg(target_os = "linux")]
+    let app = app.route("/files/drop", axum::routing::post(drop_files));
+    app.route("/", get(index))
         .route("/index.html", get(index))
         .route("/client.js", bundled!("client.js"))
         .route("/worker.js", bundled!("worker.js"))
@@ -164,6 +168,56 @@ pub fn router(state: AppState) -> Router {
         .merge(file_routes)
         .merge(record_routes)
         .merge(wait_routes)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
+struct DropRequest {
+    paths: Vec<String>,
+    x: i32,
+    y: i32,
+}
+
+#[cfg(target_os = "linux")]
+async fn drop_files(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::Json(req): axum::Json<DropRequest>,
+) -> Response {
+    use axum::http::StatusCode;
+    if s.read_only || !s.files.upload || !headers.contains_key(crate::files::UPLOAD_HEADER) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let w = s.hub.width.load(Ordering::Relaxed);
+    let h = s.hub.height.load(Ordering::Relaxed);
+    if req.paths.is_empty()
+        || req.paths.len() > 256
+        || !(0..w.min(i16::MAX as u32 + 1) as i32).contains(&req.x)
+        || !(0..h.min(i16::MAX as u32 + 1) as i32).contains(&req.y)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    // One XDnd selection per display. Don't queue stale drop coordinates.
+    static DROP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(permit) = DROP.try_acquire() else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut paths = Vec::with_capacity(req.paths.len());
+        for path in req.paths {
+            match s.files.resolve(&path, true) {
+                Ok(p) if p.is_file() => paths.push(p),
+                Ok(_) => return StatusCode::BAD_REQUEST.into_response(),
+                Err(e) => return e,
+            }
+        }
+        let dropped =
+            crate::xdnd::drop_files(s.display.as_deref(), &paths, req.x, req.y).unwrap_or(false);
+        axum::Json(serde_json::json!({ "dropped": dropped })).into_response()
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn stats(State(s): State<AppState>) -> Response {
@@ -494,6 +548,8 @@ mod tests {
         let (mic_tx, mic_rx) = std::sync::mpsc::channel();
         let s = AppState {
             hub: hub.clone(),
+            #[cfg(target_os = "linux")]
+            display: None,
             audio: true,
             epoch: Instant::now(),
             files: Arc::new(crate::files::Files {
