@@ -2,6 +2,8 @@
 Requires Xvfb, Ghostty, Chromium, chromedriver and Selenium.
 """
 import argparse
+import http.client
+import json
 import os
 from pathlib import Path
 import shlex
@@ -60,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix='voxl-ghostty-') as tmp, ExitStack() as 
         port = sock.getsockname()[1]
     start([args.binary, '--addr', '127.0.0.1', '--port', str(port),
            '--enable-basic-auth', 'false', '--enable-resize', 'false', '--audio-enabled', 'false', '--framerate', '1',
-           '--files-root', tmp, '--upload-dir', 'Downloads'])
+           '--files-root', tmp, '--upload-dir', 'Downloads', '--file-transfers', 'upload', '--max-upload-mb', '1'])
     url = f'http://127.0.0.1:{port}'
 
     def healthy():
@@ -86,6 +88,19 @@ with tempfile.TemporaryDirectory(prefix='voxl-ghostty-') as tmp, ExitStack() as 
     rect = browser.find_element(By.ID, 'surface').rect
     drag = dict(x=rect['x'] + rect['width'] * .4, y=rect['y'] + rect['height'] * .375,
                 data=dict(items=[], files=[str(source / p.name) for p in paths], dragOperationsMask=1))
+    def api(path, body, method='POST', batch=None):
+        headers = {'X-Voxl-Upload': '1', 'Content-Type': 'application/json'}
+        if batch:
+            headers['X-Voxl-Drop-Batch'] = batch
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+        request = urllib.request.Request(url + '/files/' + path, body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            return error.code, None
+
     try:
         for phase in ['dragEnter', 'dragOver', 'drop']:
             browser.execute_cdp_cmd('Input.dispatchDragEvent', dict(type=phase, **drag))
@@ -111,8 +126,63 @@ with tempfile.TemporaryDirectory(prefix='voxl-ghostty-') as tmp, ExitStack() as 
         assert (uploads / drawer_file.name).read_bytes() == drawer_file.read_bytes()
         assert capture.read_text() == data
         assert browser.execute_script("return performance.getEntriesByType('resource').filter(r => new URL(r.name).pathname === '/files/drop').length") == 1
+        browser.execute_script("document.getElementById('files-close').click()")
+        wait_for(lambda: not browser.find_elements(By.CSS_SELECTOR, '#files.open'))
+        good = source / 'small.txt'
+        bad = source / 'too-large.txt'
+        good.write_bytes(b'small')
+        bad.write_bytes(b'x' * (1024 * 1024 + 1))
+        drag['data']['files'] = [str(good), str(bad)]
+        for phase in ['dragEnter', 'dragOver', 'drop']:
+            browser.execute_cdp_cmd('Input.dispatchDragEvent', dict(type=phase, **drag))
+        toast = browser.find_element(By.ID, 'drop-toast')
+        wait_for(lambda: '1 failed to upload' in toast.text)
+        assert 'Dropped into app: 1' in toast.text and '1 saved' in toast.text, toast.text
+        assert (uploads / good.name).read_bytes() == good.read_bytes()
+        assert not (uploads / bad.name).exists()
+        assert not browser.find_elements(By.CSS_SELECTOR, '#files.open')
+        wait_for(lambda: str(uploads / good.name) in capture.read_text())
+        data = capture.read_text()
+
+        # Even in upload-only mode, supplying a host path must not substitute for a receipt.
+        point = {'x': 400, 'y': 300}
+        status, body = api('drop/start', point)
+        assert status == 200 and body['batch']
+        batch = body['batch']
+        existing = uploads / 'unrelated-host-file.txt'
+        existing.write_bytes(b'not from a drop')
+        status, fresh = api('upload?name=fresh.txt', b'fresh upload', 'PUT', batch)
+        assert status == 200 and fresh['dropReceipt']
+        assert api('drop', {'batch': batch, 'receipts': [fresh['dropReceipt'], 'Downloads/' + existing.name]})[0] == 400
+        assert api('drop', {'batch': batch, 'receipts': [fresh['dropReceipt']]})[0] == 400, 'batch is one-shot'
+        assert capture.read_text() == data
+
+        # Pause an actual HTTP upload mid-body, then cover the intended receiver.
+        status, body = api('drop/start', point)
+        assert status == 200 and body['batch']
+        batch = body['batch']
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        stack.callback(connection.close)
+        connection.putrequest('PUT', '/files/upload?name=slow.txt')
+        connection.putheader('X-Voxl-Upload', '1')
+        connection.putheader('X-Voxl-Drop-Batch', batch)
+        connection.putheader('Content-Length', '4')
+        connection.endheaders(b'sl')
+        wait_for(lambda: any(uploads.glob('.slow.txt.*.part')))
+        cover = root / 'cover-pty'
+        start(['ghostty', '--gtk-single-instance=false', '-e', sys.executable, '-c', reader, str(cover)])
+        wait_for(cover.exists)
+        # A new preflight at these coordinates confirms the overlay is an XDnD receiver.
+        assert api('drop/start', point)[1]['batch']
+        connection.send(b'ow')
+        response = connection.getresponse()
+        assert response.status == 200
+        receipt = json.load(response)['dropReceipt']
+        assert (uploads / 'slow.txt').read_bytes() == b'slow'
+        assert api('drop', {'batch': batch, 'receipts': [receipt]}) == (200, {'dropped': False})
+        assert capture.read_text() == data and not cover.read_bytes()
     except Exception:
         print(drag, browser.execute_script("return [document.querySelector('#drop-toast').textContent, [...performance.getEntriesByType('resource')].map(r => [r.name, r.responseStatus]) ]"), file=sys.stderr)
         print((root / 'log').read_text(), file=sys.stderr)
         raise
-    print('PASS: Chromium uploaded both files and dropped their quoted paths into Ghostty without Enter')
+    print('PASS: Ghostty delivery, drawer upload, partial failure, upload receipts, and stale target rejection')

@@ -163,8 +163,9 @@ scrolling. voxl accepts selkies' command-line flags; other selkies flags are ign
 
 On Linux/X11 with uploads enabled, drop local files onto the streamed desktop
 with the Files panel closed. Voxl saves them in `--upload-dir` and offers them
-to the app under the drop point using X11 drag and drop. If the app doesn't
-accept the drop, the uploaded files are still available in Files. Ghostty gets
+to the X11 app under the drop point. If the window changes during the upload
+or doesn't accept the drop, the saved files are still available in Files.
+Voxl reports any files that failed to upload. Ghostty gets
 quoted path arguments as text; Voxl never presses Enter.
 
 Drops into the open Files panel, folder uploads, and drops on other platforms

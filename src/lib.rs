@@ -15,6 +15,8 @@ mod corners;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod encoder;
+#[cfg(target_os = "linux")]
+mod file_drop;
 mod files;
 mod help;
 mod hub;
@@ -287,6 +289,8 @@ async fn serve(a: HashMap<String, String>) {
         .unwrap_or_else(|| "/".into());
     let root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.into());
     let files = std::sync::Arc::new(files::Files {
+        #[cfg(target_os = "linux")]
+        drops: Default::default(),
         root,
         // Uploading writes to the desktop, so a read-only viewer does not get it.
         upload: !read_only && transfers.split(',').any(|t| t.trim() == "upload"),

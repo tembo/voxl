@@ -33,10 +33,11 @@ interface Group {
 }
 interface DropBatch {
 	remaining: number;
-	paths: string[];
+	saved: number;
+	failed: number;
+	receipts: string[];
 	dir: string;
-	x: number;
-	y: number;
+	id: string | null;
 }
 interface Upload {
 	f: File;
@@ -305,16 +306,44 @@ export function createFiles(app: App) {
 	// A folder gets one row for all of its files.
 	const queue: Upload[] = [];
 	let busy = false;
-	function upload(picked: Picked[], target?: { x: number; y: number }) {
-		if (!cfg?.upload) return;
-		const batch = target && {
-			...target,
-			dir: cfg.dir,
+	const dropHeaders = {
+		'Content-Type': 'application/json',
+		'X-Voxl-Upload': '1',
+	};
+	async function dropUpload(
+		picked: Picked[],
+		point: { x: number; y: number },
+		dir: string
+	) {
+		if (!picked.length) return;
+		notifyDrop(`Uploading to ${label(dir)}…`);
+		const batch: DropBatch = {
+			id: null,
+			dir,
 			remaining: picked.length,
-			paths: [],
+			saved: 0,
+			failed: 0,
+			receipts: [],
 		};
-		if (batch) notifyDrop(`Uploading to ${label(batch.dir)}…`);
-		else open();
+		// Resolve the receiver at release, before uploading any bytes.
+		if (picked.length <= 256) {
+			try {
+				const response = await fetch(api('drop/start', {}), {
+					method: 'POST',
+					headers: dropHeaders,
+					body: JSON.stringify(point),
+					signal: AbortSignal.timeout(3000),
+				});
+				if (response.ok) batch.id = (await response.json()).batch ?? null;
+			} catch {
+				/* Still save the files normally. */
+			}
+		}
+		upload(picked, batch);
+	}
+	function upload(picked: Picked[], batch?: DropBatch) {
+		if (!cfg?.upload) return;
+		if (!batch) open();
 		const groups = new Map<string, Group>();
 		for (const { f, sub } of picked) {
 			const top = sub.split('/')[0];
@@ -372,26 +401,30 @@ export function createFiles(app: App) {
 		}
 	}
 	async function finishDrop(batch: DropBatch) {
-		if (batch.paths.length === 0) {
-			notifyDrop('Upload failed', 6000);
-			return;
-		}
-		const saved = `Saved to ${label(batch.dir)}`;
-		try {
-			const { paths, x, y } = batch;
-			const response = await fetch(api('drop', {}), {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json', 'X-Voxl-Upload': '1' },
-				body: JSON.stringify({ paths, x, y }),
-			});
-			if (response.ok && (await response.json()).dropped) {
-				notifyDrop(`Dropped into app · ${saved}`, 6000);
-				return;
+		const failures = batch.failed ? ` · ${batch.failed} failed to upload` : '';
+		const saved = `${batch.saved} saved to ${label(batch.dir)}`;
+		let dropped = false;
+		if (batch.id) {
+			try {
+				const response = await fetch(api('drop', {}), {
+					method: 'POST',
+					headers: dropHeaders,
+					body: JSON.stringify({ batch: batch.id, receipts: batch.receipts }),
+				});
+				dropped = response.ok && (await response.json()).dropped;
+			} catch {
+				/* The uploads are still available in Files. */
 			}
-		} catch {
-			/* The upload is still available in Files. */
 		}
-		notifyDrop(`${saved}; app drop not confirmed`, 6000);
+		const result = dropped
+			? `Dropped into app: ${batch.receipts.length}`
+			: 'App drop not confirmed';
+		notifyDrop(
+			batch.saved
+				? `${result} · ${saved}${failures}`
+				: `${batch.failed} failed to upload`,
+			6000
+		);
 	}
 	function pump() {
 		const u = busy ? undefined : queue.shift();
@@ -399,9 +432,11 @@ export function createFiles(app: App) {
 		busy = true;
 		const bar = u.row.querySelector<HTMLElement>('.f-bar i')!;
 		const xhr = new XMLHttpRequest();
-		const finish = (path?: string) => {
+		const finish = (saved = false, receipt?: string) => {
 			if (u.batch) {
-				if (path) u.batch.paths.push(path);
+				if (saved) u.batch.saved++;
+				else u.batch.failed++;
+				if (receipt) u.batch.receipts.push(receipt);
 				if (--u.batch.remaining === 0) void finishDrop(u.batch);
 			}
 			busy = false;
@@ -413,6 +448,7 @@ export function createFiles(app: App) {
 		// Required by the server: browsers only send custom headers cross-origin after a
 		// CORS preflight, which it never answers, so other sites can't upload.
 		xhr.setRequestHeader('X-Voxl-Upload', '1');
+		if (u.batch?.id) xhr.setRequestHeader('X-Voxl-Drop-Batch', u.batch.id);
 		const g = u.group;
 		xhr.upload.addEventListener('progress', (e) => {
 			if (!e.lengthComputable) return;
@@ -424,7 +460,7 @@ export function createFiles(app: App) {
 			);
 		});
 		xhr.addEventListener('load', () => {
-			let d: { path?: string; error?: string } = {};
+			let d: { path?: string; dropReceipt?: string; error?: string } = {};
 			try {
 				d = JSON.parse(xhr.responseText);
 			} catch {}
@@ -444,7 +480,10 @@ export function createFiles(app: App) {
 				if (u.dir === cwd) load(cwd, true);
 				setTimeout(() => u.row.remove(), 6000);
 			} else status(u.row, d.error || `Failed (${xhr.status})`, 'err');
-			finish(xhr.status === 200 ? d.path : undefined);
+			finish(
+				xhr.status === 200,
+				xhr.status === 200 ? d.dropReceipt : undefined
+			);
 		});
 		xhr.addEventListener('error', () => {
 			if (g) {
@@ -556,7 +595,8 @@ export function createFiles(app: App) {
 		if (!entries.length) {
 			if (!plain.length)
 				for (const f of e.dataTransfer!.files) plain.push({ f, sub: '' });
-			return upload(plain, dropPoint(e));
+			const point = dropPoint(e);
+			return point ? void dropUpload(plain, point, cfg.dir) : upload(plain);
 		}
 		void Promise.all(entries.map(walk)).then((found) =>
 			upload([...plain, ...found.flat()])

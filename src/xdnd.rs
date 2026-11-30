@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    self, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, MapState, PropMode,
-    WindowClass, CLIENT_MESSAGE_EVENT,
+    self, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, PropMode, WindowClass,
+    CLIENT_MESSAGE_EVENT,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -69,9 +69,14 @@ fn ghostty_target(conn: &RustConnection, window: u32) -> bool {
         })
 }
 
-fn xdnd_aware_version(conn: &RustConnection, win: u32, atoms: &Atoms) -> Option<(u32, u32)> {
+fn xdnd_aware_version(
+    conn: &RustConnection,
+    win: u32,
+    aware: u32,
+    proxy: u32,
+) -> Option<(u32, u32)> {
     let aware = conn
-        .get_property(false, win, atoms.xdnd_aware, AtomEnum::ANY, 0, 1)
+        .get_property(false, win, aware, AtomEnum::ANY, 0, 1)
         .ok()?
         .reply()
         .ok()?;
@@ -81,14 +86,14 @@ fn xdnd_aware_version(conn: &RustConnection, win: u32, atoms: &Atoms) -> Option<
     }
     let ver = ver.min(5);
     let proxy = conn
-        .get_property(false, win, atoms.xdnd_proxy, AtomEnum::WINDOW, 0, 1)
+        .get_property(false, win, proxy, AtomEnum::WINDOW, 0, 1)
         .ok()
         .and_then(|c| c.reply().ok())
         .and_then(|r| r.value32().and_then(|mut v| v.next()))
         .filter(|&p| p != 0)
         .and_then(|p| {
             let back = conn
-                .get_property(false, p, atoms.xdnd_proxy, AtomEnum::WINDOW, 0, 1)
+                .get_property(false, p, proxy, AtomEnum::WINDOW, 0, 1)
                 .ok()?
                 .reply()
                 .ok()?
@@ -100,43 +105,67 @@ fn xdnd_aware_version(conn: &RustConnection, win: u32, atoms: &Atoms) -> Option<
     Some((proxy, ver))
 }
 
+type Recipient = (u32, u32, u32);
+
 fn find_xdnd_target(
     conn: &RustConnection,
-    parent: u32,
-    x: i32,
-    y: i32,
-    atoms: &Atoms,
-) -> Option<(u32, u32, u32)> {
-    let tree = conn.query_tree(parent).ok()?.reply().ok()?;
-    for &child in tree.children.iter().rev() {
-        let Ok(Ok(attrs)) = conn.get_window_attributes(child).map(|c| c.reply()) else {
-            continue;
-        };
-        if attrs.map_state != MapState::VIEWABLE || attrs.class == WindowClass::INPUT_ONLY {
-            continue;
+    root: u32,
+    x: i16,
+    y: i16,
+    aware: u32,
+    proxy: u32,
+) -> Option<Recipient> {
+    let mut window = root;
+    let mut target = None;
+    // XTranslateCoordinates returns the topmost mapped child containing the
+    // point, including its input shape. Do not search behind a solid window.
+    for _ in 0..64 {
+        let hit = conn
+            .translate_coordinates(root, window, x, y)
+            .ok()?
+            .reply()
+            .ok()?;
+        if !hit.same_screen || hit.child == x11rb::NONE {
+            return target;
         }
-        let Ok(Ok(geom)) = conn.get_geometry(child).map(|c| c.reply()) else {
-            continue;
-        };
-        let gx = geom.x as i32;
-        let gy = geom.y as i32;
-        let bw = geom.border_width as i32;
-        let gw = geom.width as i32 + bw * 2;
-        let gh = geom.height as i32 + bw * 2;
-        if x < gx || y < gy || x >= gx + gw || y >= gy + gh {
-            continue;
+        window = hit.child;
+        if let Some((proxy, version)) = xdnd_aware_version(conn, window, aware, proxy) {
+            target = Some((window, proxy, version));
         }
-        let local_x = x - gx - bw;
-        let local_y = y - gy - bw;
-        if let Some(deeper) = find_xdnd_target(conn, child, local_x, local_y, atoms) {
-            return Some(deeper);
-        }
-        if let Some((proxy, ver)) = xdnd_aware_version(conn, child, atoms) {
-            return Some((child, proxy, ver));
-        }
-        return None;
     }
     None
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Target {
+    x: i16,
+    y: i16,
+    root: u32,
+    recipient: Recipient,
+}
+
+pub(crate) fn capture_target(display: Option<&str>, x: i16, y: i16) -> Option<Target> {
+    let (conn, screen) = RustConnection::connect(display).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let aware = intern(&conn, "XdndAware")?;
+    let proxy = intern(&conn, "XdndProxy")?;
+    let recipient = find_xdnd_target(&conn, root, x, y, aware, proxy)?;
+    Some(Target {
+        x,
+        y,
+        root,
+        recipient,
+    })
+}
+
+fn intern(conn: &RustConnection, name: &str) -> Option<u32> {
+    Some(
+        conn.intern_atom(false, name.as_bytes())
+            .ok()?
+            .reply()
+            .ok()?
+            .atom,
+    )
 }
 
 fn send_xdnd_msg(
@@ -160,18 +189,20 @@ fn send_xdnd_msg(
 }
 
 /// Each drop owns a fresh X selection and source window; disconnect cleans up both.
-pub fn drop_files(display: Option<&str>, paths: &[PathBuf], x: i32, y: i32) -> Option<bool> {
+pub(crate) fn drop_files(
+    display: Option<&str>,
+    paths: &[PathBuf],
+    intended: Target,
+) -> Option<bool> {
     let (conn, screen) = RustConnection::connect(display).ok()?;
     let root = conn.setup().roots[screen].root;
-    let atom = |name: &str| {
-        Some(
-            conn.intern_atom(false, name.as_bytes())
-                .ok()?
-                .reply()
-                .ok()?
-                .atom,
-        )
-    };
+    let Target {
+        x, y, recipient, ..
+    } = intended;
+    if root != intended.root {
+        return None;
+    }
+    let atom = |name: &str| intern(&conn, name);
     let atoms = Atoms {
         xdnd_aware: atom("XdndAware")?,
         xdnd_proxy: atom("XdndProxy")?,
@@ -185,10 +216,14 @@ pub fn drop_files(display: Option<&str>, paths: &[PathBuf], x: i32, y: i32) -> O
         xdnd_action_copy: atom("XdndActionCopy")?,
     };
     log::debug!("Looking up XDnd target at {x},{y}");
-    let (target, proxy, version) = find_xdnd_target(&conn, root, x, y, &atoms)?;
+    let (target, proxy, version) =
+        find_xdnd_target(&conn, root, x, y, atoms.xdnd_aware, atoms.xdnd_proxy)?;
+    if (target, proxy, version) != recipient {
+        return None;
+    }
     log::debug!("XDnd target={target} proxy={proxy} version={version} at {x},{y}");
     // GTK uses the pointer location to select a drop widget inside the window.
-    conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x as i16, y as i16)
+    conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x, y)
         .ok()?
         .check()
         .ok()?;
@@ -327,6 +362,11 @@ pub fn drop_files(display: Option<&str>, paths: &[PathBuf], x: i32, y: i32) -> O
             break;
         }
         if wait(atoms.xdnd_status, 100) == Some(true) {
+            if find_xdnd_target(&conn, root, x, y, atoms.xdnd_aware, atoms.xdnd_proxy)
+                != Some(recipient)
+            {
+                break;
+            }
             send_xdnd_msg(
                 &conn,
                 target,
@@ -352,6 +392,86 @@ fn wait_for_event(conn: &RustConnection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run with `xvfb-run -a cargo test picks_visible_window -- --ignored`.
+    #[test]
+    #[ignore = "requires an isolated X11 display"]
+    fn picks_visible_window() {
+        use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+        use xproto::{ClipOrdering, CreateWindowAux, Rectangle};
+        let (conn, screen) = RustConnection::connect(None).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let aware = intern(&conn, "XdndAware").unwrap();
+        let proxy = intern(&conn, "XdndProxy").unwrap();
+        let window = || {
+            let id = conn.generate_id().unwrap();
+            conn.create_window(
+                0,
+                id,
+                root,
+                50,
+                50,
+                200,
+                200,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            conn.change_property32(PropMode::REPLACE, id, aware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+            conn.map_window(id).unwrap().check().unwrap();
+            id
+        };
+        let lower = window();
+        let original = capture_target(None, 65, 65).unwrap();
+        assert_eq!(original.recipient.0, lower);
+        let upper = window();
+        assert_eq!(
+            find_xdnd_target(&conn, root, 65, 65, aware, proxy)
+                .unwrap()
+                .0,
+            upper
+        );
+        assert_eq!(
+            drop_files(None, &["/tmp/not-delivered".into()], original),
+            None
+        );
+        conn.shape_rectangles(
+            SO::SUBTRACT,
+            SK::BOUNDING,
+            ClipOrdering::UNSORTED,
+            upper,
+            0,
+            0,
+            &[Rectangle {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 20,
+            }],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        assert_eq!(
+            find_xdnd_target(&conn, root, 65, 65, aware, proxy)
+                .unwrap()
+                .0,
+            lower
+        );
+        assert_eq!(
+            find_xdnd_target(&conn, root, 75, 75, aware, proxy)
+                .unwrap()
+                .0,
+            upper
+        );
+    }
 
     #[test]
     fn encodes_file_uri_bytes() {
