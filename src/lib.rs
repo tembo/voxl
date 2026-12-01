@@ -15,6 +15,8 @@ mod corners;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod encoder;
+#[cfg(target_os = "linux")]
+mod file_drop;
 mod files;
 mod help;
 mod hub;
@@ -34,6 +36,8 @@ mod video;
 mod wait;
 #[cfg(windows)]
 mod win;
+#[cfg(target_os = "linux")]
+mod xdnd;
 
 // The macOS and Windows backends provide the same modules with the same interfaces.
 #[cfg(target_os = "macos")]
@@ -285,6 +289,8 @@ async fn serve(a: HashMap<String, String>) {
         .unwrap_or_else(|| "/".into());
     let root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.into());
     let files = std::sync::Arc::new(files::Files {
+        #[cfg(target_os = "linux")]
+        drops: Default::default(),
         root,
         // Uploading writes to the desktop, so a read-only viewer does not get it.
         upload: !read_only && transfers.split(',').any(|t| t.trim() == "upload"),
@@ -330,7 +336,7 @@ async fn serve(a: HashMap<String, String>) {
         }
         extra.insert(
             "files".into(),
-            serde_json::json!({"upload": files.upload, "download": files.download, "dir": files.default_dir}),
+            serde_json::json!({"upload": files.upload, "download": files.download, "dir": files.default_dir, "drop": cfg!(target_os = "linux") && files.upload}),
         );
         if resize_on {
             extra.insert(
@@ -350,6 +356,8 @@ async fn serve(a: HashMap<String, String>) {
         audio: audio_on,
         epoch: Instant::now(),
         files,
+        #[cfg(target_os = "linux")]
+        display,
         mic,
         resize: enable_resize && !read_only,
         read_only,

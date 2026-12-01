@@ -24,6 +24,8 @@ pub struct Files {
     pub default_dir: String,
     /// 0 = unlimited.
     pub max_upload_bytes: u64,
+    #[cfg(target_os = "linux")]
+    pub drops: crate::file_drop::Batches,
 }
 
 /// Uploads must carry this header. Browsers only send custom headers cross-origin
@@ -504,6 +506,16 @@ pub async fn upload(
         Ok(())
     }
     .await;
+    #[cfg(target_os = "linux")]
+    let drop_file = headers
+        .get(crate::file_drop::BATCH_HEADER)
+        .and_then(|h| h.to_str().ok());
+    #[cfg(target_os = "linux")]
+    let uploaded_metadata = if result.is_ok() && drop_file.is_some() {
+        out.metadata().await.ok()
+    } else {
+        None
+    };
     drop(out);
     if let Err(e) = result {
         let _ = tokio::fs::remove_file(&part).await;
@@ -519,6 +531,16 @@ pub async fn upload(
     }
     log::info!("uploaded {} ({written} bytes)", dest.display());
     let body = serde_json::json!({ "path": f.rel(&dest).trim_start_matches('/'), "size": written });
+    #[cfg(target_os = "linux")]
+    let body = {
+        let mut body = body;
+        if let Some((batch, metadata)) = drop_file.zip(uploaded_metadata) {
+            if let Some(receipt) = f.drops.record(batch, dest, &metadata) {
+                body["dropReceipt"] = receipt.into();
+            }
+        }
+        body
+    };
     (
         [(header::CONTENT_TYPE, "application/json")],
         body.to_string(),

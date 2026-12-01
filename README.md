@@ -159,6 +159,18 @@ scrolling. voxl accepts selkies' command-line flags; other selkies flags are ign
 | `--max-record-seconds`                                         | `300`                              | longest recording (`/record`)                                                                                     |
 | `--convert-threads`, `--coalesce-us`                           | `4`, `0`                           | tuning                                                                                                            |
 
+### Dropping files into the desktop
+
+On Linux/X11 with uploads enabled, drop local files onto the streamed desktop
+with the Files panel closed. Voxl saves them in `--upload-dir` and offers them
+to the X11 app under the drop point. If the window changes during the upload
+or doesn't accept the drop, the saved files are still available in Files.
+Voxl reports any files that failed to upload. Ghostty gets
+quoted path arguments as text; Voxl never presses Enter.
+
+Drops into the open Files panel, folder uploads, and drops on other platforms
+keep the existing upload-only behavior.
+
 ### Login
 
 voxl asks for a password before it shows the desktop or takes input, files or API

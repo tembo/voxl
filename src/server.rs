@@ -18,6 +18,8 @@ use tokio::sync::mpsc;
 #[derive(Clone)]
 pub struct AppState {
     pub hub: Arc<Hub>,
+    #[cfg(target_os = "linux")]
+    pub display: Option<String>,
     pub audio: bool,
     pub epoch: Instant,
     pub files: Arc<crate::files::Files>,
@@ -148,8 +150,15 @@ pub fn router(state: AppState) -> Router {
     let wait_routes = Router::new()
         .route("/wait", get(crate::wait::wait))
         .with_state(state.hub.clone());
-    Router::new()
-        .route("/", get(index))
+    let app = Router::new();
+    #[cfg(target_os = "linux")]
+    let app = app
+        .route(
+            "/files/drop/start",
+            axum::routing::post(crate::file_drop::start),
+        )
+        .route("/files/drop", axum::routing::post(crate::file_drop::finish));
+    app.route("/", get(index))
         .route("/index.html", get(index))
         .route("/client.js", bundled!("client.js"))
         .route("/worker.js", bundled!("worker.js"))
@@ -494,9 +503,13 @@ mod tests {
         let (mic_tx, mic_rx) = std::sync::mpsc::channel();
         let s = AppState {
             hub: hub.clone(),
+            #[cfg(target_os = "linux")]
+            display: None,
             audio: true,
             epoch: Instant::now(),
             files: Arc::new(crate::files::Files {
+                #[cfg(target_os = "linux")]
+                drops: Default::default(),
                 root: std::env::temp_dir(),
                 upload: false,
                 download: false,

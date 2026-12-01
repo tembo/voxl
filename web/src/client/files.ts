@@ -31,12 +31,21 @@ interface Group {
 	sent: number;
 	failed: number;
 }
+interface DropBatch {
+	remaining: number;
+	saved: number;
+	failed: number;
+	receipts: string[];
+	dir: string;
+	id: string | null;
+}
 interface Upload {
 	f: File;
 	sub: string;
 	dir: string;
 	row: HTMLElement;
 	group?: Group;
+	batch?: DropBatch;
 }
 
 // Icons from the Tembo UI package's icon set (16px with 2px padding).
@@ -127,6 +136,18 @@ export function createFiles(app: App) {
 	const dirInput = el<HTMLInputElement>('files-input-dir');
 	const drop = el('drop');
 	const dropDir = el('drop-dir');
+	const dropTitle = drop.querySelector('b')!;
+	const dropToast = el('drop-toast');
+	let toastTimer: ReturnType<typeof setTimeout> | undefined;
+	function notifyDrop(text: string, ttl = 0) {
+		clearTimeout(toastTimer);
+		dropToast.textContent = text;
+		dropToast.hidden = false;
+		if (ttl)
+			toastTimer = setTimeout(() => {
+				dropToast.hidden = true;
+			}, ttl);
+	}
 	const uploadBtn = el('files-upload');
 	const uploadDirBtn = el('files-upload-dir');
 	const footer = panel.querySelector('footer')!;
@@ -285,9 +306,44 @@ export function createFiles(app: App) {
 	// A folder gets one row for all of its files.
 	const queue: Upload[] = [];
 	let busy = false;
-	function upload(picked: Picked[]) {
+	const dropHeaders = {
+		'Content-Type': 'application/json',
+		'X-Voxl-Upload': '1',
+	};
+	async function dropUpload(
+		picked: Picked[],
+		point: { x: number; y: number },
+		dir: string
+	) {
+		if (!picked.length) return;
+		notifyDrop(`Uploading to ${label(dir)}…`);
+		const batch: DropBatch = {
+			id: null,
+			dir,
+			remaining: picked.length,
+			saved: 0,
+			failed: 0,
+			receipts: [],
+		};
+		// Resolve the receiver at release, before uploading any bytes.
+		if (picked.length <= 256) {
+			try {
+				const response = await fetch(api('drop/start', {}), {
+					method: 'POST',
+					headers: dropHeaders,
+					body: JSON.stringify(point),
+					signal: AbortSignal.timeout(3000),
+				});
+				if (response.ok) batch.id = (await response.json()).batch ?? null;
+			} catch {
+				/* Still save the files normally. */
+			}
+		}
+		upload(picked, batch);
+	}
+	function upload(picked: Picked[], batch?: DropBatch) {
 		if (!cfg?.upload) return;
-		open();
+		if (!batch) open();
 		const groups = new Map<string, Group>();
 		for (const { f, sub } of picked) {
 			const top = sub.split('/')[0];
@@ -311,7 +367,8 @@ export function createFiles(app: App) {
 			queue.push({
 				f,
 				sub,
-				dir: cwd,
+				dir: batch?.dir ?? cwd,
+				batch,
 				row: group?.row ?? newRow(f.name),
 				group,
 			});
@@ -343,13 +400,45 @@ export function createFiles(app: App) {
 			setTimeout(() => g.row.remove(), 6000);
 		}
 	}
+	async function finishDrop(batch: DropBatch) {
+		const failures = batch.failed ? ` · ${batch.failed} failed to upload` : '';
+		const saved = `${batch.saved} saved to ${label(batch.dir)}`;
+		let dropped = false;
+		if (batch.id) {
+			try {
+				const response = await fetch(api('drop', {}), {
+					method: 'POST',
+					headers: dropHeaders,
+					body: JSON.stringify({ batch: batch.id, receipts: batch.receipts }),
+				});
+				dropped = response.ok && (await response.json()).dropped;
+			} catch {
+				/* The uploads are still available in Files. */
+			}
+		}
+		const result = dropped
+			? `Dropped into app: ${batch.receipts.length}`
+			: 'App drop not confirmed';
+		notifyDrop(
+			batch.saved
+				? `${result} · ${saved}${failures}`
+				: `${batch.failed} failed to upload`,
+			6000
+		);
+	}
 	function pump() {
 		const u = busy ? undefined : queue.shift();
 		if (!u) return;
 		busy = true;
 		const bar = u.row.querySelector<HTMLElement>('.f-bar i')!;
 		const xhr = new XMLHttpRequest();
-		const finish = () => {
+		const finish = (saved = false, receipt?: string) => {
+			if (u.batch) {
+				if (saved) u.batch.saved++;
+				else u.batch.failed++;
+				if (receipt) u.batch.receipts.push(receipt);
+				if (--u.batch.remaining === 0) void finishDrop(u.batch);
+			}
 			busy = false;
 			pump();
 		};
@@ -359,6 +448,7 @@ export function createFiles(app: App) {
 		// Required by the server: browsers only send custom headers cross-origin after a
 		// CORS preflight, which it never answers, so other sites can't upload.
 		xhr.setRequestHeader('X-Voxl-Upload', '1');
+		if (u.batch?.id) xhr.setRequestHeader('X-Voxl-Drop-Batch', u.batch.id);
 		const g = u.group;
 		xhr.upload.addEventListener('progress', (e) => {
 			if (!e.lengthComputable) return;
@@ -370,7 +460,7 @@ export function createFiles(app: App) {
 			);
 		});
 		xhr.addEventListener('load', () => {
-			let d: { path?: string; error?: string } = {};
+			let d: { path?: string; dropReceipt?: string; error?: string } = {};
 			try {
 				d = JSON.parse(xhr.responseText);
 			} catch {}
@@ -390,7 +480,10 @@ export function createFiles(app: App) {
 				if (u.dir === cwd) load(cwd, true);
 				setTimeout(() => u.row.remove(), 6000);
 			} else status(u.row, d.error || `Failed (${xhr.status})`, 'err');
-			finish();
+			finish(
+				xhr.status === 200,
+				xhr.status === 200 ? d.dropReceipt : undefined
+			);
 		});
 		xhr.addEventListener('error', () => {
 			if (g) {
@@ -431,27 +524,61 @@ export function createFiles(app: App) {
 
 	// Always swallow dropped files: otherwise the browser navigates away to open them.
 	let depth = 0;
+	function dropPoint(e: DragEvent) {
+		if (
+			!cfg?.drop ||
+			app.readOnly ||
+			panel.classList.contains('open') ||
+			!app.desk.w ||
+			!app.desk.h
+		)
+			return;
+		const r = app.surface.getBoundingClientRect();
+		if (
+			!r.width ||
+			!r.height ||
+			e.clientX < r.left ||
+			e.clientX >= r.right ||
+			e.clientY < r.top ||
+			e.clientY >= r.bottom
+		)
+			return;
+		return {
+			x: Math.floor(((e.clientX - r.left) * app.desk.w) / r.width),
+			y: Math.floor(((e.clientY - r.top) * app.desk.h) / r.height),
+		};
+	}
+	function dropHint(e: DragEvent) {
+		const direct = !!dropPoint(e);
+		drop.classList.toggle('passthrough', direct);
+		dropTitle.textContent = direct ? 'Drop into app' : 'Drop to upload';
+		dropDir.textContent = label(direct ? cfg!.dir : cwd);
+	}
 	window.addEventListener('dragenter', (e) => {
 		if (!hasFiles(e)) return;
 		e.preventDefault();
-		if (cfg?.upload && ++depth === 1) drop.classList.add('show');
+		if (cfg?.upload && ++depth === 1) {
+			dropHint(e);
+			drop.classList.add('show');
+		}
 	});
 	window.addEventListener('dragover', (e) => {
 		if (!hasFiles(e)) return;
 		e.preventDefault();
 		e.dataTransfer!.dropEffect = cfg?.upload ? 'copy' : 'none';
+		if (cfg?.upload) dropHint(e);
 	});
 	window.addEventListener('dragleave', (e) => {
 		if (hasFiles(e) && --depth <= 0) {
 			depth = 0;
-			drop.classList.remove('show');
+			drop.classList.remove('show', 'passthrough');
 		}
 	});
 	window.addEventListener('drop', (e) => {
 		if (!hasFiles(e)) return;
 		e.preventDefault();
 		depth = 0;
-		drop.classList.remove('show');
+		drop.classList.remove('show', 'passthrough');
 		if (!cfg?.upload) return;
 		// Entries must be taken during the event; the walk can finish afterwards.
 		const entries: FileSystemEntry[] = [];
@@ -465,7 +592,12 @@ export function createFiles(app: App) {
 				if (f) plain.push({ f, sub: '' });
 			}
 		}
-		if (!entries.length) return upload(plain);
+		if (!entries.length) {
+			if (!plain.length)
+				for (const f of e.dataTransfer!.files) plain.push({ f, sub: '' });
+			const point = dropPoint(e);
+			return point ? void dropUpload(plain, point, cfg.dir) : upload(plain);
+		}
 		void Promise.all(entries.map(walk)).then((found) =>
 			upload([...plain, ...found.flat()])
 		);
