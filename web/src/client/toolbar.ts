@@ -16,6 +16,8 @@ export function setupToolbar(
 ) {
 	const { tools, kbd } = app;
 	const kbBtn = el<HTMLButtonElement>('kb-btn');
+	const newTabBtn = el<HTMLButtonElement>('newtab-btn');
+	const quitBtn = el<HTMLButtonElement>('quit-btn');
 	const tpBtn = el<HTMLButtonElement>('tp-btn');
 	const fsBtn = el<HTMLButtonElement>('fs-btn');
 	const picker = el('display-picker');
@@ -178,6 +180,25 @@ export function setupToolbar(
 				.requestFullscreen({ navigationUI: 'hide' })
 				.catch(() => {});
 	});
+	// A browser keeps Cmd/Ctrl+T and Cmd/Ctrl+Q for itself, so the page never sees those key
+	// presses. These buttons send them to the desktop: Command when the desktop is a Mac,
+	// Control elsewhere, the same keys keyboard.ts sends for a viewer's shortcut key.
+	const XK_CONTROL_L = 0xffe3,
+		XK_SUPER_L = 0xffeb,
+		XK_T = 0x74,
+		XK_Q = 0x71;
+	const sendShortcut = (key: number) => {
+		const accel = app.remoteMac ? XK_SUPER_L : XK_CONTROL_L;
+		app.send(cmd.key(accel, true));
+		app.send(cmd.key(key, true));
+		app.send(cmd.key(key, false));
+		app.send(cmd.key(accel, false));
+		// Keys go to the desktop again; touch devices skip this to keep the soft keyboard closed.
+		if (!tools.classList.contains('touch')) kbd.focus({ preventScroll: true });
+	};
+	newTabBtn.addEventListener('click', () => sendShortcut(XK_T));
+	quitBtn.addEventListener('click', () => sendShortcut(XK_Q));
+
 	// In fullscreen, capture browser shortcuts (Cmd/Ctrl+W, T, L, ...) for the desktop.
 	// Keyboard Lock is Chromium-only and only allowed for the top-level page (an
 	// embedding page has to lock on our behalf); hold Esc to leave fullscreen.
@@ -192,6 +213,12 @@ export function setupToolbar(
 	return (info: Hello['displays']) => {
 		applyTrackpad();
 		closeMenu(false);
+		newTabBtn.title = app.remoteMac
+			? 'New tab (sends Cmd+T to the desktop)'
+			: 'New tab (sends Ctrl+T to the desktop)';
+		quitBtn.title = app.remoteMac
+			? 'Quit app (sends Cmd+Q to the desktop)'
+			: 'Quit app (sends Ctrl+Q to the desktop)';
 		picker.hidden = !info || info.available.length < 2 || app.readOnly;
 		displayBtn.disabled = false;
 		selected = info?.selected ?? 0;

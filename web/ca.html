@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Install the voxl root CA</title>
+		<style>
+			:root {
+				color-scheme: light dark;
+				--bg: #ffffff;
+				--fg: #111111;
+				--muted: #5f6368;
+				--accent: #1d4ed8;
+				--code-bg: #f1f3f4;
+			}
+			@media (prefers-color-scheme: dark) {
+				:root:not([data-theme='light']) {
+					--bg: #111214;
+					--fg: #ececec;
+					--muted: #9aa0a6;
+					--accent: #7aa2ff;
+					--code-bg: #1f2124;
+				}
+			}
+			:root[data-theme='dark'] {
+				--bg: #111214;
+				--fg: #ececec;
+				--muted: #9aa0a6;
+				--accent: #7aa2ff;
+				--code-bg: #1f2124;
+			}
+			body {
+				margin: 0;
+				background: var(--bg);
+				color: var(--fg);
+				font:
+					16px/1.55 system-ui,
+					-apple-system,
+					'Segoe UI',
+					sans-serif;
+			}
+			main {
+				max-width: 44rem;
+				margin: 0 auto;
+				padding: 2rem 16px 3rem;
+			}
+			h1 {
+				font-size: 1.6rem;
+				margin: 0 0 0.5rem;
+			}
+			h2 {
+				font-size: 1.05rem;
+				margin: 2rem 0 0.4rem;
+			}
+			p {
+				margin: 0.6rem 0;
+			}
+			.muted {
+				color: var(--muted);
+			}
+			.button {
+				display: inline-block;
+				margin: 0.8rem 0 0.4rem;
+				padding: 0.7rem 1.2rem;
+				border-radius: 8px;
+				background: var(--accent);
+				color: #fff;
+				font-weight: 600;
+				text-decoration: none;
+			}
+			code {
+				font-family: ui-monospace, Menlo, Consolas, monospace;
+				font-size: 0.92em;
+				background: var(--code-bg);
+				padding: 0.12rem 0.35rem;
+				border-radius: 4px;
+			}
+			.fingerprint {
+				display: block;
+				margin-top: 0.4rem;
+				padding: 0.6rem 0.7rem;
+				word-break: break-all;
+			}
+			ol {
+				padding-left: 1.3rem;
+			}
+			li {
+				margin: 0.35rem 0;
+			}
+		</style>
+	</head>
+	<body>
+		<main>
+			<h1>Install the voxl root CA</h1>
+			<p>
+				Install this certificate once. After that your browser trusts the HTTPS
+				certificate voxl serves, with no warning.
+			</p>
+			<a class="button" href="/ca/voxl-ca.crt" download="voxl-ca.crt">
+				Download voxl-ca.crt
+			</a>
+			<p class="muted">
+				SHA-256 fingerprint. Compare it with the one voxl logged at startup
+				before you trust the file:
+			</p>
+			<code class="fingerprint">{{fingerprint}}</code>
+
+			<h2>macOS</h2>
+			<ol>
+				<li>
+					Open the downloaded file. Keychain Access opens: add the certificate
+					to the
+					<em>login</em> keychain.
+				</li>
+				<li>
+					Find <em>voxl local root CA</em> in the list and open it. Under
+					<em>Trust</em>, set <em>When using this certificate</em> to
+					<em>Always Trust</em>, then close the window and enter your password.
+				</li>
+			</ol>
+
+			<h2>Windows</h2>
+			<ol>
+				<li>Double-click the file and choose <em>Install Certificate</em>.</li>
+				<li>
+					Choose <em>Local Machine</em>, then
+					<em>Place all certificates in the following store</em>, select
+					<em>Trusted Root Certification Authorities</em>
+					and finish.
+				</li>
+			</ol>
+
+			<h2>iPhone and iPad</h2>
+			<ol>
+				<li>
+					Tap the download in Safari and allow the profile. Open Settings, then
+					install the downloaded profile.
+				</li>
+				<li>
+					Go to Settings, General, About, Certificate Trust Settings, and turn
+					on full trust for <em>voxl local root CA</em>.
+				</li>
+			</ol>
+
+			<h2>Android</h2>
+			<ol>
+				<li>
+					Open Settings, Security (or Security and privacy), Encryption and
+					credentials, Install a certificate, then CA certificate. Accept the
+					warning and choose the downloaded file.
+				</li>
+			</ol>
+
+			<h2>Firefox</h2>
+			<p class="muted">
+				Firefox keeps its own list of trusted authorities, on every system.
+			</p>
+			<ol>
+				<li>
+					Open Settings, Privacy &amp; Security, View Certificates, Authorities,
+					then Import. Choose the file and tick
+					<em>Trust this CA to identify websites</em>.
+				</li>
+			</ol>
+
+			<h2>Linux</h2>
+			<ol>
+				<li>
+					Chrome and Chromium read the NSS database:
+					<code
+						>certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n voxl -i
+						voxl-ca.crt</code
+					>
+				</li>
+				<li>
+					Debian and Ubuntu, for every user: copy the file to
+					<code>/usr/local/share/ca-certificates/voxl-ca.crt</code>, then run
+					<code>sudo update-ca-certificates</code>.
+				</li>
+			</ol>
+
+			<p class="muted">
+				Install a CA only from a machine you trust, and check its fingerprint
+				first.
+			</p>
+		</main>
+	</body>
+</html>

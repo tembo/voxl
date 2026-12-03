@@ -115,7 +115,7 @@ overlay):
 
 ```sh
 DISPLAY=:1 ./target/release/voxl --port=6901
-# prints: open http://localhost:6901/?token=4f1c… to sign in
+# prints: open http://localhost:6901/#token=4f1c… to sign in
 ```
 
 Start Xvfb with `-shmem` for zero-copy capture, and use the patched Xvfb
@@ -123,41 +123,41 @@ Start Xvfb with `-shmem` for zero-copy capture, and use the patched Xvfb
 scrolling. voxl accepts selkies' command-line flags; other selkies flags are ignored.
 `voxl --help` lists every flag with its default, and `voxl --version` prints the version.
 
-| Flag                                                           | Default                            |                                                                                                                   |
-| -------------------------------------------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `--addr`, `--port`                                             | `0.0.0.0`, `6901`                  | listen address                                                                                                    |
-| `--title`                                                      | `Voxl Computer Stream`             | the page's title: the browser tab, and the app's name if a viewer installs it                                     |
-| `--favicon`                                                    | voxl's icon                        | the tab's icon: an `.ico`, `.png`, `.gif`, `.webp` or `.svg` file                                                 |
-| `--enable-basic-auth`                                          | `true`                             | ask for a password (see [Login](#login)); `false` serves without one                                              |
-| `--basic-auth-password`                                        | `VOXL_PASSWORD`, else made up      | the password                                                                                                      |
-| `--basic-auth-user`                                            | any                                | the user name a browser's sign-in has to give                                                                     |
-| `--framerate`                                                  | `60`                               | max frames per second (`60-60` style ranges accepted)                                                             |
-| `--preset`                                                     | `ultrafast`                        | x264 preset                                                                                                       |
-| `--encoder-threads`                                            | `min(4, ncpu/4)`                   | x264 sliced threads                                                                                               |
-| `--crf`                                                        | `24`                               | base quality                                                                                                      |
-| `--max-kbps` / `--video-bitrate`                               | `30000`                            | adaptive bitrate ceiling                                                                                          |
-| `--min-kbps`                                                   | `2000`                             | adaptive bitrate floor                                                                                            |
-| `--paintover-crf`, `--paintover-burst`, `--paintover-delay-ms` | `16`, `3`, `150`                   | sharpening when the screen goes still                                                                             |
-| `--enable-clipboard`                                           | `true`                             | `true`, `in`, `out` or `false`                                                                                    |
-| `--audio-enabled`, `--audio-device-name`, `--audio-bitrate`    | `true`, `output.monitor`, `128000` | desktop audio                                                                                                     |
-| `--enable-resize`, `--resize-scale`                            | `false`, `1.5`                     | desktop follows the viewer's window; desktop pixels per CSS pixel                                                 |
-| `--microphone-enabled`, `--microphone-fifo`                    | `false`, `/tmp/voxl-mic.fifo`      | browser microphone into the FIFO a PulseAudio pipe source reads                                                   |
-| `--round-corners`                                              | `0` (off)                          | corner radius in pixels for top-level windows                                                                     |
-| `--round-windows`                                              | none                               | `title:radius,...` rounds windows with that title, docks included                                                 |
-| `--adaptive-threads`                                           | `false`                            | encode on one thread, fanning out only under sustained heavy motion                                               |
-| `--stripes`                                                    | `1`                                | encode the screen as N independent horizontal streams (experimental)                                              |
-| `--scroll-px-per-notch`                                        | `180`                              | desktop pixels one wheel notch scrolls (calibrates smooth scrolling)                                              |
-| `--file-transfers`                                             | `upload,download`                  | `upload`, `download`, both, or `none`                                                                             |
-| `--read-only`                                                  | `false`                            | viewers only watch: input, clipboard writes, the microphone, uploads and resizing (`--enable-resize`) are refused |
-| `--allowed-hosts`                                              | none                               | host names to answer for besides IP addresses and `localhost` (`.example.com` covers subdomains, `*` any)         |
-| `--allowed-origins`                                            | none                               | other sites whose pages may connect, such as a page that embeds voxl's client (`*` any site)                      |
-| `--tls`                                                        | `false`                            | serve HTTPS with a self-signed certificate, made on first start and reused (see [HTTPS](#https))                  |
-| `--tls-cert`, `--tls-key`                                      | none                               | serve HTTPS with this PEM certificate chain and key                                                               |
-| `--files-root`                                                 | `$HOME`                            | folder the Files panel can see; nothing outside it is reachable                                                   |
-| `--upload-dir`                                                 | `Downloads`                        | folder (under the root) the panel opens and uploads into; created on first upload                                 |
-| `--max-upload-mb`                                              | `0` (no limit)                     | largest accepted upload                                                                                           |
-| `--max-record-seconds`                                         | `300`                              | longest recording (`/record`)                                                                                     |
-| `--convert-threads`, `--coalesce-us`                           | `4`, `0`                           | tuning                                                                                                            |
+| Flag                                                           | Default                            |                                                                                                                            |
+| -------------------------------------------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `--addr`, `--port`                                             | `0.0.0.0`, `6901`                  | listen address                                                                                                             |
+| `--title`                                                      | `Voxl Computer Stream`             | the page's title: the browser tab, and the app's name if a viewer installs it                                              |
+| `--favicon`                                                    | voxl's icon                        | the tab's icon: an `.ico`, `.png`, `.gif`, `.webp` or `.svg` file                                                          |
+| `--enable-basic-auth`                                          | `true`                             | ask for a password (see [Login](#login)); `false` serves without one                                                       |
+| `--basic-auth-password`                                        | `VOXL_PASSWORD`, else made up      | the password                                                                                                               |
+| `--basic-auth-user`                                            | any                                | the user name a browser's sign-in has to give                                                                              |
+| `--framerate`                                                  | `60`                               | max frames per second (`60-60` style ranges accepted)                                                                      |
+| `--preset`                                                     | `ultrafast`                        | x264 preset                                                                                                                |
+| `--encoder-threads`                                            | `min(4, ncpu/4)`                   | x264 sliced threads                                                                                                        |
+| `--crf`                                                        | `24`                               | base quality                                                                                                               |
+| `--max-kbps` / `--video-bitrate`                               | `30000`                            | adaptive bitrate ceiling                                                                                                   |
+| `--min-kbps`                                                   | `2000`                             | adaptive bitrate floor                                                                                                     |
+| `--paintover-crf`, `--paintover-burst`, `--paintover-delay-ms` | `16`, `3`, `150`                   | sharpening when the screen goes still                                                                                      |
+| `--enable-clipboard`                                           | `true`                             | `true`, `in`, `out` or `false`                                                                                             |
+| `--audio-enabled`, `--audio-device-name`, `--audio-bitrate`    | `true`, `output.monitor`, `128000` | desktop audio                                                                                                              |
+| `--enable-resize`, `--resize-scale`                            | `false`, `1.5`                     | desktop follows the viewer's window; desktop pixels per CSS pixel                                                          |
+| `--microphone-enabled`, `--microphone-fifo`                    | `false`, `/tmp/voxl-mic.fifo`      | browser microphone into the FIFO a PulseAudio pipe source reads                                                            |
+| `--round-corners`                                              | `0` (off)                          | corner radius in pixels for top-level windows                                                                              |
+| `--round-windows`                                              | none                               | `title:radius,...` rounds windows with that title, docks included                                                          |
+| `--adaptive-threads`                                           | `false`                            | encode on one thread, fanning out only under sustained heavy motion                                                        |
+| `--stripes`                                                    | `1`                                | encode the screen as N independent horizontal streams (experimental)                                                       |
+| `--scroll-px-per-notch`                                        | `180`                              | desktop pixels one wheel notch scrolls (calibrates smooth scrolling)                                                       |
+| `--file-transfers`                                             | `upload,download`                  | `upload`, `download`, both, or `none`                                                                                      |
+| `--read-only`                                                  | `false`                            | viewers only watch: input, clipboard writes, the microphone, uploads and resizing (`--enable-resize`) are refused          |
+| `--allowed-hosts`                                              | none                               | host names to answer for besides IP addresses and `localhost` (`.example.com` covers subdomains, `*` any)                  |
+| `--allowed-origins`                                            | none                               | other sites whose pages may connect, such as a page that embeds voxl's client (`*` any site)                               |
+| `--tls`                                                        | `false`                            | serve HTTPS with a certificate from a root CA made on first start and reused, installable from `/ca` (see [HTTPS](#https)) |
+| `--tls-cert`, `--tls-key`                                      | none                               | serve HTTPS with this PEM certificate chain and key                                                                        |
+| `--files-root`                                                 | `$HOME`                            | folder the Files panel can see; nothing outside it is reachable                                                            |
+| `--upload-dir`                                                 | `Downloads`                        | folder (under the root) the panel opens and uploads into; created on first upload                                          |
+| `--max-upload-mb`                                              | `0` (no limit)                     | largest accepted upload                                                                                                    |
+| `--max-record-seconds`                                         | `300`                              | longest recording (`/record`)                                                                                              |
+| `--convert-threads`, `--coalesce-us`                           | `4`, `0`                           | tuning                                                                                                                     |
 
 ### Dropping files into the desktop
 
@@ -177,10 +177,14 @@ voxl asks for a password before it shows the desktop or takes input, files or AP
 calls. Give it one with `--basic-auth-password` or `VOXL_PASSWORD`; otherwise it makes
 one up when it starts and prints a link that signs you in. There are three ways in:
 
-- **The link**: `http://host:6901/?token=<password>`. The page passes the password on to
-  its own connections, so the link also works as an iframe's `src`.
-- **The browser's sign-in prompt**, which voxl's page brings up: any user name (unless
-  `--basic-auth-user` names one) and the password. Password managers offer to save it.
+- **The link**: `http://host:6901/#token=<password>`. The browser never sends the part after
+  `#` to the server: the page reads the password, takes it out of the address bar and passes
+  it on to its own connections. `?token=<password>` still works, but it's sent to the server
+  and kept in logs and history, so prefer `#token=`. The page itself opens without a
+  password (it holds no data), so the link also works as an iframe's `src`.
+- **The browser's sign-in prompt** isn't shown on the page any more. With
+  `--basic-auth-user` (or any user name), use the link, or put the credentials in the URL:
+  `https://user:password@host:6901/`.
 - **For programs**: `Authorization: Bearer <password>`, or `curl -u :<password>`.
 
 The page's scripts and `/healthz` load without it. If voxl sits behind a proxy that signs
@@ -314,12 +318,29 @@ and Windows restores the original mode when voxl exits.
 ### HTTPS
 
 `--tls-cert` and `--tls-key` serve HTTPS with a PEM certificate chain and key you
-provide. `--tls` on its own makes a self-signed certificate on first start and reuses it
-after that, so each browser asks to trust it only once. It's kept in `VOXL_TLS_DIR` if
-set, otherwise `%LOCALAPPDATA%\voxl` on Windows or `~/.config/voxl` elsewhere, and names
-`localhost`, the machine's host name, the `--addr` address and the `--allowed-hosts`
-names; delete it to make a new one. Over HTTPS, open `https://`: a browser that asks for
-`http://` on the same port gets an invalid response.
+provide. `--tls` on its own makes a root CA and a certificate that CA signs, on first
+start, and reuses both after that. The certificate names `localhost`, the machine's host
+name, the `--addr` address and the `--allowed-hosts` names. They're kept in `VOXL_TLS_DIR`
+if set, otherwise `%LOCALAPPDATA%\voxl` on Windows or `~/.config/voxl` elsewhere; delete
+`voxl-tls-ca.pem` to make new ones.
+
+Install the CA once, and the browser trusts the certificate without a warning. voxl serves
+a page with the install steps for macOS, Windows, iOS, Android, Firefox and Linux at
+`http://HOST:PORT/ca`, with a download link for the CA (DER, `voxl-ca.crt`) and its SHA-256
+fingerprint. The same routes work over HTTPS. Plain HTTP serves nothing else: any other
+request redirects to HTTPS, so a password never crosses it. Fetch the CA on a network you
+trust, and compare its fingerprint with the one voxl logs at startup.
+
+### .env
+
+A `.env` file in the working directory sets environment variables before voxl starts
+(`VOXL_PASSWORD`, `VOXL_TLS_DIR` and the others voxl reads from the environment). `HOST`
+and `PORT` set the listen address and port when `--addr` and `--port` are absent, and
+`AUDIO_ENABLED` and `MIC_ENABLED` stand in for `--audio-enabled` and `--microphone-enabled`,
+`TLS`, `TLS_CERT` and `TLS_KEY` for `--tls`, `--tls-cert` and `--tls-key`, and
+`ALLOWED_HOSTS` and `ALLOWED_ORIGINS` for `--allowed-hosts` and `--allowed-origins`. A
+variable already set in the shell keeps its value. `.env` is git-ignored. Flags aren't
+read from it.
 
 ```sh
 voxl --addr=0.0.0.0 --tls

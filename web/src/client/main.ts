@@ -15,6 +15,7 @@ import { createResize } from './resize';
 import { setupToolbar } from './toolbar';
 import { createVideo } from './video';
 import { createZoom } from './zoom';
+import { searchWithToken } from './token';
 
 /**
  * Commands a read-only viewer sends: acks, video and audio on/off, keyframe requests
@@ -55,8 +56,8 @@ function main() {
 
 	const wsUrl = new URL('ws', location.href);
 	wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-	wsUrl.search = location.search;
-	const worker = new Worker('worker.js' + location.search);
+	wsUrl.search = searchWithToken();
+	const worker = new Worker('worker.js' + searchWithToken());
 	const post = (m: ToWorker, transfer: Transferable[] = []) =>
 		worker.postMessage(m, transfer);
 	const app: App = {
