@@ -93,6 +93,20 @@ fn named(keysym: u32) -> Option<u16> {
     })
 }
 
+/// Decode a printable X11 keysym (Latin-1 `<= 0xff`, or Unicode `0x0100_0000 + cp`).
+/// Unhandled X11 function/modifier keysyms (such as `0xffe5` CapsLock or `F21`–`F24`)
+/// return `None` instead of being misread as Unicode code points (e.g. U+FFE5 `￥`).
+fn keysym_to_char(keysym: u32) -> Option<char> {
+    let cp = if keysym >= 0x0100_0000 {
+        keysym - 0x0100_0000
+    } else if keysym <= 0xff {
+        keysym
+    } else {
+        return None;
+    };
+    char::from_u32(cp)
+}
+
 /// Shift and Option as UCKeyTranslate modifier states (Carbon modifiers >> 8).
 const UC_SHIFT: u32 = 0x02;
 const UC_OPTION: u32 = 0x08;
@@ -380,13 +394,7 @@ impl Injector {
             self.key_event(kc, true, self.flags(), false);
             return;
         }
-        // Printable: Latin-1 keysyms are the code point, others 0x01000000 + code point.
-        let cp = if keysym >= 0x0100_0000 {
-            keysym - 0x0100_0000
-        } else {
-            keysym
-        };
-        let Some(c) = char::from_u32(cp) else {
+        let Some(c) = keysym_to_char(keysym) else {
             return;
         };
         if self.chars_at.elapsed() > Duration::from_secs(3) {
@@ -495,4 +503,21 @@ pub fn spawn(
         })
         .unwrap();
     Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_unhandled_x11_non_printable_keysyms() {
+        assert_eq!(keysym_to_char(0xffe5), None); // XK_Caps_Lock (must not become U+FFE5 '￥')
+        assert_eq!(keysym_to_char(0xffe6), None); // XK_Shift_Lock
+        assert_eq!(keysym_to_char(0xffd2), None); // XK_F21 (unmapped on macOS)
+        assert_eq!(keysym_to_char(0xfe00), None);
+        assert_eq!(keysym_to_char(b'a' as u32), Some('a'));
+        assert_eq!(keysym_to_char(0xe7), Some('ç'));
+        assert_eq!(keysym_to_char(0x0100_20ac), Some('€'));
+        assert_eq!(keysym_to_char(0x0100_ffe5), Some('￥')); // explicit Unicode Yen still works
+    }
 }
