@@ -276,7 +276,9 @@ the display falls asleep under a running voxl, voxl exits; run it under launchd 
 | `--show-cursor`        | `false` (`true` with `--read-only`) | include the host cursor in the video stream (for viewers/observers)                    |
 
 The other flags work as on Linux; `--audio-device-name`, `--microphone-fifo` and the
-rounded-corner flags don't apply.
+rounded-corner flags don't apply. Dynamic resolution picks the largest display mode that
+fits the viewer's window, and the display gets its own mode back when the last viewer
+leaves.
 
 ### Windows
 
@@ -309,7 +311,7 @@ from "CABLE Output".
 
 The other flags work as on Linux; `--microphone-fifo` and the rounded-corner flags don't
 apply. Dynamic resolution picks the largest display mode that fits the viewer's window,
-and Windows restores the original mode when voxl exits.
+and the display gets its own mode back when the last viewer leaves (or voxl exits).
 
 ### HTTPS
 

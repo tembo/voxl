@@ -234,6 +234,9 @@ pub struct Stats {
     pub send_lat_us: AtomicU64,
 }
 
+/// A `resize_req` for the display's own mode. `fit` never returns it.
+pub const RESTORE: (u32, u32) = (0, 0);
+
 pub struct Hub {
     #[cfg(target_os = "macos")]
     pub display_req: Mutex<Option<crate::mac::DisplayRequest>>,
@@ -256,7 +259,10 @@ pub struct Hub {
     pub input: Mutex<Option<std::sync::mpsc::Sender<crate::input::InputEvent>>>,
     pub last_clipboard: Mutex<Option<String>>,
     /// Desktop size a client asked for (dynamic resolution), applied by the video thread.
+    /// `RESTORE` asks for the display's own mode back.
     pub resize_req: Mutex<Option<(u32, u32)>>,
+    /// The display is in a mode a viewer asked for rather than its own (see `set_resized`).
+    resized: AtomicBool,
     /// Largest desktop size (Some when dynamic resolution is on).
     pub resize_max: Mutex<Option<(u32, u32)>>,
     /// Server settings sent in every `hello` besides the geometry (audio, files, ...).
@@ -286,6 +292,7 @@ impl Hub {
             input: Mutex::new(None),
             last_clipboard: Mutex::new(None),
             resize_req: Mutex::new(None),
+            resized: AtomicBool::new(false),
             resize_max: Mutex::new(None),
             hello_extra: Mutex::new(serde_json::Map::new()),
             snapshots: Mutex::new(Vec::new()),
@@ -327,8 +334,28 @@ impl Hub {
     }
 
     pub fn remove_client(&self, id: u64) {
-        self.clients.lock().retain(|c| c.id != id);
+        let mut clients = self.clients.lock();
+        clients.retain(|c| c.id != id);
+        self.restore_if_unwatched(&clients);
+        drop(clients);
         self.wake();
+    }
+
+    /// From the video thread after it applies a size: whether the display is now in a
+    /// mode other than its own. A Mac's or PC's display would otherwise stay in the
+    /// last viewer's mode until voxl exits, so once nobody is watching (the last
+    /// viewer may have left while the mode was changing) it gets its own back.
+    pub fn set_resized(&self, resized: bool) {
+        // Under the clients lock, so a viewer leaving can't slip between the two.
+        let clients = self.clients.lock();
+        self.resized.store(resized, Ordering::Relaxed);
+        self.restore_if_unwatched(&clients);
+    }
+
+    fn restore_if_unwatched(&self, clients: &[Arc<Client>]) {
+        if clients.is_empty() && self.resized.load(Ordering::Relaxed) {
+            *self.resize_req.lock() = Some(RESTORE);
+        }
     }
 
     pub fn video_clients(&self) -> Vec<Arc<Client>> {
@@ -392,5 +419,39 @@ impl Hub {
             client.send(Out::Text("{\"t\":\"close\"}".into()));
         }
         Some(crate::mac::DisplayRequest { id, sender, ready })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn viewer(hub: &Hub) -> Arc<Client> {
+        hub.add_client(mpsc::unbounded_channel().0)
+    }
+
+    #[test]
+    fn last_viewer_leaving_restores_a_resized_display() {
+        let hub = Hub::new();
+        let a = viewer(&hub);
+        hub.remove_client(a.id);
+        assert_eq!(*hub.resize_req.lock(), None, "display in its own mode");
+
+        let (a, b) = (viewer(&hub), viewer(&hub));
+        hub.set_resized(true);
+        hub.remove_client(a.id);
+        assert_eq!(*hub.resize_req.lock(), None, "another viewer is watching");
+        hub.remove_client(b.id);
+        assert_eq!(*hub.resize_req.lock(), Some(RESTORE));
+    }
+
+    #[test]
+    fn viewer_leaving_during_a_mode_change_still_restores() {
+        // The video thread reports the new mode only after the viewer has gone.
+        let hub = Hub::new();
+        let a = viewer(&hub);
+        hub.remove_client(a.id);
+        hub.set_resized(true);
+        assert_eq!(*hub.resize_req.lock(), Some(RESTORE));
     }
 }
