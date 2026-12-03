@@ -14,6 +14,7 @@ mod convert;
 mod corners;
 #[cfg(target_os = "linux")]
 mod desktop;
+mod dotenv;
 mod encoder;
 #[cfg(target_os = "linux")]
 mod file_drop;
@@ -68,6 +69,23 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> HashMap<String, String>
         }
         i += 1;
     }
+    // AUDIO_ENABLED, MIC_ENABLED, TLS, TLS_CERT, TLS_KEY, ALLOWED_HOSTS and ALLOWED_ORIGINS (which a .env file can set) stand in for their flags
+    // when those are absent. A flag wins, as do the other environment variables.
+    for (env, flag) in [
+        ("AUDIO_ENABLED", "audio-enabled"),
+        ("MIC_ENABLED", "microphone-enabled"),
+        ("TLS", "tls"),
+        ("TLS_CERT", "tls-cert"),
+        ("TLS_KEY", "tls-key"),
+        ("ALLOWED_HOSTS", "allowed-hosts"),
+        ("ALLOWED_ORIGINS", "allowed-origins"),
+    ] {
+        if !m.contains_key(flag) {
+            if let Some(v) = std::env::var(env).ok().filter(|v| !v.trim().is_empty()) {
+                m.insert(flag.into(), v.trim().to_string());
+            }
+        }
+    }
     m
 }
 
@@ -82,6 +100,62 @@ pub(crate) fn truthy(v: Option<&String>, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+/// The host people are shown for a listen address: the address itself, bracketed when it's
+/// IPv6. A wildcard (0.0.0.0, ::) shows the address this machine uses on the network, else
+/// its host name.
+fn shown_host(addr: &str) -> String {
+    let host = match addr {
+        "0.0.0.0" | "::" => lan_ip()
+            .or_else(machine_name)
+            .unwrap_or_else(|| "localhost".into()),
+        a => a.to_string(),
+    };
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    }
+}
+
+/// The IPv4 address the default route uses. Connecting a UDP socket sends no packet.
+fn lan_ip() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then(|| ip.to_string())
+}
+
+/// The page title when --title is absent: "{machine} - voxl", with the machine's host name.
+fn default_title() -> String {
+    match machine_name() {
+        Some(name) => format!("{name} - voxl"),
+        None => "Voxl Computer Stream".into(),
+    }
+}
+
+/// This machine's host name, or `None` if the system won't say.
+#[cfg(unix)]
+fn machine_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most buf.len() bytes into buf.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0;
+    if !ok {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec())
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+/// This machine's host name, or `None` if the system won't say.
+#[cfg(not(unix))]
+fn machine_name() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
 /// Runs the server with these command-line flags (without the program name) until it's
 /// told to stop. Takes over the calling thread, which on macOS has to be the main thread.
 pub fn run(args: impl IntoIterator<Item = String>) {
@@ -90,9 +164,15 @@ pub fn run(args: impl IntoIterator<Item = String>) {
     if help::print_if_asked(&args) {
         return;
     }
+    // A .env in the working directory sets the variables voxl reads (see dotenv.rs). It's read
+    // before the arguments and the logger, and before any thread starts.
+    let dotenv = dotenv::load(std::path::Path::new(".env"));
     let a = parse_args(args);
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
+    if dotenv > 0 {
+        log::info!("read {dotenv} variable(s) from .env");
+    }
     // A panic on any thread ends the process, as in voxl's own release build (panic = "abort"),
     // rather than leaving the server up without that thread when the embedder unwinds.
     #[cfg(panic = "unwind")]
@@ -138,11 +218,18 @@ async fn serve(a: HashMap<String, String>) {
     } else {
         "0.0.0.0"
     };
+    // A flag wins over the HOST and PORT environment variables (which a .env file can set).
     let addr = a
         .get("addr")
         .cloned()
+        .or_else(|| std::env::var("HOST").ok().filter(|h| !h.trim().is_empty()))
         .unwrap_or_else(|| default_addr.into());
-    let port: u16 = a.get("port").and_then(|p| p.parse().ok()).unwrap_or(6901);
+    let port: u16 = a
+        .get("port")
+        .cloned()
+        .or_else(|| std::env::var("PORT").ok())
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or(6901);
     let ncpu = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4) as u32;
@@ -367,10 +454,7 @@ async fn serve(a: HashMap<String, String>) {
             std::time::Duration::from_secs_f64(range_max(a.get("max-record-seconds"), 300.0)),
         ),
         // --title: the browser tab's title.
-        index: server::index_html(
-            a.get("title")
-                .map_or("Voxl Computer Stream", |t| t.as_str()),
-        ),
+        index: server::index_html(&a.get("title").cloned().unwrap_or_else(default_title)),
         favicon,
         favicon_type,
     };
@@ -423,23 +507,28 @@ async fn serve(a: HashMap<String, String>) {
         tls::from_args(&a, names)
     };
     let scheme = if tls.is_some() { "https" } else { "http" };
+    let has_ca = tls.as_ref().is_some_and(|t| t.ca.is_some());
     let listener = tokio::net::TcpListener::bind((addr.as_str(), port))
         .await
         .expect("bind");
     log::info!("listening on {scheme}://{addr}:{port}");
-    // Where to point a browser on this machine.
-    let page = match addr.as_str() {
-        "0.0.0.0" | "::" => format!("{scheme}://localhost:{port}/"),
-        a if a.contains(':') => format!("{scheme}://[{a}]:{port}/"),
-        a => format!("{scheme}://{a}:{port}/"),
-    };
+    // The address people are shown: the one voxl listens on, or for a wildcard the address
+    // this machine uses on the network.
+    let host = shown_host(&addr);
+    let page = format!("{scheme}://{host}:{port}/");
+    if has_ca {
+        // The CA is fetched over plain HTTP on the same port, see tls.rs.
+        log::info!(
+            "install the root CA from http://{host}:{port}/ca (compare its SHA-256 with the one logged above)"
+        );
+    }
     match &login {
         Some((l, true)) => log::info!(
-            "open {page}?token={} to sign in (the password is {0}; choose one with --basic-auth-password or VOXL_PASSWORD)",
+            "open {page}#token={} to sign in (the password is {0}; choose one with --basic-auth-password or VOXL_PASSWORD)",
             l.password()
         ),
         Some((_, false)) => log::info!(
-            "login on: sign in at {page} with the password, or open {page}?token=<password>"
+            "login on: sign in at {page} with the password, or open {page}#token=<password>"
         ),
         None => log::info!("login off (--enable-basic-auth=false): anyone who reaches {page} can use this desktop"),
     }
@@ -461,12 +550,61 @@ async fn serve(a: HashMap<String, String>) {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         std::process::exit(0);
     });
-    if let Some(config) = tls {
-        return tls::serve(listener, app, config).await;
+    if let Some(tls) = tls {
+        return tls::serve(listener, app, tls).await;
     }
     use axum::serve::ListenerExt;
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
     });
     axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod env_flag_tests {
+    use super::*;
+
+    /// A specific address is shown as it is, IPv6 in brackets; a wildcard shows a real address.
+    #[test]
+    fn shown_host_follows_the_listen_address() {
+        assert_eq!(shown_host("192.168.1.186"), "192.168.1.186");
+        assert_eq!(shown_host("::1"), "[::1]");
+        let wildcard = shown_host("0.0.0.0");
+        assert!(!wildcard.is_empty() && wildcard != "0.0.0.0", "{wildcard}");
+    }
+
+    /// The environment variables stand in for absent flags, and a flag wins over them.
+    #[test]
+    fn environment_stands_in_for_absent_flags() {
+        std::env::set_var("TLS", "true");
+        std::env::set_var("TLS_CERT", "/env/cert.pem");
+        std::env::set_var("TLS_KEY", "/env/key.pem");
+        std::env::set_var("MIC_ENABLED", "true");
+        std::env::set_var("AUDIO_ENABLED", "false");
+        let m = parse_args(["--tls-key=/flag/key.pem".to_string()]);
+        assert_eq!(m.get("tls").map(String::as_str), Some("true"));
+        assert_eq!(m.get("tls-cert").map(String::as_str), Some("/env/cert.pem"));
+        assert_eq!(m.get("tls-key").map(String::as_str), Some("/flag/key.pem"));
+        assert_eq!(
+            m.get("microphone-enabled").map(String::as_str),
+            Some("true")
+        );
+        assert!(!truthy(m.get("audio-enabled"), true));
+        std::env::set_var("ALLOWED_HOSTS", "example.com");
+        let m = parse_args(Vec::<String>::new());
+        assert_eq!(
+            m.get("allowed-hosts").map(String::as_str),
+            Some("example.com")
+        );
+        for v in [
+            "TLS",
+            "TLS_CERT",
+            "TLS_KEY",
+            "MIC_ENABLED",
+            "AUDIO_ENABLED",
+            "ALLOWED_HOSTS",
+        ] {
+            std::env::remove_var(v);
+        }
+    }
 }

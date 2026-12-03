@@ -376,7 +376,9 @@
 			}
 			/* Read-only: nothing on the desktop accepts what the keyboard or trackpad would send. */
 			#tools.read-only #kb-btn,
-			#tools.read-only #tp-btn {
+			#tools.read-only #tp-btn,
+			#tools.read-only #newtab-btn,
+			#tools.read-only #quit-btn {
 				display: none !important;
 			}
 			#tp-btn.on,
@@ -929,6 +931,40 @@
 						stroke-width="2"
 						stroke-linecap="round"
 						stroke-linejoin="round" />
+				</svg>
+			</button>
+			<button
+				id="newtab-btn"
+				class="ib"
+				type="button"
+				title="New tab (Cmd+T on a Mac desktop, Ctrl+T elsewhere)"
+				aria-label="New tab">
+				<svg
+					class="i"
+					viewBox="0 0 24 24"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="2"
+					stroke-linecap="round">
+					<path d="M12 5V19M5 12H19" />
+				</svg>
+			</button>
+			<button
+				id="quit-btn"
+				class="ib"
+				type="button"
+				title="Quit app (sends Cmd+Q to the desktop)"
+				aria-label="Quit app">
+				<svg
+					class="i"
+					viewBox="0 0 24 24"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="2"
+					stroke-linecap="round"
+					stroke-linejoin="round">
+					<path d="M12 3V11" />
+					<path d="M6.3 6.8A8 8 0 1 0 17.7 6.8" />
 				</svg>
 			</button>
 			<button

@@ -1730,6 +1730,7 @@ dependencies = [
  "pkg-config",
  "png",
  "rcgen",
+ "ring",
  "serde",
  "serde_json",
  "tokio",
