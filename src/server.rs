@@ -265,8 +265,18 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         let epoch = s.epoch;
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_millis(500));
+            let mut hidden_ticks: u32 = 0;
             loop {
                 iv.tick().await;
+                if !c.video.load(Ordering::Relaxed) {
+                    hidden_ticks = hidden_ticks.wrapping_add(1);
+                    // Hidden tabs only need a 5 s keepalive instead of 500 ms RTT probes.
+                    if hidden_ticks % 10 != 0 {
+                        continue;
+                    }
+                } else {
+                    hidden_ticks = 0;
+                }
                 let t = epoch.elapsed().as_micros() as u64;
                 c.send(Out::Text(format!("{{\"t\":\"ping\",\"s\":{t}}}")));
             }
@@ -410,9 +420,13 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                 c.started.store(false, Ordering::Relaxed);
                 c.needs_keyframe.store(true, Ordering::Relaxed);
             }
+            s.hub.notify_clients_changed();
             s.hub.wake();
         }
-        "au" => c.audio.store(rest == "1" && s.audio, Ordering::Relaxed),
+        "au" => {
+            c.audio.store(rest == "1" && s.audio, Ordering::Relaxed);
+            s.hub.notify_clients_changed();
+        }
         "mi" => {
             if let Some(tx) = &s.mic {
                 let _ = tx.send(if rest == "1" {

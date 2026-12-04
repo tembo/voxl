@@ -1,7 +1,7 @@
 //! Shared state between media producers (video/audio/cursor/clipboard) and websocket clients.
 
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -204,13 +204,29 @@ pub fn wait_any(w: &[Waitable], timeout_ms: i32) {
     {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
-        let hs: Vec<HANDLE> = w.iter().map(|h| HANDLE(h.as_raw_handle())).collect();
         let ms = if timeout_ms < 0 {
             windows::Win32::System::Threading::INFINITE
         } else {
             timeout_ms as u32
         };
-        unsafe { windows::Win32::System::Threading::WaitForMultipleObjects(&hs, false, ms) };
+        if w.len() <= 4 {
+            let mut stack = [HANDLE::default(); 4];
+            for (dst, h) in stack.iter_mut().zip(w.iter()) {
+                *dst = HANDLE(h.as_raw_handle());
+            }
+            // SAFETY: `stack[..w.len()]` holds live Win32 event handles for this call.
+            unsafe {
+                windows::Win32::System::Threading::WaitForMultipleObjects(
+                    &stack[..w.len()],
+                    false,
+                    ms,
+                )
+            };
+        } else {
+            let hs: Vec<HANDLE> = w.iter().map(|h| HANDLE(h.as_raw_handle())).collect();
+            // SAFETY: `hs` holds live Win32 event handles for this call.
+            unsafe { windows::Win32::System::Threading::WaitForMultipleObjects(&hs, false, ms) };
+        }
     }
 }
 
@@ -241,6 +257,9 @@ pub struct Hub {
     #[cfg(target_os = "macos")]
     pub input_floor: AtomicU64,
     pub clients: Mutex<Vec<Arc<Client>>>,
+    /// Notified whenever a client connects, disconnects, or toggles video/audio state,
+    /// letting idle background threads park without polling.
+    pub clients_changed: Condvar,
     pub next_id: AtomicU64,
     pub stats: Stats,
     pub width: AtomicU32,
@@ -275,6 +294,7 @@ impl Hub {
             #[cfg(target_os = "macos")]
             input_floor: AtomicU64::new(0),
             clients: Mutex::new(Vec::new()),
+            clients_changed: Condvar::new(),
             next_id: AtomicU64::new(1),
             stats: Stats::default(),
             width: AtomicU32::new(0),
@@ -322,13 +342,27 @@ impl Hub {
                 queue_ms: 0.0,
             }),
         });
-        self.clients.lock().push(c.clone());
+        {
+            let mut clients = self.clients.lock();
+            clients.push(c.clone());
+            self.clients_changed.notify_all();
+        }
         c
     }
 
     pub fn remove_client(&self, id: u64) {
-        self.clients.lock().retain(|c| c.id != id);
+        {
+            let mut clients = self.clients.lock();
+            clients.retain(|c| c.id != id);
+            self.clients_changed.notify_all();
+        }
         self.wake();
+    }
+
+    /// Wakes background loops sleeping on client visibility or audio state.
+    pub fn notify_clients_changed(&self) {
+        let _clients = self.clients.lock();
+        self.clients_changed.notify_all();
     }
 
     pub fn video_clients(&self) -> Vec<Arc<Client>> {
@@ -388,9 +422,38 @@ impl Hub {
             .store(self.next_id.load(Ordering::Relaxed), Ordering::Relaxed);
         // Retire their subscriptions too: an old client ignoring close must not
         // stall flow control for the replacement connections.
-        for client in self.clients.lock().drain(..) {
-            client.send(Out::Text("{\"t\":\"close\"}".into()));
+        {
+            let mut clients = self.clients.lock();
+            for client in clients.drain(..) {
+                client.send(Out::Text("{\"t\":\"close\"}".into()));
+            }
+            self.clients_changed.notify_all();
         }
         Some(crate::mac::DisplayRequest { id, sender, ready })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clients_changed_wakes_waiter_on_join_and_visibility_toggle() {
+        let hub = Hub::new();
+        let hub2 = hub.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut clients = hub2.clients.lock();
+            while !clients.iter().any(|c| c.video.load(Ordering::Relaxed)) {
+                hub2.clients_changed.wait(&mut clients);
+            }
+            clients.len()
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.video.store(true, Ordering::Relaxed);
+        hub.notify_clients_changed();
+        assert_eq!(waiter.join().expect("waiter joined"), 1);
+        hub.remove_client(c.id);
+        assert!(hub.clients.lock().is_empty());
     }
 }
