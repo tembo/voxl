@@ -15,6 +15,7 @@
 //! the fixed-size part only), so buffers are read through pipewire-sys.
 
 use super::capture::{Frame, FrameQueue, Rect};
+use super::StreamStatus;
 use crate::hub::Hub;
 use pipewire as pw;
 use pw::spa;
@@ -30,6 +31,7 @@ pub fn spawn(
     cfg: &super::Config,
     frames: Arc<FrameQueue>,
     hub: Arc<Hub>,
+    status: Arc<StreamStatus>,
 ) -> Result<(), String> {
     let fps = cfg.fps.max(1);
     let cursor = !cfg.embed_cursor;
@@ -38,7 +40,7 @@ pub fn spawn(
         .name("pipewire".into())
         .spawn(move || {
             let q = frames.clone();
-            if let Err(e) = run(fd, node_id, fps, cursor, frames, hub, &ready_tx) {
+            if let Err(e) = run(fd, node_id, fps, cursor, frames, hub, status, &ready_tx) {
                 let _ = ready_tx.send(Err(e.clone()));
                 q.end(format!("portal: PipeWire: {e}"));
             }
@@ -55,6 +57,7 @@ type CursorShape = (u32, u32, (u32, u32), Vec<u8>);
 struct State {
     frames: Arc<FrameQueue>,
     hub: Arc<Hub>,
+    status: Arc<StreamStatus>,
     info: spa::param::video::VideoInfoRaw,
     have_format: bool,
     cursor: bool,
@@ -213,6 +216,7 @@ fn buffers_pod() -> Vec<u8> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     fd: OwnedFd,
     node_id: u32,
@@ -220,6 +224,7 @@ fn run(
     cursor: bool,
     frames: Arc<FrameQueue>,
     hub: Arc<Hub>,
+    status: Arc<StreamStatus>,
     ready: &std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     pw::init();
@@ -257,6 +262,7 @@ fn run(
     let state = State {
         frames: frames.clone(),
         hub,
+        status,
         info: Default::default(),
         have_format: false,
         cursor,
@@ -295,6 +301,7 @@ fn run(
             }
             st.have_format = true;
             let i = st.info;
+            st.status.negotiated(i.size().width, i.size().height);
             log::info!(
                 "portal: stream format {:?} {}x{}, at most {:.1} fps",
                 i.format(),

@@ -1,5 +1,6 @@
 //! Input from viewers into the desktop, through the backend (backend.rs): XTEST on an
-//! X11 display (input_x11.rs).
+//! X11 display (input_x11.rs), or in a build with the experimental portal backend, libei
+//! (portal/input.rs).
 //!
 //! server.rs turns the client's commands (web/src/protocol.ts) into `InputEvent`s and
 //! sends them to the input thread `spawn` starts, in order, on one channel. The thread
@@ -55,8 +56,7 @@ pub fn spawn(
         Backend::X11 { display } => {
             crate::input_x11::spawn(display.clone(), clipboard, px_per_notch)
         }
-        // View only: viewers' input goes nowhere.
         #[cfg(feature = "portal")]
-        Backend::Portal(_) => Ok(mpsc::channel().0),
+        Backend::Portal(session) => crate::portal::input::spawn(session, clipboard, px_per_notch),
     }
 }

@@ -401,6 +401,11 @@ async fn serve(a: HashMap<String, String>) {
             log::error!("{e}");
             std::process::exit(1);
         });
+    // voxl on a desktop through the portal runs in a terminal on that desktop: closing
+    // the terminal (SIGHUP) releases held keys, as Ctrl+C does. X11 keeps SIGHUP's
+    // default.
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    let on_hangup = !backend.is_x11();
     let state = server::AppState {
         hub: hub.clone(),
         audio: audio_on,
@@ -500,7 +505,19 @@ async fn serve(a: HashMap<String, String>) {
             use tokio::signal::unix::{signal, SignalKind};
             let mut term = signal(SignalKind::terminate()).unwrap();
             let mut int = signal(SignalKind::interrupt()).unwrap();
+            #[cfg(not(all(target_os = "linux", feature = "portal")))]
             tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+            #[cfg(all(target_os = "linux", feature = "portal"))]
+            {
+                let mut hup = on_hangup.then(|| signal(SignalKind::hangup()).unwrap());
+                let hangup = async {
+                    match hup.as_mut() {
+                        Some(h) => drop(h.recv().await),
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hangup => {} }
+            }
         }
         #[cfg(windows)]
         let _ = tokio::signal::ctrl_c().await;

@@ -64,6 +64,8 @@ pub struct FrameQueue {
     slot: Mutex<Slot>,
     /// Readable while a frame (or the end of the stream) waits.
     event: OwnedFd,
+    /// voxl is closing the session: the stream ending is expected, not an error.
+    closing: std::sync::atomic::AtomicBool,
 }
 
 impl FrameQueue {
@@ -76,6 +78,7 @@ impl FrameQueue {
             slot: Mutex::new(Slot::default()),
             // A new descriptor that nothing else owns.
             event: unsafe { OwnedFd::from_raw_fd(fd) },
+            closing: Default::default(),
         })
     }
 
@@ -111,8 +114,18 @@ impl FrameQueue {
     /// Producer: the stream is gone (portal session closed, PipeWire error); capture
     /// fails with `why`, which ends voxl as an X server going away does.
     pub fn end(&self, why: String) {
+        if self.closing.load(std::sync::atomic::Ordering::Relaxed) {
+            log::debug!("{why} (closing)");
+            return;
+        }
         self.slot.lock().ended = Some(why);
         self.signal();
+    }
+
+    /// voxl is closing the session (shutdown): the stream ending is no error.
+    pub(super) fn closing(&self) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn signal(&self) {
@@ -456,7 +469,7 @@ mod tests {
 
     #[test]
     fn odd_sizes_stream_even() {
-        let s = Session::for_test();
+        let s = Session::for_test(crate::hub::Hub::new());
         s.frames.push(full(1921, 1081, 7));
         let mut c = Capturer::new(&s).unwrap();
         assert_eq!((c.state.width, c.state.height), (1920, 1080));
@@ -484,7 +497,7 @@ mod tests {
         c.pump().unwrap();
         assert!(c.needs_rebuild());
         // Too small to stream at all.
-        let s = Session::for_test();
+        let s = Session::for_test(crate::hub::Hub::new());
         s.frames.push(full(1, 720, 0));
         assert!(Capturer::new(&s).is_err());
     }

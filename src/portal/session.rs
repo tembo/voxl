@@ -1,7 +1,14 @@
 //! The portal handshake (see mod.rs) on a thread of its own: ashpd is async, and the
 //! session has to stay open, and be watched, for as long as voxl runs.
+//!
+//! With --read-only the session is a plain ScreenCast one: the dialog asks to share the
+//! screen only, not for control of the keyboard and pointer, and its grant has a
+//! restore token of its own (`Config::token_path` names a different file).
 
 use super::{Config, StreamInfo};
+use ashpd::desktop::remote_desktop::{
+    ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions,
+};
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
     StartCastOptions, Stream,
@@ -18,6 +25,23 @@ const CONSENT_TIMEOUT: Duration = Duration::from_secs(300);
 pub struct Opened {
     pub stream: StreamInfo,
     pub pipewire: OwnedFd,
+    pub eis: Option<OwnedFd>,
+    /// Ends the session at shutdown.
+    pub close: Closer,
+}
+
+/// Asks the session thread to close the portal session (`Session::close`).
+pub struct Closer(Option<tokio::sync::oneshot::Sender<std::sync::mpsc::SyncSender<()>>>);
+
+impl Closer {
+    /// Closes the session; true once the portal has answered, false after `timeout`.
+    pub fn close(mut self, timeout: Duration) -> bool {
+        let Some(tx) = self.0.take() else {
+            return false;
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(done_tx).is_ok() && done_rx.recv_timeout(timeout).is_ok()
+    }
 }
 
 /// Opens the session and keeps it open on a thread that exits voxl when the portal
@@ -26,6 +50,7 @@ pub fn open(cfg: &Config) -> Result<Opened, String> {
     let (tx, rx) = std::sync::mpsc::channel::<Result<Opened, String>>();
     let token_path = cfg.token_path.clone();
     let embed_cursor = cfg.embed_cursor;
+    let screencast_only = cfg.read_only;
     std::thread::Builder::new()
         .name("portal".into())
         .spawn(move || {
@@ -39,7 +64,7 @@ pub fn open(cfg: &Config) -> Result<Opened, String> {
                     return;
                 }
             };
-            rt.block_on(run(token_path, embed_cursor, tx));
+            rt.block_on(run(token_path, embed_cursor, screencast_only, tx));
         })
         .map_err(|e| e.to_string())?;
     rx.recv()
@@ -62,11 +87,21 @@ where
 
 /// The open session and the proxy it was made with, kept for as long as voxl runs (the
 /// proxy is only held, never read).
-type Held = (ashpd::desktop::Session<Screencast>, Screencast);
+enum Held {
+    Remote {
+        session: ashpd::desktop::Session<RemoteDesktop>,
+        _proxy: RemoteDesktop,
+    },
+    Cast {
+        session: ashpd::desktop::Session<Screencast>,
+        _proxy: Screencast,
+    },
+}
 
 async fn run(
     token_path: Option<std::path::PathBuf>,
     embed_cursor: bool,
+    screencast_only: bool,
     tx: std::sync::mpsc::Sender<Result<Opened, String>>,
 ) {
     // A start may use up the saved token (the portal spec allows single-use tokens) and
@@ -76,10 +111,16 @@ async fn run(
         Some(p) => lock_token(p).await,
         None => None,
     };
-    let started = start_screencast(token_path.as_deref(), embed_cursor).await;
+    let started = if screencast_only {
+        start_screencast(token_path.as_deref(), embed_cursor).await
+    } else {
+        start(token_path.as_deref(), embed_cursor).await
+    };
     drop(lock);
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     let held = match started {
-        Ok((held, opened)) => {
+        Ok((held, mut opened)) => {
+            opened.close = Closer(Some(close_tx));
             let _ = tx.send(Ok(opened));
             held
         }
@@ -88,13 +129,36 @@ async fn run(
             return;
         }
     };
-    // Closed: the user revoked the grant (KDE's "stop" in the system tray) or the portal
-    // ended the session.
-    let why = closed(&held.0).await;
-    log::error!("portal: {why}; exiting");
-    // Give the log a moment, then exit as voxl does when an X server goes away.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    std::process::exit(1);
+    let watch = async {
+        match &held {
+            Held::Remote { session, .. } => closed(session).await,
+            Held::Cast { session, .. } => closed(session).await,
+        }
+    };
+    tokio::select! {
+        // Closed: the user revoked the grant (KDE's "stop" in the system tray) or the
+        // portal ended the session.
+        why = watch => {
+            log::error!("portal: {why}; exiting");
+            // Give the log a moment, then exit as voxl does when an X server goes away.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            std::process::exit(1);
+        }
+        // voxl is shutting down (`Session::close`).
+        Ok(done) = close_rx => {
+            let r = match &held {
+                Held::Remote { session, .. } => session.close().await,
+                Held::Cast { session, .. } => session.close().await,
+            };
+            match r {
+                Ok(()) => log::info!("portal: session closed"),
+                Err(e) => log::warn!("portal: closing the session: {e}"),
+            }
+            let _ = done.send(());
+            // The process exits shortly; keep the proxies until it does.
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 type Started = (Held, Opened);
@@ -214,7 +278,7 @@ fn select_stream(streams: &[StreamInfo]) -> Result<StreamInfo, String> {
     })
 }
 
-/// A ScreenCast session (screen sharing, no input).
+/// --read-only: a ScreenCast session (screen sharing, no input).
 async fn start_screencast(
     token_path: Option<&Path>,
     embed_cursor: bool,
@@ -264,7 +328,114 @@ async fn start_screencast(
         .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
         .await
         .map_err(|e| format!("portal: OpenPipeWireRemote: {e}"))?;
-    Ok(((session, screencast), Opened { stream, pipewire }))
+    Ok((
+        Held::Cast {
+            session,
+            _proxy: screencast,
+        },
+        Opened {
+            stream,
+            pipewire,
+            eis: None,
+            close: Closer(None),
+        },
+    ))
+}
+
+async fn start(token_path: Option<&Path>, embed_cursor: bool) -> Result<Started, String> {
+    let token = token_path.and_then(load_token);
+    let remote = RemoteDesktop::new()
+        .await
+        .map_err(|e| format!("portal: RemoteDesktop unavailable: {e}"))?;
+    let screencast = Screencast::new()
+        .await
+        .map_err(|e| format!("portal: ScreenCast unavailable: {e}"))?;
+    if remote.version() < 2 {
+        return Err(format!(
+            "portal: RemoteDesktop version {} has no ConnectToEIS (needs 2)",
+            remote.version()
+        ));
+    }
+    let cursor_mode = cursor_mode(&screencast, embed_cursor).await;
+    let session = remote
+        .create_session(CreateSessionOptions::default())
+        .await
+        .map_err(|e| format!("portal: CreateSession: {e}"))?;
+    // For a RemoteDesktop session the restore token goes with SelectDevices.
+    remote
+        .select_devices(
+            &session,
+            SelectDevicesOptions::default()
+                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(token.as_deref()),
+        )
+        .await
+        .map_err(|e| format!("portal: SelectDevices: {e}"))?
+        .response()
+        .map_err(|e| format!("portal: SelectDevices: {e}"))?;
+    screencast
+        .select_sources(
+            &session,
+            SelectSourcesOptions::default()
+                .set_cursor_mode(cursor_mode)
+                .set_sources(SourceType::MONITOR)
+                .set_multiple(false),
+        )
+        .await
+        .map_err(|e| format!("portal: SelectSources: {e}"))?
+        .response()
+        .map_err(|e| format!("portal: SelectSources: {e}"))?;
+    starting(&token);
+    let started = remote.start(&session, None, StartOptions::default());
+    let Some(request) = consent(started, "remote control").await else {
+        let _ = session.close().await;
+        return Err("portal: nobody approved the remote desktop dialog in time".into());
+    };
+    let resp = request?
+        .response()
+        .map_err(|e| format!("portal: remote desktop was not granted ({e})"))?;
+    keep_token(resp.restore_token(), token_path);
+    let devices = resp.devices();
+    let stream = match pick_stream(resp.streams()) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(e);
+        }
+    };
+    log::info!("portal: input devices granted: {devices:?}");
+    let pipewire = screencast
+        .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+        .await
+        .map_err(|e| format!("portal: OpenPipeWireRemote: {e}"))?;
+    let eis = if devices.is_empty() {
+        log::warn!("portal: no input devices granted; viewers can watch but not control");
+        None
+    } else {
+        match remote
+            .connect_to_eis(&session, ConnectToEISOptions::default())
+            .await
+        {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                log::error!("portal: ConnectToEIS: {e}; viewers can watch but not control");
+                None
+            }
+        }
+    };
+    Ok((
+        Held::Remote {
+            session,
+            _proxy: remote,
+        },
+        Opened {
+            stream,
+            pipewire,
+            eis,
+            close: Closer(None),
+        },
+    ))
 }
 
 fn load_token(path: &Path) -> Option<String> {
