@@ -122,8 +122,9 @@ pub(crate) struct Handoff {
     receipts: Vec<String>,
 }
 
+/// XDND is X11's: on the portal backend there is nothing to drop into.
 fn allowed(s: &AppState, headers: &HeaderMap) -> bool {
-    !s.read_only && s.files.upload && headers.contains_key(UPLOAD_HEADER)
+    s.backend.is_x11() && !s.read_only && s.files.upload && headers.contains_key(UPLOAD_HEADER)
 }
 
 pub(crate) async fn start(

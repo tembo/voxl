@@ -48,6 +48,8 @@ pub fn spawn(
         Backend::X11 { display } => {
             crate::desktop_x11::spawn(display.clone(), hub, mode).map(ClipboardHandle::X11)
         }
+        #[cfg(feature = "portal")]
+        Backend::Portal(_) => Err("the portal backend doesn't sync the clipboard".into()),
     }
 }
 

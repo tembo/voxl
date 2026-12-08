@@ -31,6 +31,8 @@ impl Screen {
         match backend {
             Backend::X11 { display } => crate::screen_x11::Screen::open(display.as_deref())
                 .map(|s| Screen::X11(Box::new(s))),
+            #[cfg(feature = "portal")]
+            Backend::Portal(_) => Err("the portal backend can't resize the desktop".into()),
         }
     }
 

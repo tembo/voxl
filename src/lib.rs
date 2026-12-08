@@ -35,6 +35,8 @@ mod login;
 mod mac;
 mod mic;
 mod mp4;
+#[cfg(all(target_os = "linux", feature = "portal"))]
+mod portal;
 mod record;
 #[cfg(target_os = "linux")]
 mod screen;
@@ -50,8 +52,8 @@ mod win;
 mod xdnd;
 
 // The macOS and Windows backends provide the same modules with the same interfaces. On
-// Linux, capture, desktop, input and screen dispatch to the desktop backend (backend.rs):
-// an X11 display, through the *_x11 modules.
+// Linux, capture, desktop, input and screen dispatch to the backend picked at startup
+// (backend.rs): X11 (the *_x11 modules), or the experimental portal backend (portal/).
 #[cfg(target_os = "macos")]
 use mac::{audio, capture, desktop, input, screen};
 #[cfg(windows)]
@@ -143,16 +145,27 @@ async fn serve(a: HashMap<String, String>) {
     mac::init(&a);
     #[cfg(windows)]
     win::init(&a);
+    let hub = hub::Hub::new();
+    // The X11 display, unless a build with the experimental portal backend picks that
+    // (backend.rs).
     #[cfg(target_os = "linux")]
-    let backend = backend::Backend::X11 {
-        display: display.clone(),
-    };
+    let backend = backend::Backend::open(&a, display.clone(), hub.clone()).unwrap_or_else(|e| {
+        log::error!("{e}");
+        std::process::exit(1);
+    });
     // A Mac's or a PC's own screen is only served locally unless --addr says otherwise;
     // a VM's X11 display sits behind the platform's proxy.
     let default_addr = if cfg!(not(target_os = "linux")) {
         "127.0.0.1"
     } else {
         "0.0.0.0"
+    };
+    // So is a live Linux desktop through the portal.
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    let default_addr = if backend.is_x11() {
+        default_addr
+    } else {
+        "127.0.0.1"
     };
     let addr = a
         .get("addr")
@@ -213,7 +226,6 @@ async fn serve(a: HashMap<String, String>) {
         false
     };
 
-    let hub = hub::Hub::new();
     // --read-only: the viewer watches the desktop, it does not drive it. Only the
     // commands watching needs are accepted (see server::READ_ONLY_COMMANDS), uploads
     // are refused, and the page hides the controls that would send anything else.
@@ -271,7 +283,9 @@ async fn serve(a: HashMap<String, String>) {
         .unwrap_or_default();
     if radius > 0 || !named.is_empty() {
         #[cfg(target_os = "linux")]
-        if let Err(e) = corners::spawn(display.clone(), radius, named) {
+        if !backend.is_x11() {
+            log::info!("--round-corners/--round-windows only apply to X11 desktops");
+        } else if let Err(e) = corners::spawn(display.clone(), radius, named) {
             log::warn!("rounded corners unavailable: {e}");
         }
         #[cfg(not(target_os = "linux"))]
@@ -335,6 +349,11 @@ async fn serve(a: HashMap<String, String>) {
         max_upload_bytes: (range_max(a.get("max-upload-mb"), 0.0) * 1048576.0) as u64,
     });
     log::info!("file transfer: {transfers} under {}", files.root.display());
+    // Dropping files into apps (xdnd.rs) needs X11.
+    #[cfg(target_os = "linux")]
+    let file_drop = backend.is_x11() && files.upload;
+    #[cfg(not(target_os = "linux"))]
+    let file_drop = false;
     // --microphone-enabled (as in selkies): browser microphone -> a FIFO that a
     // PulseAudio module-pipe-source reads as the VM's microphone, or on macOS an
     // output device that loops back to an input (BlackHole and the like).
@@ -367,7 +386,7 @@ async fn serve(a: HashMap<String, String>) {
         }
         extra.insert(
             "files".into(),
-            serde_json::json!({"upload": files.upload, "download": files.download, "dir": files.default_dir, "drop": cfg!(target_os = "linux") && files.upload}),
+            serde_json::json!({"upload": files.upload, "download": files.download, "dir": files.default_dir, "drop": file_drop}),
         );
         if resize_on {
             extra.insert(

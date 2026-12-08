@@ -1,5 +1,6 @@
 //! Linux screen capture, from the desktop backend (backend.rs): an X11 display
-//! (capture_x11.rs: XDamage + MIT-SHM, or Xvfb's framebuffer in place).
+//! (capture_x11.rs: XDamage + MIT-SHM, or Xvfb's framebuffer in place), or in a build
+//! with the experimental portal backend, a PipeWire stream (portal/capture.rs).
 //!
 //! video.rs drives a `Capturer` the same way on every platform (mac/capture.rs and
 //! win/capture.rs have the same methods): it waits on `fd()`, calls `pump()` to take in
@@ -49,12 +50,16 @@ impl CaptureState {
 
 pub enum Capturer {
     X11(Box<crate::capture_x11::Capturer>),
+    #[cfg(feature = "portal")]
+    Portal(Box<crate::portal::capture::Capturer>),
 }
 
 macro_rules! delegate {
     ($self:ident, $method:ident $(, $arg:expr)*) => {
         match $self {
             Capturer::X11(c) => c.$method($($arg),*),
+            #[cfg(feature = "portal")]
+            Capturer::Portal(c) => c.$method($($arg),*),
         }
     };
 }
@@ -64,6 +69,8 @@ impl Deref for Capturer {
     fn deref(&self) -> &CaptureState {
         match self {
             Capturer::X11(c) => &c.state,
+            #[cfg(feature = "portal")]
+            Capturer::Portal(c) => &c.state,
         }
     }
 }
@@ -72,6 +79,8 @@ impl DerefMut for Capturer {
     fn deref_mut(&mut self) -> &mut CaptureState {
         match self {
             Capturer::X11(c) => &mut c.state,
+            #[cfg(feature = "portal")]
+            Capturer::Portal(c) => &mut c.state,
         }
     }
 }
@@ -81,6 +90,10 @@ impl Capturer {
         match backend {
             Backend::X11 { display } => crate::capture_x11::Capturer::new(display.as_deref())
                 .map(|c| Self::X11(Box::new(c))),
+            #[cfg(feature = "portal")]
+            Backend::Portal(session) => {
+                crate::portal::capture::Capturer::new(session).map(|c| Self::Portal(Box::new(c)))
+            }
         }
     }
 

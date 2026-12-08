@@ -55,5 +55,8 @@ pub fn spawn(
         Backend::X11 { display } => {
             crate::input_x11::spawn(display.clone(), clipboard, px_per_notch)
         }
+        // View only: viewers' input goes nowhere.
+        #[cfg(feature = "portal")]
+        Backend::Portal(_) => Ok(mpsc::channel().0),
     }
 }

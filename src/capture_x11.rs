@@ -359,7 +359,7 @@ impl Capturer {
 }
 
 /// Pid of the local X server for `display` (":N" or "host:N.S"), from its lock file.
-fn xserver_pid(display: &str) -> Option<u32> {
+pub(crate) fn xserver_pid(display: &str) -> Option<u32> {
     let after = display.rsplit(':').next()?;
     let n: u32 = after.split('.').next()?.parse().ok()?;
     std::fs::read_to_string(format!("/tmp/.X{n}-lock"))
