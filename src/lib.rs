@@ -318,6 +318,14 @@ async fn serve(a: HashMap<String, String>) {
             .cloned()
             .unwrap_or_else(|| "output.monitor".into());
         let br = range_max(a.get("audio-bitrate"), 128000.0) as i32;
+        // A desktop through the portal may have no sandbox sink (portal/audio.rs).
+        #[cfg(all(target_os = "linux", feature = "portal"))]
+        if !backend.is_x11() {
+            audio::spawn_desktop(a.get("audio-device-name").cloned(), br, hub.clone());
+        } else {
+            audio::spawn(dev, br, hub.clone());
+        }
+        #[cfg(not(all(target_os = "linux", feature = "portal")))]
         audio::spawn(dev, br, hub.clone());
     }
 
@@ -372,10 +380,22 @@ async fn serve(a: HashMap<String, String>) {
     let mic_sink = truthy(a.get("microphone-enabled"), false)
         .then(|| win::mic::find_device(a.get("microphone-device").map(|s| s.as_str())))
         .flatten();
+    // A desktop through the portal may have no pipe source: voxl loads its own there
+    // (portal/mic.rs).
+    #[cfg(all(target_os = "linux", feature = "portal", feature = "pulseaudio"))]
+    let spawn_mic = |sink| {
+        if backend.is_x11() {
+            mic::spawn(sink, hub.clone())
+        } else {
+            mic::spawn_desktop(sink, hub.clone())
+        }
+    };
+    #[cfg(not(all(target_os = "linux", feature = "portal", feature = "pulseaudio")))]
+    let spawn_mic = |sink| mic::spawn(sink, hub.clone());
     let mic = truthy(a.get("microphone-enabled"), false)
         .then_some(())
         .and(mic_sink)
-        .map(|sink| mic::spawn(sink, hub.clone()));
+        .map(spawn_mic);
     {
         let mut extra = hub.hello_extra.lock();
         extra.insert("os".into(), std::env::consts::OS.into());
@@ -402,8 +422,8 @@ async fn serve(a: HashMap<String, String>) {
             std::process::exit(1);
         });
     // voxl on a desktop through the portal runs in a terminal on that desktop: closing
-    // the terminal (SIGHUP) releases held keys, as Ctrl+C does. X11 keeps SIGHUP's
-    // default.
+    // the terminal (SIGHUP) releases held keys and removes voxl's microphone input, as
+    // Ctrl+C does. X11 keeps SIGHUP's default.
     #[cfg(all(target_os = "linux", feature = "portal"))]
     let on_hangup = !backend.is_x11();
     let state = server::AppState {

@@ -21,6 +21,8 @@
 //!    session is connected to EIS, the portal's Notify* methods return errors (portal
 //!    spec), so all input goes through EIS.
 //! 4. Clipboard: clipboard.rs.
+//! 5. Desktop audio and the microphone: audio.rs and mic.rs, through the PulseAudio
+//!    protocol (pulse.rs).
 //!
 //! When the session ends (the user revokes it, the portal closes it, the stream fails)
 //! voxl logs why and exits, as it does when an X server goes away.
@@ -28,11 +30,17 @@
 //! To try voxl without touching the desktop, run it in a nested compositor
 //! (`kwin_wayland --virtual` with its own D-Bus, PipeWire and portal).
 
+#[cfg(feature = "pulseaudio")]
+pub mod audio;
 pub mod capture;
 pub mod clipboard;
 mod eis;
 pub mod input;
+#[cfg(feature = "pulseaudio")]
+pub mod mic;
 mod pipewire;
+#[cfg(feature = "pulseaudio")]
+mod pulse;
 pub mod select;
 mod session;
 mod xkb;
