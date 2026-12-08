@@ -63,6 +63,17 @@ jobs:
       - name: Package
         run: nix-shell --arg withRust true --run 'cargo package --locked'
 
+  nix:
+    name: Nix (flake check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      # Builds voxl and the patched Xvfb as `nix run github:tembo/voxl` would, with the
+      # flake's nixpkgs, so its newer TypeScript or Rust breaks the build here first.
+      - name: Flake check
+        run: nix flake check -L
+
   macos:
     name: macOS (rustfmt, clippy)
     runs-on: macos-latest
