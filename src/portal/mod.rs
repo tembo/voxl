@@ -8,16 +8,17 @@
 //!
 //! 1. org.freedesktop.portal.RemoteDesktop: CreateSession, SelectDevices (keyboard +
 //!    pointer, persist_mode 2 with the restore token kept from the last run), then
-//!    ScreenCast.SelectSources on the same session (the whole workspace; cursor_mode
-//!    METADATA so clients draw the cursor as they do on X11, EMBEDDED with
-//!    --show-cursor), Start. Start may answer with a new token (the portal
+//!    ScreenCast.SelectSources on the same session (the whole workspace; one stream per
+//!    monitor with --display, to pick one; a virtual output with --enable-resize, see
+//!    screen.rs; cursor_mode METADATA so clients draw the cursor as they do on X11,
+//!    EMBEDDED with --show-cursor), Start. Start may answer with a new token (the portal
 //!    spec lets a portal make each one single-use; KDE hands back the same one), which
 //!    is saved over the old one (session.rs).
 //! 2. ScreenCast.OpenPipeWireRemote: a PipeWire fd and the stream's node id. A thread
 //!    runs the PipeWire loop, negotiates BGRx/BGRA over shared memory (what convert.rs
 //!    reads), copies each buffer out and pushes it to `Session::frames` with the
 //!    buffer's damage rectangles, and publishes the cursor bitmaps (pipewire.rs). One
-//!    channel (`Control`) pauses and resumes it.
+//!    channel (`Control`) pauses, resumes and resizes it.
 //! 3. RemoteDesktop.ConnectToEIS: a libei socket for input (input.rs, eis.rs). Once a
 //!    session is connected to EIS, the portal's Notify* methods return errors (portal
 //!    spec), so all input goes through EIS.
@@ -39,9 +40,11 @@ mod eis;
 pub mod input;
 #[cfg(feature = "pulseaudio")]
 pub mod mic;
+mod outputscale;
 mod pipewire;
 #[cfg(feature = "pulseaudio")]
 mod pulse;
+pub mod screen;
 pub mod select;
 mod session;
 mod xkb;
@@ -68,6 +71,25 @@ pub struct Config {
     /// Where the restore token is kept: $XDG_STATE_HOME/voxl/portal-restore-token, or
     /// portal-screencast-restore-token for --read-only.
     pub token_path: Option<PathBuf>,
+    /// --enable-resize (and not --read-only): stream a virtual output that follows the
+    /// viewer's window (screen.rs) instead of the user's monitors.
+    pub virtual_output: bool,
+    /// --resize-scale: the virtual output's scale (desktop pixels per logical pixel), so
+    /// apps on it are drawn as big as in the viewer's window.
+    pub virtual_scale: f64,
+    /// Which monitor to stream (`monitor_flag`); None streams the whole workspace.
+    pub monitor: Option<String>,
+}
+
+/// The monitor to stream, from --display: a connector name ("DP-1", any case) or an
+/// index counting from the left (0 first), which session.rs `select_stream` resolves;
+/// None (no --display, or empty) streams the whole workspace. (--display also makes
+/// `auto` pick X11, select.rs.)
+fn monitor_flag(a: &HashMap<String, String>) -> Option<String> {
+    a.get("display")
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .map(str::to_string)
 }
 
 impl Config {
@@ -82,6 +104,10 @@ impl Config {
                 .round() as u32,
             embed_cursor: crate::truthy(a.get("show-cursor"), read_only),
             read_only,
+            virtual_output: crate::truthy(a.get("enable-resize"), false) && !read_only,
+            // As lib.rs reads it for the viewers' `resize.scale`, so the two agree.
+            virtual_scale: crate::range_max(a.get("resize-scale"), 1.5),
+            monitor: monitor_flag(a),
             token_path: token_path(
                 std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
                 std::env::var_os("HOME").map(PathBuf::from),
@@ -118,6 +144,8 @@ pub struct StreamInfo {
     pub size: Option<(i32, i32)>,
     /// Matches the mapping_id of the libei region for the same monitor.
     pub mapping_id: Option<String>,
+    /// A virtual output (source_type VIRTUAL): its size follows the stream (screen.rs).
+    pub virtual_output: bool,
 }
 
 /// The portal session: the stream and the connections capture and input use.
@@ -130,9 +158,11 @@ pub struct Session {
     pub(crate) stream: StreamInfo,
     /// The libei socket from ConnectToEIS, until input.rs takes it.
     pub(crate) eis: Mutex<Option<OwnedFd>>,
-    /// The one way to steer the stream thread (pipewire.rs): pause and resume. False if
-    /// the stream thread is gone.
+    /// The one way to steer the stream thread (pipewire.rs): pause, resume, and ask for
+    /// a size. False if the stream thread is gone.
     control: Box<dyn Fn(Control) -> bool + Send + Sync>,
+    /// The stream is a virtual output, whose size follows the stream (screen.rs).
+    resizable: bool,
     /// What the stream thread reports back.
     status: Arc<StreamStatus>,
     /// Closes the portal session (at shutdown, input.rs).
@@ -187,10 +217,18 @@ impl StreamStatus {
     }
 }
 
-/// What the rest of voxl asks of the stream thread (pipewire.rs).
+/// What the rest of voxl asks of the stream thread (pipewire.rs), in order, on one
+/// channel: a size asked for while the stream is paused applies when it resumes.
 pub(crate) enum Control {
     /// pw_stream_set_active: pause (false) or resume (true).
     Active(bool),
+    /// Ask the producer for frames of exactly this size. On KDE a virtual output (a
+    /// ScreenCast source of type VIRTUAL) follows the size its consumer negotiates
+    /// (KWin's OutputScreenCastSource::followsStreamSize), so this resizes it; a monitor
+    /// stream offers only its own size and would fail ("no more input formats"), so
+    /// only a resizable session sends it (`Session::request_size`). While the stream is
+    /// paused the renegotiation waits for the next resume.
+    Size(u32, u32),
 }
 
 impl Session {
@@ -203,7 +241,23 @@ impl Session {
             crate::files::hide(dir.to_path_buf());
         }
         let frames = Arc::new(capture::FrameQueue::new()?);
+        if cfg.virtual_output {
+            log::warn!(
+                "--enable-resize: voxl is adding a virtual screen to the right of your \
+                 monitors for viewers to use (it has no panel, and your mouse can move onto \
+                 it); it goes away when voxl exits"
+            );
+        }
+        if cfg.monitor.is_some() && (cfg.virtual_output || cfg.read_only) {
+            log::warn!(
+                "--display picks a monitor only for remote control without --enable-resize; ignored"
+            );
+        }
         let opened = session::open(&cfg)?;
+        let resizable = opened.stream.virtual_output;
+        if resizable {
+            set_virtual_scale(&opened.stream, cfg.virtual_scale);
+        }
         let status = Arc::new(StreamStatus::new());
         let tx = pipewire::spawn(
             opened.pipewire,
@@ -219,6 +273,7 @@ impl Session {
             stream: opened.stream,
             eis: Mutex::new(opened.eis),
             control: Box::new(move |c| tx.send(c).is_ok()),
+            resizable,
             status,
             close: Mutex::new(Some(opened.close)),
         }))
@@ -234,6 +289,7 @@ impl Session {
             eis: Mutex::new(None),
             // Pause and resume "succeed"; nothing is streaming.
             control: Box::new(|_| true),
+            resizable: false,
             status: Arc::new(StreamStatus::new()),
             close: Mutex::new(None),
         })
@@ -253,6 +309,18 @@ impl Session {
         log::warn!("portal: can't resume the screen cast stream: its thread is gone");
         self.status.active_failed(true);
         false
+    }
+
+    /// Whether the streamed source can be resized (a virtual output).
+    pub(crate) fn resizable(&self) -> bool {
+        self.resizable
+    }
+
+    /// Asks for frames of `w`x`h`; the virtual output takes that size when the stream
+    /// renegotiates (at once, or at the next resume if it is paused). False if the
+    /// request couldn't be sent.
+    pub(crate) fn request_size(&self, w: u32, h: u32) -> bool {
+        self.resizable && (self.control)(Control::Size(w, h))
     }
 
     /// The frame size the stream last negotiated, if it has.
@@ -283,6 +351,22 @@ impl Session {
         };
         self.frames.closing();
         close.close(timeout)
+    }
+}
+
+/// Gives the virtual output the --resize-scale (KDE output management, outputscale.rs),
+/// so apps on it are drawn at that scale: the stream stays in pixels, the output's logical
+/// size (and its libei region) becomes pixels / scale, and input.rs maps between them.
+fn set_virtual_scale(stream: &StreamInfo, scale: f64) {
+    let Some(name) = stream.mapping_id.as_deref() else {
+        log::info!(
+            "virtual screen: the portal didn't name it; its scale stays as the compositor set it"
+        );
+        return;
+    };
+    match outputscale::set_scale(name, scale) {
+        Ok(()) => log::info!("virtual screen {name}: scale {scale} (--resize-scale)"),
+        Err(e) => log::info!("virtual screen {name}: scale left as is ({e})"),
     }
 }
 

@@ -1,6 +1,7 @@
 //! Dynamic resolution (--enable-resize): the desktop takes the size of the viewer's
 //! window instead of being scaled down into it, through the backend (backend.rs): RandR
-//! on an X11 display (screen_x11.rs).
+//! on an X11 display (screen_x11.rs), or in a build with the experimental portal backend,
+//! a virtual output (portal/screen.rs).
 //!
 //! The video thread (video.rs) applies a client's request between pipelines: it ends
 //! the capture, calls `resize`, and builds a new capturer at the new size.
@@ -24,6 +25,8 @@ pub fn fit(w: u32, h: u32, max: (u32, u32)) -> (u32, u32) {
 
 pub enum Screen {
     X11(Box<crate::screen_x11::Screen>),
+    #[cfg(feature = "portal")]
+    Portal(crate::portal::screen::Screen),
 }
 
 impl Screen {
@@ -32,7 +35,9 @@ impl Screen {
             Backend::X11 { display } => crate::screen_x11::Screen::open(display.as_deref())
                 .map(|s| Screen::X11(Box::new(s))),
             #[cfg(feature = "portal")]
-            Backend::Portal(_) => Err("the portal backend can't resize the desktop".into()),
+            Backend::Portal(session) => {
+                crate::portal::screen::Screen::open(session).map(Screen::Portal)
+            }
         }
     }
 
@@ -40,6 +45,8 @@ impl Screen {
     pub fn max(&self) -> (u32, u32) {
         match self {
             Screen::X11(s) => s.max(),
+            #[cfg(feature = "portal")]
+            Screen::Portal(s) => s.max(),
         }
     }
 
@@ -47,6 +54,8 @@ impl Screen {
     pub fn resize(&mut self, w: u32, h: u32) -> Result<(), String> {
         match self {
             Screen::X11(s) => s.resize(w, h),
+            #[cfg(feature = "portal")]
+            Screen::Portal(s) => s.resize(w, h),
         }
     }
 }

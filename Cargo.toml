@@ -49,6 +49,9 @@ portal = [
 	"dep:reis",
 	"dep:wayland-client",
 	"dep:wayland-protocols",
+	"dep:wayland-scanner",
+	"dep:wayland-backend",
+	"dep:bitflags",
 ]
 
 [dependencies]
@@ -124,6 +127,10 @@ wayland-protocols = { version = "0.32.6", optional = true, features = [
 	"client",
 	"staging",
 ] }
+# Code generated from src/portal/protocols/ names wayland-backend and bitflags.
+wayland-scanner = { version = "0.31", optional = true }
+wayland-backend = { version = "0.3", optional = true }
+bitflags = { version = "2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

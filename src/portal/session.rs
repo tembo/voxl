@@ -51,6 +51,11 @@ pub fn open(cfg: &Config) -> Result<Opened, String> {
     let token_path = cfg.token_path.clone();
     let embed_cursor = cfg.embed_cursor;
     let screencast_only = cfg.read_only;
+    let sources = Sources {
+        virtual_output: cfg.virtual_output,
+        // Picking a monitor means nothing for a virtual output (mod.rs says so).
+        monitor: cfg.monitor.clone().filter(|_| !cfg.virtual_output),
+    };
     std::thread::Builder::new()
         .name("portal".into())
         .spawn(move || {
@@ -64,7 +69,7 @@ pub fn open(cfg: &Config) -> Result<Opened, String> {
                     return;
                 }
             };
-            rt.block_on(run(token_path, embed_cursor, screencast_only, tx));
+            rt.block_on(run(token_path, embed_cursor, screencast_only, sources, tx));
         })
         .map_err(|e| e.to_string())?;
     rx.recv()
@@ -102,6 +107,7 @@ async fn run(
     token_path: Option<std::path::PathBuf>,
     embed_cursor: bool,
     screencast_only: bool,
+    sources: Sources,
     tx: std::sync::mpsc::Sender<Result<Opened, String>>,
 ) {
     // A start may use up the saved token (the portal spec allows single-use tokens) and
@@ -114,7 +120,7 @@ async fn run(
     let started = if screencast_only {
         start_screencast(token_path.as_deref(), embed_cursor).await
     } else {
-        start(token_path.as_deref(), embed_cursor).await
+        start(token_path.as_deref(), embed_cursor, &sources).await
     };
     drop(lock);
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -233,8 +239,38 @@ fn keep_token(granted: Option<&str>, token_path: Option<&Path>) {
     }
 }
 
-/// The granted stream to use (logged): the first.
-fn pick_stream(granted: &[Stream]) -> Result<StreamInfo, String> {
+/// What the RemoteDesktop session asks the ScreenCast portal for.
+///
+/// KDE (xdg-desktop-portal-kde 6.8) shows no screen chooser for a RemoteDesktop
+/// session, only "Remote Control Requested" (Allow/Deny), and decides from SelectSources:
+/// types exactly VIRTUAL: a new 1920x1080 virtual output (resized by screen.rs); else
+/// with `multiple` (or one monitor): one stream per monitor, each with its position and
+/// mapping_id (the connector name, e.g. "DP-1"); else one stream of the whole workspace
+/// (no position, no mapping_id).
+struct Sources {
+    virtual_output: bool,
+    /// --display: pick this monitor from per-monitor streams.
+    monitor: Option<String>,
+}
+
+impl Sources {
+    /// SelectSources' types and `multiple`. A portal without VIRTUAL gets MONITOR, and
+    /// screen.rs then reports dynamic resolution unavailable.
+    async fn select(&self, screencast: &Screencast) -> (SourceType, bool) {
+        if self.virtual_output {
+            match screencast.available_source_types().await {
+                Ok(t) if t.contains(SourceType::VIRTUAL) => return (SourceType::VIRTUAL, false),
+                Ok(t) => log::warn!("portal: this desktop's portal can't add a virtual screen (it offers {t:?}); streaming the monitors instead"),
+                Err(e) => log::warn!("portal: can't ask which sources the portal offers ({e}); streaming the monitors instead"),
+            }
+        }
+        (SourceType::MONITOR, self.monitor.is_some())
+    }
+}
+
+/// The granted stream to use (logged): with `monitor`, the one whose mapping_id is
+/// that name, or the nth from the left (0 first); else the first.
+fn pick_stream(granted: &[Stream], monitor: Option<&str>) -> Result<StreamInfo, String> {
     let streams = granted
         .iter()
         .map(|s| StreamInfo {
@@ -242,9 +278,10 @@ fn pick_stream(granted: &[Stream]) -> Result<StreamInfo, String> {
             position: s.position(),
             size: s.size(),
             mapping_id: s.mapping_id().map(str::to_string),
+            virtual_output: s.source_type() == Some(SourceType::VIRTUAL),
         })
         .collect::<Vec<_>>();
-    let stream = select_stream(&streams)?;
+    let stream = select_stream(&streams, monitor)?;
     log::info!(
         "portal: streaming node {}{}{}{}",
         stream.node_id,
@@ -255,7 +292,13 @@ fn pick_stream(granted: &[Stream]) -> Result<StreamInfo, String> {
         stream
             .position
             .map(|(x, y)| format!(" at {x},{y}"))
-            .unwrap_or_else(|| " (whole workspace)".into()),
+            .unwrap_or_else(|| {
+                if stream.virtual_output {
+                    " (a virtual output)".into()
+                } else {
+                    " (whole workspace)".into()
+                }
+            }),
         stream
             .mapping_id
             .as_deref()
@@ -266,15 +309,38 @@ fn pick_stream(granted: &[Stream]) -> Result<StreamInfo, String> {
 }
 
 /// See `pick_stream`.
-fn select_stream(streams: &[StreamInfo]) -> Result<StreamInfo, String> {
-    if streams.len() > 1 {
-        log::warn!(
-            "portal: {} streams granted; streaming the first",
-            streams.len()
-        );
-    }
-    streams.first().cloned().ok_or_else(|| {
-        "portal: the session has no screen cast stream (no screen was shared)".into()
+fn select_stream(streams: &[StreamInfo], monitor: Option<&str>) -> Result<StreamInfo, String> {
+    let Some(want) = monitor else {
+        if streams.len() > 1 {
+            log::warn!(
+                "portal: {} streams granted; streaming the first",
+                streams.len()
+            );
+        }
+        return streams.first().cloned().ok_or_else(|| {
+            "portal: the session has no screen cast stream (no screen was shared)".into()
+        });
+    };
+    let mut by_position = streams.iter().collect::<Vec<_>>();
+    by_position.sort_by_key(|s| s.position.unwrap_or((i32::MAX, i32::MAX)));
+    let found = by_position
+        .iter()
+        .find(|s| {
+            s.mapping_id
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(want))
+        })
+        .or_else(|| want.parse::<usize>().ok().and_then(|i| by_position.get(i)));
+    found.map(|s| (*s).clone()).ok_or_else(|| {
+        let names = by_position
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{i}: {}", s.mapping_id.as_deref().unwrap_or("?")))
+            .collect::<Vec<_>>();
+        format!(
+            "portal: --display {want}: no such monitor (have {})",
+            names.join(", ")
+        )
     })
 }
 
@@ -317,7 +383,7 @@ async fn start_screencast(
         .response()
         .map_err(|e| format!("portal: screen sharing was not granted ({e})"))?;
     keep_token(resp.restore_token(), token_path);
-    let stream = match pick_stream(resp.streams()) {
+    let stream = match pick_stream(resp.streams(), None) {
         Ok(s) => s,
         Err(e) => {
             let _ = session.close().await;
@@ -342,7 +408,11 @@ async fn start_screencast(
     ))
 }
 
-async fn start(token_path: Option<&Path>, embed_cursor: bool) -> Result<Started, String> {
+async fn start(
+    token_path: Option<&Path>,
+    embed_cursor: bool,
+    sources: &Sources,
+) -> Result<Started, String> {
     let token = token_path.and_then(load_token);
     let remote = RemoteDesktop::new()
         .await
@@ -357,6 +427,7 @@ async fn start(token_path: Option<&Path>, embed_cursor: bool) -> Result<Started,
         ));
     }
     let cursor_mode = cursor_mode(&screencast, embed_cursor).await;
+    let (types, multiple) = sources.select(&screencast).await;
     let session = remote
         .create_session(CreateSessionOptions::default())
         .await
@@ -379,8 +450,8 @@ async fn start(token_path: Option<&Path>, embed_cursor: bool) -> Result<Started,
             &session,
             SelectSourcesOptions::default()
                 .set_cursor_mode(cursor_mode)
-                .set_sources(SourceType::MONITOR)
-                .set_multiple(false),
+                .set_sources(types)
+                .set_multiple(multiple),
         )
         .await
         .map_err(|e| format!("portal: SelectSources: {e}"))?
@@ -397,7 +468,7 @@ async fn start(token_path: Option<&Path>, embed_cursor: bool) -> Result<Started,
         .map_err(|e| format!("portal: remote desktop was not granted ({e})"))?;
     keep_token(resp.restore_token(), token_path);
     let devices = resp.devices();
-    let stream = match pick_stream(resp.streams()) {
+    let stream = match pick_stream(resp.streams(), sources.monitor.as_deref()) {
         Ok(s) => s,
         Err(e) => {
             let _ = session.close().await;
@@ -563,6 +634,28 @@ async fn lock_token(path: &Path) -> Option<TokenLock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn monitor(name: &str, x: i32) -> StreamInfo {
+        StreamInfo {
+            node_id: x as u32,
+            position: Some((x, 0)),
+            size: Some((1920, 1080)),
+            mapping_id: Some(name.into()),
+            virtual_output: false,
+        }
+    }
+
+    #[test]
+    fn display_picks_a_monitor_by_name_or_from_the_left() {
+        // KDE lists screens in its own order, not left to right.
+        let s = [monitor("DP-1", 1920), monitor("HDMI-A-1", 0)];
+        assert_eq!(select_stream(&s, Some("dp-1")).unwrap().node_id, 1920);
+        assert_eq!(select_stream(&s, Some("0")).unwrap().node_id, 0);
+        assert_eq!(select_stream(&s, Some("1")).unwrap().node_id, 1920);
+        assert_eq!(select_stream(&s, None).unwrap().node_id, 1920);
+        let e = select_stream(&s, Some("2")).unwrap_err();
+        assert!(e.contains("0: HDMI-A-1, 1: DP-1"), "{e}");
+    }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(

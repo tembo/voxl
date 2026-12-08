@@ -16,6 +16,9 @@
 //! - Pause and resume (pw_stream_set_active): paused while nothing needs frames, resumed
 //!   on demand; capture.rs decides. The first frame copied after a resume is marked
 //!   `resumed`, since its damage doesn't cover what changed while it was paused.
+//! - A size (--enable-resize's virtual output, screen.rs): the format is offered again
+//!   with only that size, the stream renegotiates (at once, or on resume if paused) and
+//!   frames of the new size follow (`param_changed` logs the new format).
 //!
 //! pipewire-rs can't read the damage array or the cursor bitmap (`find_meta` returns
 //! the fixed-size part only), so buffers are read through pipewire-sys.
@@ -101,9 +104,9 @@ fn prop(key: u32, value: Value) -> Property {
     }
 }
 
-/// What we accept: BGRx or BGRA (what convert.rs reads), any size, at most `fps`. No
-/// VideoModifier, so the compositor picks shared memory.
-fn format_pod(fps: u32) -> Vec<u8> {
+/// What we accept: BGRx or BGRA (what convert.rs reads), any size (or exactly `size`),
+/// at most `fps`. No VideoModifier, so the compositor picks shared memory.
+fn format_pod(fps: u32, size: Option<(u32, u32)>) -> Vec<u8> {
     use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
     use spa::param::video::VideoFormat;
     let fmts = vec![
@@ -134,23 +137,27 @@ fn format_pod(fps: u32) -> Vec<u8> {
             ),
             prop(
                 FormatProperties::VideoSize.as_raw(),
-                Value::Choice(ChoiceValue::Rectangle(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range {
-                        default: Rectangle {
-                            width: 1920,
-                            height: 1080,
+                if let Some((width, height)) = size {
+                    Value::Rectangle(Rectangle { width, height })
+                } else {
+                    Value::Choice(ChoiceValue::Rectangle(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Range {
+                            default: Rectangle {
+                                width: 1920,
+                                height: 1080,
+                            },
+                            min: Rectangle {
+                                width: 1,
+                                height: 1,
+                            },
+                            max: Rectangle {
+                                width: 16384,
+                                height: 16384,
+                            },
                         },
-                        min: Rectangle {
-                            width: 1,
-                            height: 1,
-                        },
-                        max: Rectangle {
-                            width: 16384,
-                            height: 16384,
-                        },
-                    },
-                ))),
+                    )))
+                },
             ),
             prop(
                 FormatProperties::VideoFramerate.as_raw(),
@@ -353,7 +360,7 @@ fn run(
         .register()
         .map_err(|e| format!("listener: {e}"))?;
 
-    let fmt = format_pod(fps);
+    let fmt = format_pod(fps, None);
     let mut params = [Pod::from_bytes(&fmt).ok_or("format pod")?];
     stream
         .connect(
@@ -366,7 +373,22 @@ fn run(
     let _switch = active.attach(mainloop.loop_(), {
         let stream = stream.clone();
         move |ctl| {
-            let Control::Active(on) = ctl;
+            let on = match ctl {
+                Control::Active(on) => on,
+                Control::Size(w, h) => {
+                    log::info!("portal: asking the compositor for {w}x{h} frames");
+                    let fmt = format_pod(fps, Some((w, h)));
+                    let Some(pod) = Pod::from_bytes(&fmt) else {
+                        return;
+                    };
+                    // On failure the old format stays; screen.rs asks again on the next
+                    // resize, as the negotiated size (`StreamStatus`) didn't change.
+                    if let Err(e) = stream.update_params(&mut [pod]) {
+                        log::warn!("portal: can't renegotiate the stream size: {e}");
+                    }
+                    return;
+                }
+            };
             if let Err(e) = stream.set_active(on) {
                 log::warn!(
                     "portal: can't {} the stream: {e}",

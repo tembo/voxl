@@ -23,7 +23,8 @@
 //!   for the compositor to confirm, closes the portal session and ends the thread.
 //!
 //! Each key and button is released on the device that took its press. When the
-//! compositor pauses, removes or replaces a device, what was down on it is let go by the
+//! compositor pauses, removes or replaces a device (KWin replaces the absolute pointer
+//! whenever the virtual output is resized), what was down on it is let go by the
 //! compositor: `Held` forgets the device (nothing is released to another one), held
 //! modifiers are pressed again on the keyboard there is now, so Ctrl or Shift still
 //! applies, and a held button or key stays up until the viewer presses it again (a
@@ -496,7 +497,10 @@ pub fn pick_region(
             .unwrap_or((capture.0 as f64, capture.1 as f64));
         return Some((region(px as f64, py as f64, w, h), "stream position"));
     }
-    if regions.is_empty() {
+    // A virtual output is one region among the monitors': without its name or position
+    // there is no telling which, and the whole workspace would put the pointer on the
+    // user's monitors.
+    if stream.virtual_output || regions.is_empty() {
         return None;
     }
     let x0 = regions.iter().map(|r| r.x).fold(f64::MAX, f64::min);
@@ -769,6 +773,22 @@ mod tests {
             "monitor, by position"
         );
         assert!(pick_region(&ws, &[], (3840, 1080)).is_none());
+        // A virtual output with neither a name the regions have nor a position: not the
+        // whole workspace (that would put the pointer on the monitors).
+        let virt = super::super::StreamInfo {
+            mapping_id: Some("Virtual-voxl".into()),
+            virtual_output: true,
+            ..Default::default()
+        };
+        assert!(pick_region(&virt, &regions, (1920, 1080)).is_none());
+        let named = [r(0.0, "HDMI-A-1"), r(1920.0, "Virtual-voxl")];
+        assert_eq!(
+            pick_region(&virt, &named, (1920, 1080))
+                .unwrap()
+                .0
+                .map(0, 0),
+            (1920.5, 0.5)
+        );
     }
 
     #[test]
@@ -808,7 +828,7 @@ mod tests {
         h.press_key(0xffe3, 29, Some(1));
         h.press_key(0x78, 45, Some(1));
         h.press_button(0x110, 2);
-        // The compositor replaces the pointer.
+        // The compositor replaces the pointer (a resize of the virtual output).
         assert_eq!(h.lose(|d| d != 2), 1);
         // The button is still held by the viewer, but not down anywhere: its release
         // goes to no device, and once released a new press isn't suppressed.

@@ -25,8 +25,8 @@
 //! compared with the last one kept (`diff`), as its damage doesn't cover what changed
 //! while paused.
 //!
-//! Odd sizes: 4:2:0 video needs an even width and height, and a monitor (or a scaled
-//! output) can be odd. As on Windows, the last column or row is left out: the
+//! Odd sizes: 4:2:0 video needs an even width and height, and a monitor (or a scaled or
+//! virtual output) can be odd. As on Windows, the last column or row is left out: the
 //! capture is the frame's top-left `width & !1` x `height & !1` (`CaptureState`), the
 //! frame keeps its own size, and input.rs maps pointer positions with the stream's
 //! full size, so every pixel shown is where it is on the desktop.
@@ -154,6 +154,14 @@ impl FrameQueue {
         let mut s = self.slot.lock();
         if s.spare.len() < 2 {
             s.spare.push(data);
+        }
+    }
+
+    /// Drops the frame waiting, if any (one of the old size, after a resize request).
+    pub(crate) fn drop_pending(&self) {
+        let f = self.slot.lock().next.take();
+        if let Some(f) = f {
+            self.recycle(f.data);
         }
     }
 
