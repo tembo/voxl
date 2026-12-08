@@ -47,6 +47,8 @@ portal = [
 	"dep:ashpd",
 	"dep:pipewire",
 	"dep:reis",
+	"dep:wayland-client",
+	"dep:wayland-protocols",
 ]
 
 [dependencies]
@@ -117,6 +119,11 @@ ashpd = { version = "0.14.3", optional = true, default-features = false, feature
 ] }
 pipewire = { version = "0.10.1", optional = true }
 reis = { version = "0.7.1", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32.6", optional = true, features = [
+	"client",
+	"staging",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

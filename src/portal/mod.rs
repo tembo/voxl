@@ -20,6 +20,7 @@
 //! 3. RemoteDesktop.ConnectToEIS: a libei socket for input (input.rs, eis.rs). Once a
 //!    session is connected to EIS, the portal's Notify* methods return errors (portal
 //!    spec), so all input goes through EIS.
+//! 4. Clipboard: clipboard.rs.
 //!
 //! When the session ends (the user revokes it, the portal closes it, the stream fails)
 //! voxl logs why and exits, as it does when an X server goes away.
@@ -28,6 +29,7 @@
 //! (`kwin_wayland --virtual` with its own D-Bus, PipeWire and portal).
 
 pub mod capture;
+pub mod clipboard;
 mod eis;
 pub mod input;
 mod pipewire;
@@ -110,7 +112,8 @@ pub struct StreamInfo {
 
 /// The portal session: the stream and the connections capture and input use.
 pub struct Session {
-    /// Read by input.rs; the stream thread is handed the hub directly.
+    /// Read by input.rs; the stream thread and the clipboard are handed the hub
+    /// directly.
     pub(crate) hub: Arc<Hub>,
     /// Frames from the ScreenCast stream, for capture.rs.
     pub(crate) frames: Arc<capture::FrameQueue>,

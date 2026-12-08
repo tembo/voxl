@@ -1,6 +1,9 @@
 //! Cursor shape and two-way clipboard sync with the desktop, through the backend
-//! (backend.rs): an X11 display (desktop_x11.rs: XFixes cursor, CLIPBOARD selection).
-//! It hands desktop selections to `publish`, cursors to `publish_cursor`.
+//! (backend.rs): an X11 display (desktop_x11.rs: XFixes cursor, CLIPBOARD selection), or
+//! in a build with the experimental portal backend, a Wayland session (the compositor's
+//! data-control protocol, portal/clipboard.rs; the cursor comes with the video stream,
+//! portal/pipewire.rs). Both hand desktop selections to `publish`, cursors to
+//! `publish_cursor`.
 
 use crate::backend::Backend;
 use crate::hub::{Hub, Out};
@@ -26,12 +29,16 @@ pub struct ClipboardMode {
 #[derive(Clone)]
 pub enum ClipboardHandle {
     X11(crate::desktop_x11::ClipboardHandle),
+    #[cfg(feature = "portal")]
+    Portal(crate::portal::clipboard::ClipboardHandle),
 }
 
 impl ClipboardHandle {
     pub fn set_blocking(&self, content: ClipContent) {
         match self {
             ClipboardHandle::X11(h) => h.set_blocking(content),
+            #[cfg(feature = "portal")]
+            ClipboardHandle::Portal(h) => h.set_blocking(content),
         }
     }
 }
@@ -49,7 +56,9 @@ pub fn spawn(
             crate::desktop_x11::spawn(display.clone(), hub, mode).map(ClipboardHandle::X11)
         }
         #[cfg(feature = "portal")]
-        Backend::Portal(_) => Err("the portal backend doesn't sync the clipboard".into()),
+        Backend::Portal(_) => {
+            crate::portal::clipboard::spawn(hub, mode).map(ClipboardHandle::Portal)
+        }
     }
 }
 
