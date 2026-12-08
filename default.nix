@@ -6,13 +6,14 @@
   libyuv,
   libopus,
   libpulseaudio,
-  xorg,
+  libxcb,
   esbuild,
   typescript,
+  versionCheckHook,
 }:
 rustPlatform.buildRustPackage {
   pname = "voxl";
-  version = "0.4.1";
+  inherit ((lib.importTOML ./Cargo.toml).package) version;
 
   src = lib.fileset.toSource {
     root = ./.;
@@ -47,11 +48,16 @@ rustPlatform.buildRustPackage {
     libyuv
     libopus
     libpulseaudio
-    xorg.libxcb
+    libxcb
   ];
 
+  # Runs `voxl --version` and checks it prints this version.
+  nativeInstallCheckInputs = [versionCheckHook];
+  doInstallCheck = true;
+
   meta = {
-    description = "Low-latency X11 desktop streaming server (H.264 over WebSocket) for the Computer preview";
+    description = "Low-latency X11 desktop streaming for the browser (H.264 over WebSocket)";
+    homepage = "https://github.com/tembo/voxl";
     license = lib.licenses.mit;
     mainProgram = "voxl";
     platforms = ["x86_64-linux"];
