@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct VideoConfig {
+    /// Linux: the desktop backend capture comes from (backend.rs).
+    #[cfg(target_os = "linux")]
+    pub backend: crate::backend::Backend,
+    #[cfg(not(target_os = "linux"))]
     pub display: Option<String>,
     #[cfg(target_os = "macos")]
     pub enable_resize: bool,
@@ -171,6 +175,9 @@ fn switch_display(
 }
 
 fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
+    #[cfg(target_os = "linux")]
+    let cap = Capturer::new(&cfg.backend)?;
+    #[cfg(not(target_os = "linux"))]
     let cap = Capturer::new(cfg.display.as_deref())?;
     let (w, h) = (cap.width, cap.height);
     hub.width.store(w, Ordering::Relaxed);
