@@ -11,18 +11,26 @@
 //! - The stream runs at up to the monitor's refresh rate unless the format caps it:
 //!   VideoMaxFramerate is set to --framerate.
 //!
+//! `spawn` returns the stream's control channel (`super::Control`, one channel so the
+//! requests apply in order):
+//! - Pause and resume (pw_stream_set_active): paused while nothing needs frames, resumed
+//!   on demand; capture.rs decides. The first frame copied after a resume is marked
+//!   `resumed`, since its damage doesn't cover what changed while it was paused.
+//!
 //! pipewire-rs can't read the damage array or the cursor bitmap (`find_meta` returns
 //! the fixed-size part only), so buffers are read through pipewire-sys.
 
 use super::capture::{Frame, FrameQueue, Rect};
-use super::StreamStatus;
+use super::{Control, StreamStatus};
 use crate::hub::Hub;
 use pipewire as pw;
 use pw::spa;
 use pw::spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
 use pw::spa::sys as spa_sys;
 use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle};
+use std::cell::Cell;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub fn spawn(
@@ -32,23 +40,27 @@ pub fn spawn(
     frames: Arc<FrameQueue>,
     hub: Arc<Hub>,
     status: Arc<StreamStatus>,
-) -> Result<(), String> {
+) -> Result<pw::channel::Sender<Control>, String> {
     let fps = cfg.fps.max(1);
     let cursor = !cfg.embed_cursor;
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (active_tx, active_rx) = pw::channel::channel::<Control>();
     std::thread::Builder::new()
         .name("pipewire".into())
         .spawn(move || {
             let q = frames.clone();
-            if let Err(e) = run(fd, node_id, fps, cursor, frames, hub, status, &ready_tx) {
+            if let Err(e) = run(
+                fd, node_id, fps, cursor, frames, hub, status, active_rx, &ready_tx,
+            ) {
                 let _ = ready_tx.send(Err(e.clone()));
                 q.end(format!("portal: PipeWire: {e}"));
             }
         })
         .map_err(|e| e.to_string())?;
-    ready_rx
-        .recv()
-        .map_err(|_| "portal: the PipeWire thread ended".to_string())?
+    match ready_rx.recv() {
+        Ok(r) => r.map(|()| active_tx),
+        Err(_) => Err("portal: the PipeWire thread ended".into()),
+    }
 }
 
 /// Size, hotspot and RGBA pixels of a cursor.
@@ -65,6 +77,8 @@ struct State {
     /// The last cursor shape sent (size, hotspot, pixels), so a repeat isn't resent.
     last_cursor: Option<CursorShape>,
     streaming: bool,
+    /// The stream was resumed and no frame has been copied since.
+    resumed: Rc<Cell<bool>>,
     /// A picture was dropped since the last one pushed.
     lost: bool,
 }
@@ -225,6 +239,7 @@ fn run(
     frames: Arc<FrameQueue>,
     hub: Arc<Hub>,
     status: Arc<StreamStatus>,
+    active: pw::channel::Receiver<Control>,
     ready: &std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     pw::init();
@@ -259,10 +274,12 @@ fn run(
     )
     .map_err(|e| format!("stream: {e}"))?;
 
+    let resumed = Rc::new(Cell::new(false));
     let state = State {
+        resumed: resumed.clone(),
         frames: frames.clone(),
         hub,
-        status,
+        status: status.clone(),
         info: Default::default(),
         have_format: false,
         cursor,
@@ -346,6 +363,23 @@ fn run(
             &mut params,
         )
         .map_err(|e| format!("stream connect: {e}"))?;
+    let _switch = active.attach(mainloop.loop_(), {
+        let stream = stream.clone();
+        move |ctl| {
+            let Control::Active(on) = ctl;
+            if let Err(e) = stream.set_active(on) {
+                log::warn!(
+                    "portal: can't {} the stream: {e}",
+                    if on { "resume" } else { "pause" }
+                );
+                status.active_failed(on);
+                return;
+            }
+            if on {
+                resumed.set(true);
+            }
+        }
+    });
     let _ = ready.send(Ok(()));
     mainloop.run();
     Ok(())
@@ -565,6 +599,7 @@ unsafe fn copy_frame(
         data,
         // After a dropped frame, its damage is lost: everything counts as changed.
         damage: damage.filter(|_| !std::mem::take(&mut st.lost)),
+        resumed: st.resumed.replace(false),
     });
     true
 }

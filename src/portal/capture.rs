@@ -15,6 +15,16 @@
 //! into it, so nothing that changed is lost. A frame of a new size is left in the queue
 //! and the capturer asks for a rebuild; the next `Capturer::new` starts from it.
 //!
+//! Idle: the video thread tells the capturer whether anything needs frames (`set_wanted`:
+//! a viewer or a recording, a screenshot, a `/wait`). After `PAUSE_AFTER` without, the
+//! stream is paused, so neither the compositor nor voxl spends anything on an unwatched
+//! desktop; the next need resumes it. From the pause until the first frame after the
+//! resume, the frame kept is out of date (`stale`): `/wait` doesn't call the screen idle
+//! (`Activity::set_stale`), a new viewer's keyframe waits (`catching_up`) and a
+//! screenshot waits, or fails rather than show it (`current`). That first frame is
+//! compared with the last one kept (`diff`), as its damage doesn't cover what changed
+//! while paused.
+//!
 //! Odd sizes: 4:2:0 video needs an even width and height, and a monitor (or a scaled
 //! output) can be odd. As on Windows, the last column or row is left out: the
 //! capture is the frame's top-left `width & !1` x `height & !1` (`CaptureState`), the
@@ -47,6 +57,9 @@ pub struct Frame {
     pub data: Vec<u8>,
     /// What changed since the previous frame; None: everything.
     pub damage: Option<Vec<Rect>>,
+    /// The first frame after the stream was resumed: its damage doesn't count what
+    /// changed while it was paused.
+    pub resumed: bool,
 }
 
 #[derive(Default)]
@@ -96,6 +109,7 @@ impl FrameQueue {
         let mut s = self.slot.lock();
         if let Some(old) = s.next.take() {
             if (old.width, old.height) == (f.width, f.height) {
+                f.resumed |= old.resumed;
                 f.damage = match (old.damage, f.damage.take()) {
                     (Some(mut a), Some(b)) => {
                         a.extend(b);
@@ -235,6 +249,12 @@ impl DamageAcc {
     }
 }
 
+/// How long the stream keeps running after the last viewer, screenshot or `/wait`: a
+/// reload or the next request of an agent's loop finds it still running.
+const PAUSE_AFTER: Duration = Duration::from_secs(10);
+/// How long a screenshot waits for the first frame after a resume.
+const RESUME_WAIT: Duration = Duration::from_secs(1);
+
 pub struct Capturer {
     /// The capture: the frame's size rounded down to even numbers (module docs).
     pub state: CaptureState,
@@ -243,6 +263,11 @@ pub struct Capturer {
     frame: Frame,
     damage: DamageAcc,
     resize_pending: bool,
+    /// When something last needed frames.
+    last_wanted: Instant,
+    /// The stream was paused, and no frame has come in since it was resumed: `frame`
+    /// may be out of date. When it was resumed, if it has been.
+    stale: Option<Option<Instant>>,
 }
 
 /// The capture size for a frame: even (4:2:0), the last column or row left out.
@@ -254,6 +279,7 @@ impl Capturer {
     /// Starts from the stream's newest frame (waiting for the first one). Called again
     /// after each resize: the session and its stream outlive capturers.
     pub fn new(session: &Arc<Session>) -> Result<Self, String> {
+        session.resume();
         let mut frame = session.frames.wait_frame(Duration::from_secs(10))?;
         if frame.stride < frame.width as usize * 4
             || frame.data.len() < frame.stride * frame.height as usize
@@ -282,18 +308,49 @@ impl Capturer {
         }
         // Everything is new to this capturer.
         frame.damage = None;
+        frame.resumed = false;
+        session.hub.activity.set_stale(false);
         Ok(Capturer {
             state: CaptureState::new(w, h),
             damage: DamageAcc::new(w, h),
             session: session.clone(),
             frame,
             resize_pending: false,
+            last_wanted: Instant::now(),
+            stale: None,
         })
     }
 
     /// The stream's own frame size (odd sizes included), what pointer positions map to.
     fn stream_size(&self) -> (u32, u32) {
         (self.frame.width, self.frame.height)
+    }
+
+    /// Whether anything needs frames now; pauses the stream after `PAUSE_AFTER` without,
+    /// and resumes it when something does.
+    pub fn set_wanted(&mut self, wanted: bool) {
+        if wanted {
+            self.last_wanted = Instant::now();
+            if self.session.resume() {
+                self.stale = Some(Some(Instant::now()));
+            }
+        } else if self.last_wanted.elapsed() >= PAUSE_AFTER && self.session.pause() {
+            // From now on the desktop can change without frames saying so.
+            self.stale = Some(None);
+            self.session.hub.activity.set_stale(true);
+        }
+    }
+
+    /// Whether the frame kept is the desktop as it is (no pause since it came in).
+    pub fn current(&self) -> bool {
+        self.stale.is_none()
+    }
+
+    /// Just resumed, and still within `RESUME_WAIT` of it: a new viewer's first frame
+    /// should wait for the stream rather than show the picture from before the pause.
+    /// (After that it goes ahead: an out-of-date picture beats none.)
+    pub fn catching_up(&self) -> bool {
+        matches!(self.stale, Some(Some(t)) if t.elapsed() < RESUME_WAIT)
     }
 
     pub fn fd(&self) -> BorrowedFd<'_> {
@@ -322,6 +379,10 @@ impl Capturer {
         let Some(mut f) = f else {
             return Ok(());
         };
+        if f.resumed {
+            // What changed while the stream was paused, against the last frame kept.
+            f.damage = Some(diff(&self.frame, &f));
+        }
         let full = [Rect {
             x: 0,
             y: 0,
@@ -334,6 +395,15 @@ impl Capturer {
         f.damage = None;
         let old = std::mem::replace(&mut self.frame, f);
         q.recycle(old.data);
+        if self.frame.resumed && self.stale.is_some() {
+            self.stale = None;
+            // `/wait` hears of what changed during the pause before it may call the
+            // screen idle again (video.rs notes `changes` too, later; this can't wait).
+            let a = &self.session.hub.activity;
+            a.note(&self.state.changes);
+            self.state.changes.clear();
+            a.set_stale(false);
+        }
         Ok(())
     }
 
@@ -354,8 +424,19 @@ impl Capturer {
         crate::convert::convert_band(&self.frame.data, self.frame.stride, dst, y0, y1, threads);
     }
 
-    /// The current frame.
+    /// The current frame; if the stream was paused, the first frame since it was resumed
+    /// (waiting up to `RESUME_WAIT`). Check `current` after: if no frame came, this is
+    /// the picture from before the pause, which video.rs doesn't hand out.
     pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        let until = Instant::now() + RESUME_WAIT;
+        while self.stale.is_some() && !self.resize_pending {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            crate::hub::wait_any(&[self.fd()], left.as_millis().max(1) as i32);
+            self.pump()?;
+        }
         self.pump()?;
         let (row, h) = (self.state.width as usize * 4, self.state.height as usize);
         let mut out = Vec::with_capacity(row * h);
@@ -379,6 +460,45 @@ impl Capturer {
             .next_size()
             .is_some_and(|s| s != self.stream_size())
     }
+}
+
+/// The 16x16 blocks that differ between two frames of the same size, as rectangles (runs
+/// of blocks along each row of blocks); the whole frame if the sizes differ.
+fn diff(old: &Frame, new: &Frame) -> Vec<Rect> {
+    let (w, h) = (new.width, new.height);
+    if (old.width, old.height) != (w, h) {
+        return vec![Rect { x: 0, y: 0, w, h }];
+    }
+    let row = w as usize * 4;
+    let mut out = Vec::new();
+    for by in (0..h).step_by(16) {
+        let bh = 16.min(h - by);
+        let mut run: Option<u32> = None;
+        let mut close = |run: &mut Option<u32>, end: u32| {
+            if let Some(x0) = run.take() {
+                out.push(Rect {
+                    x: x0 as i32,
+                    y: by as i32,
+                    w: end - x0,
+                    h: bh,
+                });
+            }
+        };
+        for bx in (0..w).step_by(16) {
+            let (x0, x1) = (bx as usize * 4, (bx as usize * 4 + 64).min(row));
+            let changed = (by..by + bh).any(|y| {
+                let (o, n) = (y as usize * old.stride, y as usize * new.stride);
+                old.data[o + x0..o + x1] != new.data[n + x0..n + x1]
+            });
+            if changed {
+                run.get_or_insert(bx);
+            } else {
+                close(&mut run, bx);
+            }
+        }
+        close(&mut run, w);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -414,7 +534,64 @@ mod tests {
             stride: w as usize * 4 + 8,
             data: vec![0; (w as usize * 4 + 8) * 4],
             damage,
+            resumed: false,
         }
+    }
+
+    #[test]
+    fn diff_finds_changed_blocks() {
+        let mk = |w: u32, h: u32, stride: usize| Frame {
+            width: w,
+            height: h,
+            stride,
+            data: vec![0; stride * h as usize],
+            damage: None,
+            resumed: true,
+        };
+        let a = mk(40, 20, 40 * 4 + 8);
+        let mut b = mk(40, 20, 40 * 4);
+        assert!(diff(&a, &b).is_empty());
+        // A pixel in block (0, 0) and one in block (2, 1), the narrow last column.
+        b.data[4] = 1;
+        b.data[17 * 160 + 35 * 4] = 1;
+        assert_eq!(
+            diff(&a, &b),
+            vec![
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 16
+                },
+                Rect {
+                    x: 32,
+                    y: 16,
+                    w: 8,
+                    h: 4
+                },
+            ]
+        );
+        // Adjacent blocks make one run.
+        b.data[16 * 4] = 1;
+        assert_eq!(
+            diff(&a, &b)[0],
+            Rect {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 16
+            }
+        );
+        // A new size: everything.
+        assert_eq!(
+            diff(&a, &mk(8, 8, 32)),
+            vec![Rect {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8
+            }]
+        );
     }
 
     fn r(x: i32) -> Rect {
@@ -456,7 +633,7 @@ mod tests {
         );
     }
 
-    fn full(w: u32, h: u32, fill: u8) -> Frame {
+    fn full(w: u32, h: u32, fill: u8, resumed: bool) -> Frame {
         let stride = w as usize * 4 + 12;
         Frame {
             width: w,
@@ -464,13 +641,14 @@ mod tests {
             stride,
             data: vec![fill; stride * h as usize],
             damage: None,
+            resumed,
         }
     }
 
     #[test]
     fn odd_sizes_stream_even() {
         let s = Session::for_test(crate::hub::Hub::new());
-        s.frames.push(full(1921, 1081, 7));
+        s.frames.push(full(1921, 1081, 7, false));
         let mut c = Capturer::new(&s).unwrap();
         assert_eq!((c.state.width, c.state.height), (1920, 1080));
         assert_eq!(c.stream_size(), (1921, 1081));
@@ -480,7 +658,7 @@ mod tests {
         c.state.changes.clear();
         // Another frame of the same (odd) size is taken in, not a resize; damage in the
         // column left out is clipped away.
-        let mut f = full(1921, 1081, 8);
+        let mut f = full(1921, 1081, 8, false);
         f.damage = Some(vec![Rect {
             x: 1920,
             y: 0,
@@ -493,12 +671,49 @@ mod tests {
         assert!(c.state.changes.is_empty());
         assert_eq!(c.frame.data[0], 8);
         // A new size is.
-        s.frames.push(full(1279, 720, 0));
+        s.frames.push(full(1279, 720, 0, false));
         c.pump().unwrap();
         assert!(c.needs_rebuild());
         // Too small to stream at all.
         let s = Session::for_test(crate::hub::Hub::new());
-        s.frames.push(full(1, 720, 0));
+        s.frames.push(full(1, 720, 0, false));
         assert!(Capturer::new(&s).is_err());
+    }
+
+    #[test]
+    fn a_pause_keeps_the_picture_stale_until_the_first_frame_after_resume() {
+        let hub = crate::hub::Hub::new();
+        let s = Session::for_test(hub.clone());
+        s.frames.push(full(64, 32, 0, false));
+        let mut c = Capturer::new(&s).unwrap();
+        hub.activity.reset(64, 32); // as video.rs does for a new capture
+        assert!(c.current() && !hub.activity.stale());
+        c.state.changes.clear();
+        // Nothing wanted for PAUSE_AFTER: paused, and from now on out of date.
+        c.last_wanted = Instant::now() - PAUSE_AFTER;
+        c.set_wanted(false);
+        assert!(!c.current() && hub.activity.stale() && !c.catching_up());
+        // Wanted again: resumed; the picture from before stays out of date, and a
+        // screenshot finds no frame in time.
+        c.set_wanted(true);
+        assert!(c.catching_up());
+        let t = Instant::now();
+        c.snapshot().unwrap();
+        assert!(t.elapsed() >= RESUME_WAIT && !c.current());
+        assert!(!c.catching_up() && hub.activity.stale());
+        // The first frame after the resume: current, and what changed while paused is
+        // noted for /wait before it stops being stale.
+        let seq = hub.activity.seq();
+        let mut f = full(64, 32, 0, true);
+        f.data[20 * f.stride + 40 * 4] = 9;
+        s.frames.push(f);
+        c.pump().unwrap();
+        assert!(c.current() && !hub.activity.stale());
+        assert!(hub.activity.seq() > seq);
+        assert!(c.state.changes.is_empty());
+        assert_eq!(
+            c.take_damage().unwrap().map(|b| (b.y0, b.y1)),
+            Some((16, 32))
+        );
     }
 }

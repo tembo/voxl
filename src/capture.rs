@@ -145,6 +145,36 @@ impl Capturer {
         delegate!(self, bgrx)
     }
 
+    /// Whether anything needs frames (a viewer, a recording, a screenshot, a `/wait`); the
+    /// portal pauses its stream while nothing has for a while. X11 has nothing to pause.
+    #[cfg(feature = "portal")]
+    pub fn set_wanted(&mut self, wanted: bool) {
+        if let Capturer::Portal(c) = self {
+            c.set_wanted(wanted);
+        }
+    }
+
+    /// Whether the frame `snapshot` and `convert` read is the desktop as it is. The
+    /// portal's is not from the moment its stream pauses until the first frame after it
+    /// resumes; X11's always is.
+    #[cfg(feature = "portal")]
+    pub fn current(&self) -> bool {
+        match self {
+            Capturer::X11(_) => true,
+            Capturer::Portal(c) => c.current(),
+        }
+    }
+
+    /// The portal's stream was just resumed and its first frame is due: a new viewer's
+    /// keyframe should wait for it (bounded; see portal/capture.rs).
+    #[cfg(feature = "portal")]
+    pub fn catching_up(&self) -> bool {
+        match self {
+            Capturer::X11(_) => false,
+            Capturer::Portal(c) => c.catching_up(),
+        }
+    }
+
     /// The desktop changed size: end the capture loop so the pipeline is rebuilt.
     pub fn needs_rebuild(&self) -> bool {
         delegate!(self, needs_rebuild)

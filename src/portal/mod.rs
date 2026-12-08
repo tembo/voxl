@@ -16,7 +16,8 @@
 //! 2. ScreenCast.OpenPipeWireRemote: a PipeWire fd and the stream's node id. A thread
 //!    runs the PipeWire loop, negotiates BGRx/BGRA over shared memory (what convert.rs
 //!    reads), copies each buffer out and pushes it to `Session::frames` with the
-//!    buffer's damage rectangles, and publishes the cursor bitmaps (pipewire.rs).
+//!    buffer's damage rectangles, and publishes the cursor bitmaps (pipewire.rs). One
+//!    channel (`Control`) pauses and resumes it.
 //! 3. RemoteDesktop.ConnectToEIS: a libei socket for input (input.rs, eis.rs). Once a
 //!    session is connected to EIS, the portal's Notify* methods return errors (portal
 //!    spec), so all input goes through EIS.
@@ -50,8 +51,9 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Settings for the portal session.
 pub struct Config {
@@ -120,32 +122,75 @@ pub struct StreamInfo {
 
 /// The portal session: the stream and the connections capture and input use.
 pub struct Session {
-    /// Read by input.rs; the stream thread and the clipboard are handed the hub
-    /// directly.
+    /// Read by capture.rs (`/wait` staleness) and input.rs; the stream thread and the
+    /// clipboard are handed the hub directly.
     pub(crate) hub: Arc<Hub>,
     /// Frames from the ScreenCast stream, for capture.rs.
     pub(crate) frames: Arc<capture::FrameQueue>,
     pub(crate) stream: StreamInfo,
     /// The libei socket from ConnectToEIS, until input.rs takes it.
     pub(crate) eis: Mutex<Option<OwnedFd>>,
+    /// The one way to steer the stream thread (pipewire.rs): pause and resume. False if
+    /// the stream thread is gone.
+    control: Box<dyn Fn(Control) -> bool + Send + Sync>,
     /// What the stream thread reports back.
     status: Arc<StreamStatus>,
     /// Closes the portal session (at shutdown, input.rs).
     close: Mutex<Option<session::Closer>>,
 }
 
-/// What the stream thread (pipewire.rs) reports back: what is true of the stream.
+/// What the stream thread (pipewire.rs) reports back: what is true of the stream, as
+/// opposed to what was last asked of it. A request is only taken as done once the
+/// stream thread has carried it out; one that fails is undone here, so the next need
+/// asks again (after `RETRY_AFTER`, so a failing compositor isn't asked in a loop).
 #[derive(Default)]
 pub(crate) struct StreamStatus {
+    /// Asked to run (it starts running) and not known to have failed to.
+    active: AtomicBool,
+    /// After a failure, nothing is asked again before this.
+    retry_at: Mutex<Option<Instant>>,
     /// The frame size of the format the stream last negotiated.
     size: Mutex<Option<(u32, u32)>>,
 }
 
+const RETRY_AFTER: Duration = Duration::from_secs(2);
+
 impl StreamStatus {
+    pub(crate) fn new() -> Self {
+        StreamStatus {
+            active: AtomicBool::new(true),
+            ..Default::default()
+        }
+    }
+
+    /// The stream thread: `set_active(on)` failed, so the stream is still `!on`.
+    pub(crate) fn active_failed(&self, on: bool) {
+        self.active.store(!on, Ordering::Relaxed);
+        *self.retry_at.lock() = Some(Instant::now() + RETRY_AFTER);
+    }
+
     /// The stream thread: a format was negotiated.
     pub(crate) fn negotiated(&self, w: u32, h: u32) {
         *self.size.lock() = Some((w, h));
     }
+
+    fn backing_off(&self) -> bool {
+        let mut r = self.retry_at.lock();
+        match *r {
+            Some(t) if Instant::now() < t => true,
+            Some(_) => {
+                *r = None;
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// What the rest of voxl asks of the stream thread (pipewire.rs).
+pub(crate) enum Control {
+    /// pw_stream_set_active: pause (false) or resume (true).
+    Active(bool),
 }
 
 impl Session {
@@ -159,8 +204,8 @@ impl Session {
         }
         let frames = Arc::new(capture::FrameQueue::new()?);
         let opened = session::open(&cfg)?;
-        let status = Arc::new(StreamStatus::default());
-        pipewire::spawn(
+        let status = Arc::new(StreamStatus::new());
+        let tx = pipewire::spawn(
             opened.pipewire,
             opened.stream.node_id,
             &cfg,
@@ -173,6 +218,7 @@ impl Session {
             frames,
             stream: opened.stream,
             eis: Mutex::new(opened.eis),
+            control: Box::new(move |c| tx.send(c).is_ok()),
             status,
             close: Mutex::new(Some(opened.close)),
         }))
@@ -186,14 +232,47 @@ impl Session {
             frames: Arc::new(capture::FrameQueue::new().unwrap()),
             stream: StreamInfo::default(),
             eis: Mutex::new(None),
-            status: Arc::new(StreamStatus::default()),
+            // Pause and resume "succeed"; nothing is streaming.
+            control: Box::new(|_| true),
+            status: Arc::new(StreamStatus::new()),
             close: Mutex::new(None),
         })
+    }
+
+    /// Resumes the stream if it was paused; true if a resume was asked for (the next
+    /// frame then says `resumed`).
+    pub(crate) fn resume(&self) -> bool {
+        if self.status.active.load(Ordering::Relaxed) || self.status.backing_off() {
+            return false;
+        }
+        log::info!("portal: resuming the screen cast stream");
+        self.status.active.store(true, Ordering::Relaxed);
+        if (self.control)(Control::Active(true)) {
+            return true;
+        }
+        log::warn!("portal: can't resume the screen cast stream: its thread is gone");
+        self.status.active_failed(true);
+        false
     }
 
     /// The frame size the stream last negotiated, if it has.
     pub(crate) fn stream_size(&self) -> Option<(u32, u32)> {
         *self.status.size.lock()
+    }
+
+    /// Pauses the stream: the compositor stops rendering frames for it. True if a pause
+    /// was asked for.
+    pub(crate) fn pause(&self) -> bool {
+        if !self.status.active.load(Ordering::Relaxed) || self.status.backing_off() {
+            return false;
+        }
+        log::info!("portal: nothing needs frames; pausing the screen cast stream");
+        self.status.active.store(false, Ordering::Relaxed);
+        if (self.control)(Control::Active(false)) {
+            return true;
+        }
+        self.status.active_failed(false);
+        false
     }
 
     /// Ends the portal session (shutdown): the stream ending is then expected, not an

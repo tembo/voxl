@@ -575,6 +575,11 @@ fn capture_loop(
         note_changes(cap, &hub);
         hub.drain_wake();
         let snaps = std::mem::take(&mut *hub.snapshots.lock());
+        // The portal pauses its stream while nothing has needed frames for a while.
+        #[cfg(all(target_os = "linux", feature = "portal"))]
+        cap.set_wanted(
+            !snaps.is_empty() || hub.activity.watched() || !hub.video_clients().is_empty(),
+        );
         if !snaps.is_empty() {
             // The whole current screen, whether or not anyone is watching. Damage
             // stays pending, so the stream still sends what changed. Only the pixels
@@ -583,6 +588,15 @@ fn capture_loop(
             // screenshot's seq covers what it shows and nothing drawn after it.
             let bgrx = cap.snapshot()?;
             note_changes(cap, &hub);
+            // The portal's stream sent nothing since it was resumed: the picture kept is
+            // from before the pause, so the requests fail (503) rather than get it.
+            #[cfg(all(target_os = "linux", feature = "portal"))]
+            let snaps = if cap.current() {
+                snaps
+            } else {
+                log::warn!("screenshot: no frame from the stream since it was resumed");
+                Vec::new()
+            };
             let shot = Arc::new(crate::record::Snapshot {
                 width: w,
                 height: h,
@@ -604,6 +618,13 @@ fn capture_loop(
             }
             had_clients = false;
             wait_any(&[cap.fd(), hub.waker.waitable()], 500);
+            continue;
+        }
+        // The portal's stream was just resumed: a new viewer's keyframe waits (briefly)
+        // for a current frame rather than show the picture from before the pause.
+        #[cfg(all(target_os = "linux", feature = "portal"))]
+        if cap.catching_up() {
+            wait_any(&[cap.fd(), hub.waker.waitable()], 20);
             continue;
         }
         rc.update(&hub, &clients);
