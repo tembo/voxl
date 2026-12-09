@@ -160,7 +160,19 @@ export function setupKeyboard(
 		target.addEventListener('keyup', onKeyUp);
 	}
 
-	kbd.addEventListener('paste', (e) => {
+	// Listen on window, not kbd: WebKit dispatches paste to the node holding the DOM
+	// selection rather than the focused element, and after the window regains focus
+	// that can be the canvas while kbd has focus. A kbd-only listener then misses the
+	// paste and the shortcut pastes the stale remote clipboard.
+	window.addEventListener('paste', (e) => {
+		const t = e.target;
+		if (
+			t !== kbd &&
+			(t instanceof HTMLInputElement ||
+				t instanceof HTMLTextAreaElement ||
+				(t instanceof HTMLElement && t.isContentEditable))
+		)
+			return;
 		e.preventDefault();
 		const dt = e.clipboardData;
 		const text = dt?.getData('text/plain');
