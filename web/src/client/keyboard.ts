@@ -97,6 +97,7 @@ export function setupKeyboard(
 	let pendingPaste: {
 		code: string;
 		ks: number;
+		tap: boolean;
 		timer: ReturnType<typeof setTimeout>;
 	} | null = null;
 	const press = (code: string, ks: number) => {
@@ -122,7 +123,8 @@ export function setupKeyboard(
 		const p = pendingPaste;
 		pendingPaste = null;
 		clearTimeout(p.timer);
-		press(p.code, p.ks);
+		if (p.tap) tap(p.ks);
+		else press(p.code, p.ks);
 	}
 
 	function onKeyDown(e: KeyboardEvent) {
@@ -131,13 +133,30 @@ export function setupKeyboard(
 		const ks = keysymOf(e);
 		if (!ks) return;
 		const accel = isMac ? e.metaKey : e.ctrlKey;
+		// macOS sends no keyup for a key released while Command is held, so the desktop
+		// would see it held until Command goes up and auto-repeat it (Command+V held for
+		// a second pastes over and over). Send such keys as taps instead; the browser's
+		// own repeats, which stop when the key is released, become further taps.
+		const tapOnly =
+			isMac &&
+			e.metaKey &&
+			!/^(Shift|Control|Alt|Meta|OS|CapsLock)/.test(e.code);
 		if (accel && !e.altKey && (e.key === 'v' || e.key === 'V') && !e.repeat) {
 			// Let the browser deliver a paste event to the hidden textarea first, so the
 			// remote clipboard holds the local contents before the shortcut lands.
-			pendingPaste = { code: e.code, ks, timer: setTimeout(flushPaste, 150) };
+			pendingPaste = {
+				code: e.code,
+				ks,
+				tap: tapOnly,
+				timer: setTimeout(flushPaste, 150),
+			};
 			return;
 		}
 		e.preventDefault();
+		if (tapOnly) {
+			tap(ks);
+			return;
+		}
 		const held = down.get(e.code);
 		if (e.repeat && held !== undefined) {
 			send(cmd.key(held, true));
