@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/voxl-server.svg)](https://crates.io/crates/voxl-server)
 
-<p align="center">
+<p>
  <a href="https://www.star-history.com/tembo/voxl">
   <picture>
    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=tembo/voxl&type=trending&theme=dark" />
