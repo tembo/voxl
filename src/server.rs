@@ -567,9 +567,11 @@ mod tests {
     #[test]
     fn a_size_the_screen_failed_to_take_is_not_asked_for_again() {
         // ALL asks for 640x480. Viewers send their size again after every restart, so a
-        // size that failed must not be queued again (an endless rebuild loop).
-        assert!(!drive_failed(false, Some((640, 480))).2);
-        assert!(drive_failed(false, Some((800, 600))).2);
+        // size that failed must not be queued again (an endless rebuild loop). The size
+        // is compared after fit(), which differs between platforms.
+        let want = crate::screen::fit(640, 480, (2560, 1600));
+        assert!(!drive_failed(false, Some(want)).2);
+        assert!(drive_failed(false, Some((want.0 + 8, want.1))).2);
     }
 
     #[test]
