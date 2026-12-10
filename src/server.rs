@@ -441,7 +441,9 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                     s.hub.width.load(Ordering::Relaxed),
                     s.hub.height.load(Ordering::Relaxed),
                 );
-                *s.hub.resize_req.lock() = (want != current).then_some(want);
+                let failed = *s.hub.resize_failed.lock();
+                *s.hub.resize_req.lock() =
+                    (want != current && Some(want) != failed).then_some(want);
                 s.hub.wake();
             }
         }
@@ -494,7 +496,13 @@ mod tests {
     /// Sends every command to a server that has input, a microphone and resizing wired
     /// up, and returns (input events, microphone messages, a resize was asked for).
     fn drive(read_only: bool) -> (usize, usize, bool) {
+        drive_failed(read_only, None)
+    }
+
+    /// `drive`, with `failed` as the size the screen last failed to take.
+    fn drive_failed(read_only: bool, failed: Option<(u32, u32)>) -> (usize, usize, bool) {
         let hub = Hub::new();
+        *hub.resize_failed.lock() = failed;
         hub.width.store(1280, Ordering::Relaxed);
         hub.height.store(800, Ordering::Relaxed);
         *hub.resize_max.lock() = Some((2560, 1600));
@@ -554,6 +562,14 @@ mod tests {
         assert!(input >= 9, "{input} input events");
         assert_eq!(mic, 1);
         assert!(resized);
+    }
+
+    #[test]
+    fn a_size_the_screen_failed_to_take_is_not_asked_for_again() {
+        // ALL asks for 640x480. Viewers send their size again after every restart, so a
+        // size that failed must not be queued again (an endless rebuild loop).
+        assert!(!drive_failed(false, Some((640, 480))).2);
+        assert!(drive_failed(false, Some((800, 600))).2);
     }
 
     #[test]
