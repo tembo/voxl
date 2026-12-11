@@ -33,6 +33,37 @@ const XK_BACKSPACE = 0xff08,
 	XK_RETURN = 0xff0d,
 	XK_DELETE = 0xffff;
 
+// US QWERTY characters (plain, shifted) of the punctuation keys, by KeyboardEvent.code.
+const QWERTY_PUNCT: Record<string, [string, string]> = {
+	Backquote: ['`', '~'],
+	Minus: ['-', '_'],
+	Equal: ['=', '+'],
+	BracketLeft: ['[', '{'],
+	BracketRight: [']', '}'],
+	Backslash: ['\\', '|'],
+	Semicolon: [';', ':'],
+	Quote: ["'", '"'],
+	Comma: [',', '<'],
+	Period: ['.', '>'],
+	Slash: ['/', '?'],
+};
+
+/**
+ * The key a shortcut names. With Control or Command held, a non-Latin layout reports
+ * its own letters (Control+W arrives as "ц" in Russian), which desktop apps don't
+ * match against their shortcuts; use the US QWERTY character of the physical key, as
+ * native desktops do. Latin layouts and AltGr input are left alone.
+ */
+function shortcutKey(e: KeyboardEvent): string {
+	const k = e.key;
+	if (!(e.ctrlKey || e.metaKey) || e.getModifierState('AltGraph')) return k;
+	if ([...k].length !== 1 || !/\p{L}/u.test(k) || /\p{Script=Latin}/u.test(k))
+		return k;
+	const letter = /^Key([A-Z])$/.exec(e.code)?.[1];
+	if (letter) return e.shiftKey ? letter : letter.toLowerCase();
+	return QWERTY_PUNCT[e.code]?.[e.shiftKey ? 1 : 0] ?? k;
+}
+
 /** Keysym of a printable character (Latin-1 directly, Unicode via 0x01000000 + code point). */
 const charKeysym = (cp: number) =>
 	(cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff)
@@ -86,7 +117,7 @@ export function setupKeyboard(
 			if (e.code === 'AltRight' && e.key === 'AltGraph') return 0xfe03;
 			return BY_CODE[e.code];
 		}
-		const k = e.key;
+		const k = shortcutKey(e);
 		if (NAMED[k] !== undefined) return NAMED[k];
 		if (!k || k === 'Dead' || k === 'Unidentified' || k === 'Process') return 0;
 		if ([...k].length !== 1) return 0;
@@ -131,7 +162,8 @@ export function setupKeyboard(
 		const ks = keysymOf(e);
 		if (!ks) return;
 		const accel = isMac ? e.metaKey : e.ctrlKey;
-		if (accel && !e.altKey && (e.key === 'v' || e.key === 'V') && !e.repeat) {
+		const key = shortcutKey(e);
+		if (accel && !e.altKey && (key === 'v' || key === 'V') && !e.repeat) {
 			// Let the browser deliver a paste event to the hidden textarea first, so the
 			// remote clipboard holds the local contents before the shortcut lands.
 			pendingPaste = { code: e.code, ks, timer: setTimeout(flushPaste, 150) };
