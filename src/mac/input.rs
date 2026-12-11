@@ -233,7 +233,13 @@ impl Injector {
             return;
         }
         unsafe {
-            CGEventSetFlags(e, flags | NX_NONCOALSESCEDMASK);
+            // Spaces shortcuts use the SecondaryFn bit CoreGraphics sets on Left/Right.
+            // Other flags from the HID event source can reflect the host's held modifiers.
+            let arrow_flags = match kc {
+                123 | 124 => CGEventGetFlags(e) & kCGEventFlagMaskSecondaryFn,
+                _ => 0,
+            };
+            CGEventSetFlags(e, flags | arrow_flags | NX_NONCOALSESCEDMASK);
             if repeat {
                 CGEventSetIntegerValueField(e, kCGKeyboardEventAutorepeat, 1);
             }
