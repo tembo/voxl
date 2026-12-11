@@ -8,12 +8,18 @@ mod access;
 #[cfg(all(target_os = "linux", feature = "pulseaudio"))]
 mod audio;
 #[cfg(target_os = "linux")]
+mod backend;
+#[cfg(target_os = "linux")]
 mod capture;
+#[cfg(target_os = "linux")]
+mod capture_x11;
 mod convert;
 #[cfg(target_os = "linux")]
 mod corners;
 #[cfg(target_os = "linux")]
 mod desktop;
+#[cfg(target_os = "linux")]
+mod desktop_x11;
 mod encoder;
 #[cfg(target_os = "linux")]
 mod file_drop;
@@ -22,14 +28,20 @@ mod help;
 mod hub;
 #[cfg(target_os = "linux")]
 mod input;
+#[cfg(target_os = "linux")]
+mod input_x11;
 mod login;
 #[cfg(target_os = "macos")]
 mod mac;
 mod mic;
 mod mp4;
+#[cfg(all(target_os = "linux", feature = "portal"))]
+mod portal;
 mod record;
 #[cfg(target_os = "linux")]
 mod screen;
+#[cfg(target_os = "linux")]
+mod screen_x11;
 mod server;
 mod tls;
 mod video;
@@ -39,7 +51,9 @@ mod win;
 #[cfg(target_os = "linux")]
 mod xdnd;
 
-// The macOS and Windows backends provide the same modules with the same interfaces.
+// The macOS and Windows backends provide the same modules with the same interfaces. On
+// Linux, capture, desktop, input and screen dispatch to the backend picked at startup
+// (backend.rs): X11 (the *_x11 modules), or the experimental portal backend (portal/).
 #[cfg(target_os = "macos")]
 use mac::{audio, capture, desktop, input, screen};
 #[cfg(windows)]
@@ -131,12 +145,27 @@ async fn serve(a: HashMap<String, String>) {
     mac::init(&a);
     #[cfg(windows)]
     win::init(&a);
+    let hub = hub::Hub::new();
+    // The X11 display, unless a build with the experimental portal backend picks that
+    // (backend.rs).
+    #[cfg(target_os = "linux")]
+    let backend = backend::Backend::open(&a, display.clone(), hub.clone()).unwrap_or_else(|e| {
+        log::error!("{e}");
+        std::process::exit(1);
+    });
     // A Mac's or a PC's own screen is only served locally unless --addr says otherwise;
     // a VM's X11 display sits behind the platform's proxy.
     let default_addr = if cfg!(not(target_os = "linux")) {
         "127.0.0.1"
     } else {
         "0.0.0.0"
+    };
+    // So is a live Linux desktop through the portal.
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    let default_addr = if backend.is_x11() {
+        default_addr
+    } else {
+        "127.0.0.1"
     };
     let addr = a
         .get("addr")
@@ -147,6 +176,9 @@ async fn serve(a: HashMap<String, String>) {
         .map(|n| n.get())
         .unwrap_or(4) as u32;
     let vcfg = video::VideoConfig {
+        #[cfg(target_os = "linux")]
+        backend: backend.clone(),
+        #[cfg(not(target_os = "linux"))]
         display: display.clone(),
         #[cfg(target_os = "macos")]
         enable_resize: truthy(a.get("enable-resize"), false) && !truthy(a.get("read-only"), false),
@@ -194,7 +226,6 @@ async fn serve(a: HashMap<String, String>) {
         false
     };
 
-    let hub = hub::Hub::new();
     // --read-only: the viewer watches the desktop, it does not drive it. Only the
     // commands watching needs are accepted (see server::READ_ONLY_COMMANDS), uploads
     // are refused, and the page hides the controls that would send anything else.
@@ -205,8 +236,12 @@ async fn serve(a: HashMap<String, String>) {
     if enable_resize && read_only {
         log::warn!("--enable-resize is ignored with --read-only: viewers can't resize the desktop");
     }
+    #[cfg(target_os = "linux")]
+    let open_screen = || screen::Screen::open(&backend);
+    #[cfg(not(target_os = "linux"))]
+    let open_screen = || screen::Screen::open(display.as_deref());
     let screen = (enable_resize && !read_only)
-        .then(|| match screen::Screen::open(display.as_deref()) {
+        .then(|| match open_screen() {
             Ok(s) => {
                 log::info!("dynamic resolution on, up to {}x{}", s.max().0, s.max().1);
                 Some(s)
@@ -248,13 +283,19 @@ async fn serve(a: HashMap<String, String>) {
         .unwrap_or_default();
     if radius > 0 || !named.is_empty() {
         #[cfg(target_os = "linux")]
-        if let Err(e) = corners::spawn(display.clone(), radius, named) {
+        if !backend.is_x11() {
+            log::info!("--round-corners/--round-windows only apply to X11 desktops");
+        } else if let Err(e) = corners::spawn(display.clone(), radius, named) {
             log::warn!("rounded corners unavailable: {e}");
         }
         #[cfg(not(target_os = "linux"))]
         log::info!("--round-corners/--round-windows only apply to X11 desktops");
     }
-    let clipboard = match desktop::spawn(display.clone(), hub.clone(), clip_mode) {
+    #[cfg(target_os = "linux")]
+    let clipboard = desktop::spawn(&backend, hub.clone(), clip_mode);
+    #[cfg(not(target_os = "linux"))]
+    let clipboard = desktop::spawn(display.clone(), hub.clone(), clip_mode);
+    let clipboard = match clipboard {
         Ok(h) => Some(h),
         Err(e) => {
             log::error!("cursor/clipboard init failed: {e}");
@@ -262,7 +303,11 @@ async fn serve(a: HashMap<String, String>) {
         }
     };
     let px_per_notch = range_max(a.get("scroll-px-per-notch"), 180.0);
-    match input::spawn(display.clone(), clipboard, px_per_notch) {
+    #[cfg(target_os = "linux")]
+    let input = input::spawn(&backend, clipboard, px_per_notch);
+    #[cfg(not(target_os = "linux"))]
+    let input = input::spawn(display.clone(), clipboard, px_per_notch);
+    match input {
         Ok(tx) => *hub.input.lock() = Some(tx),
         Err(e) => log::error!("input init failed: {e}"),
     }
@@ -273,6 +318,14 @@ async fn serve(a: HashMap<String, String>) {
             .cloned()
             .unwrap_or_else(|| "output.monitor".into());
         let br = range_max(a.get("audio-bitrate"), 128000.0) as i32;
+        // A desktop through the portal may have no sandbox sink (portal/audio.rs).
+        #[cfg(all(target_os = "linux", feature = "portal"))]
+        if !backend.is_x11() {
+            audio::spawn_desktop(a.get("audio-device-name").cloned(), br, hub.clone());
+        } else {
+            audio::spawn(dev, br, hub.clone());
+        }
+        #[cfg(not(all(target_os = "linux", feature = "portal")))]
         audio::spawn(dev, br, hub.clone());
     }
 
@@ -304,6 +357,11 @@ async fn serve(a: HashMap<String, String>) {
         max_upload_bytes: (range_max(a.get("max-upload-mb"), 0.0) * 1048576.0) as u64,
     });
     log::info!("file transfer: {transfers} under {}", files.root.display());
+    // Dropping files into apps (xdnd.rs) needs X11.
+    #[cfg(target_os = "linux")]
+    let file_drop = backend.is_x11() && files.upload;
+    #[cfg(not(target_os = "linux"))]
+    let file_drop = false;
     // --microphone-enabled (as in selkies): browser microphone -> a FIFO that a
     // PulseAudio module-pipe-source reads as the VM's microphone, or on macOS an
     // output device that loops back to an input (BlackHole and the like).
@@ -322,10 +380,22 @@ async fn serve(a: HashMap<String, String>) {
     let mic_sink = truthy(a.get("microphone-enabled"), false)
         .then(|| win::mic::find_device(a.get("microphone-device").map(|s| s.as_str())))
         .flatten();
+    // A desktop through the portal may have no pipe source: voxl loads its own there
+    // (portal/mic.rs).
+    #[cfg(all(target_os = "linux", feature = "portal", feature = "pulseaudio"))]
+    let spawn_mic = |sink| {
+        if backend.is_x11() {
+            mic::spawn(sink, hub.clone())
+        } else {
+            mic::spawn_desktop(sink, hub.clone())
+        }
+    };
+    #[cfg(not(all(target_os = "linux", feature = "portal", feature = "pulseaudio")))]
+    let spawn_mic = |sink| mic::spawn(sink, hub.clone());
     let mic = truthy(a.get("microphone-enabled"), false)
         .then_some(())
         .and(mic_sink)
-        .map(|sink| mic::spawn(sink, hub.clone()));
+        .map(spawn_mic);
     {
         let mut extra = hub.hello_extra.lock();
         extra.insert("os".into(), std::env::consts::OS.into());
@@ -336,7 +406,7 @@ async fn serve(a: HashMap<String, String>) {
         }
         extra.insert(
             "files".into(),
-            serde_json::json!({"upload": files.upload, "download": files.download, "dir": files.default_dir, "drop": cfg!(target_os = "linux") && files.upload}),
+            serde_json::json!({"upload": files.upload, "download": files.download, "dir": files.default_dir, "drop": file_drop}),
         );
         if resize_on {
             extra.insert(
@@ -351,13 +421,18 @@ async fn serve(a: HashMap<String, String>) {
             log::error!("{e}");
             std::process::exit(1);
         });
+    // voxl on a desktop through the portal runs in a terminal on that desktop: closing
+    // the terminal (SIGHUP) releases held keys and removes voxl's microphone input, as
+    // Ctrl+C does. X11 keeps SIGHUP's default.
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    let on_hangup = !backend.is_x11();
     let state = server::AppState {
         hub: hub.clone(),
         audio: audio_on,
         epoch: Instant::now(),
         files,
         #[cfg(target_os = "linux")]
-        display,
+        backend,
         mic,
         resize: enable_resize && !read_only,
         read_only,
@@ -450,7 +525,19 @@ async fn serve(a: HashMap<String, String>) {
             use tokio::signal::unix::{signal, SignalKind};
             let mut term = signal(SignalKind::terminate()).unwrap();
             let mut int = signal(SignalKind::interrupt()).unwrap();
+            #[cfg(not(all(target_os = "linux", feature = "portal")))]
             tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+            #[cfg(all(target_os = "linux", feature = "portal"))]
+            {
+                let mut hup = on_hangup.then(|| signal(SignalKind::hangup()).unwrap());
+                let hangup = async {
+                    match hup.as_mut() {
+                        Some(h) => drop(h.recv().await),
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hangup => {} }
+            }
         }
         #[cfg(windows)]
         let _ = tokio::signal::ctrl_c().await;

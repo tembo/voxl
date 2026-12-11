@@ -335,6 +335,45 @@ The other flags work as on Linux; `--microphone-fifo` and the rounded-corner fla
 apply. Dynamic resolution picks the largest display mode that fits the viewer's window,
 and Windows restores the original mode when voxl exits.
 
+### Wayland (experimental)
+
+An opt-in backend streams a Linux desktop running a Wayland session through the XDG
+desktop portal: video over PipeWire, keyboard and pointer through libei, the clipboard
+through the compositor's data-control protocol. It has only been tested on KDE Plasma
+6.8. Default builds leave it out; building it needs libpipewire, libxkbcommon and Rust
+1.89 or later:
+
+```sh
+cargo build --release --features portal
+VOXL_PASSWORD=pick-one ./target/release/voxl --backend portal   # in the desktop session
+```
+
+As on a Mac, voxl listens on `127.0.0.1` unless `--addr` says otherwise. The first start
+shows the desktop's dialog asking to allow remote control; voxl keeps the grant in
+`$XDG_STATE_HOME/voxl/` (`~/.local/state/voxl/`), so later starts, `--enable-resize`
+included, don't ask again; delete the token there to be asked again. In a `portal`
+build, `auto` (the default `--backend`) picks the portal on a Wayland session unless
+`--display` or a `$DISPLAY` that isn't XWayland's points voxl at an X server, so an Xvfb
+sandbox still gets X11.
+
+Before sharing a desktop this way, know that:
+
+- Viewers see what the dialog shares: on KDE, the whole workspace. With `--backend
+  portal`, `--display DP-1` (a connector name) or `--display 0` (the leftmost) streams
+  one monitor. While the session is locked, viewers see the lock screen and their input
+  reaches it.
+- Keystrokes go to whichever app has focus, not only to the streamed screen. The
+  clipboard and desktop audio are the whole session's; `--read-only` (a grant of its own,
+  to share the screen only) still sends them to viewers, as on the other platforms.
+  Without `--audio-device-name`, audio is the default output's, and
+  `--microphone-enabled` adds a "Voxl Microphone" input while voxl runs.
+- `--enable-resize` doesn't resize your monitors: it adds a virtual screen to the right
+  of them that follows the viewer's window. Your own mouse can move onto it and new
+  windows may open there; it goes away when voxl exits.
+
+Dropping files into apps and the rounded-corner flags need X11 (uploads work). When the
+portal ends the session, voxl exits.
+
 ### HTTPS
 
 `--tls-cert` and `--tls-key` serve HTTPS with a PEM certificate chain and key you
@@ -404,10 +443,10 @@ trackpad: one finger moves a cursor from where it is (farther the faster it move
 tap clicks and a two-finger tap right clicks where the cursor is, and press and hold,
 then move, drags. The whole screen is the trackpad, and the browser remembers the mode.
 
-**Wayland?** Not yet; on Linux voxl streams X11 displays, Xvfb included. The virtual
-desktops voxl is built for run on Xvfb (E2B's and Daytona's do too), and X11 lets voxl
-capture them without a permission prompt, with damage events that keep a still screen at
-no CPU and power `/wait`. Wayland support is being worked on.
+**Wayland?** X11 is what voxl is built for: the virtual desktops it streams run on
+Xvfb (E2B's and Daytona's do too), and X11 lets voxl capture them without a permission
+prompt, with damage events that keep a still screen at no CPU and power `/wait`. There is
+an experimental, opt-in backend for Wayland desktops; see [Wayland](#wayland-experimental).
 
 **Does it use the GPU?** Not yet. voxl encodes H.264 on the CPU with x264: 1.3–1.7 cores
 for a busy 2560x1600 desktop, X server included (see the CPU table above). Hardware

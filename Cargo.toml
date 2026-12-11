@@ -40,6 +40,19 @@ default = ["pulseaudio"]
 # be built static (musl) and runs without its libraries, but has no desktop audio on
 # Linux. macOS and Windows don't use it.
 pulseaudio = []
+# Experimental, off by default: --backend portal, for a Linux desktop through the XDG
+# desktop portal (src/portal/). Links libpipewire and libxkbcommon and needs Rust 1.89
+# (ashpd, zbus). macOS and Windows don't use it.
+portal = [
+	"dep:ashpd",
+	"dep:pipewire",
+	"dep:reis",
+	"dep:wayland-client",
+	"dep:wayland-protocols",
+	"dep:wayland-scanner",
+	"dep:wayland-backend",
+	"dep:bitflags",
+]
 
 [dependencies]
 tokio = { version = "1", features = [
@@ -101,6 +114,23 @@ x11rb = { version = "0.13", features = [
 	"xinput",
 	"randr",
 ] }
+# The experimental portal backend (feature "portal", src/portal/).
+ashpd = { version = "0.14.3", optional = true, default-features = false, features = [
+	"tokio",
+	"remote_desktop",
+	"screencast",
+] }
+pipewire = { version = "0.10.1", optional = true }
+reis = { version = "0.7.1", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32.6", optional = true, features = [
+	"client",
+	"staging",
+] }
+# Code generated from src/portal/protocols/ names wayland-backend and bitflags.
+wayland-scanner = { version = "0.31", optional = true }
+wayland-backend = { version = "0.3", optional = true }
+bitflags = { version = "2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
