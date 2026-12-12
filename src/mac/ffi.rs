@@ -287,8 +287,10 @@ pub const kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment: u32 = 1;
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
     pub fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef;
+    pub fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> CFTypeRef;
     pub fn TISGetInputSourceProperty(src: CFTypeRef, key: CFStringRef) -> *const c_void;
     pub static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+    pub static kTISPropertyInputSourceID: CFStringRef;
     pub fn LMGetKbdType() -> u8;
     pub fn UCKeyTranslate(
         layout: *const u8,
