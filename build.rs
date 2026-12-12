@@ -28,8 +28,36 @@ fn main() {
         .to_string();
     code.push_str(&format!("\npub use {open} as x264_encoder_open;\n"));
     std::fs::write(out.join("x264.rs"), code).unwrap();
+    if target == "windows" {
+        bindgen_nvenc(&out);
+    }
     bundle_web(&out);
     println!("cargo:rerun-if-changed=build.rs");
+}
+
+/// Generates FFI bindings for NVIDIA's MIT-licensed `nvEncodeAPI.h` header.
+/// `nvEncodeAPI64.dll` is loaded dynamically at runtime so systems without an NVIDIA GPU
+/// neither need the NVIDIA SDK to build nor the driver DLL to run.
+fn bindgen_nvenc(out: &std::path::Path) {
+    let hdr = "third_party/nvEncodeAPI.h";
+    println!("cargo:rerun-if-changed={hdr}");
+    let code = bindgen::Builder::default()
+        .header(hdr)
+        .clang_arg("-D_WIN32")
+        .clang_arg("-D_WIN64")
+        .allowlist_type("NV_ENC_.*")
+        .allowlist_type("NV_ENCODE_API_FUNCTION_LIST")
+        .allowlist_type("NVENCSTATUS")
+        .allowlist_type("GUID")
+        .allowlist_var("NVENCAPI_.*")
+        .allowlist_var("NV_ENC_.*")
+        .allowlist_var("NVENC_INFINITE_GOPLENGTH")
+        .derive_default(true)
+        .layout_tests(false)
+        .generate()
+        .expect("bindgen nvEncodeAPI.h")
+        .to_string();
+    std::fs::write(out.join("nvenc.rs"), code).unwrap();
 }
 
 /// x264, libyuv, Opus and PulseAudio (with the pulseaudio feature) from pkg-config;
