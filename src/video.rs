@@ -113,8 +113,17 @@ pub fn spawn(
             }
             let req = hub.resize_req.lock().take();
             if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
-                if let Err(e) = s.resize(w, h) {
-                    log::warn!("resize to {w}x{h} failed: {e}");
+                if (w, h) == crate::hub::RESTORE {
+                    if let Err(e) = s.restore() {
+                        log::warn!("could not restore the display mode: {e}");
+                    }
+                    // Even if that failed: with nobody watching, retrying would loop.
+                    hub.set_resized(false);
+                } else {
+                    if let Err(e) = s.resize(w, h) {
+                        log::warn!("resize to {w}x{h} failed: {e}");
+                    }
+                    hub.set_resized(s.resized());
                 }
             }
             p = match build(&cfg, &hub) {
@@ -155,6 +164,7 @@ fn switch_display(
             None
         };
         *hub.resize_max.lock() = screen.as_ref().map(|s| s.max());
+        hub.set_resized(false);
         build(cfg, hub)
     };
     let attempt = request
