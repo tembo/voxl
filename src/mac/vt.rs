@@ -1,7 +1,8 @@
 //! H.264 on the Mac's media engine with VideoToolbox (`--encoder=videotoolbox`), behind
-//! the same interface as x264: I420 in, Annex B out, a keyframe when asked for.
+//! the same output interface as x264: Annex B, a keyframe when asked for.
 //!
-//! Each frame is copied into an NV12 pixel buffer from the session's pool and encoded in
+//! A single stream uses ScreenCaptureKit's retained NV12 buffer directly. Multiple
+//! stripes still use the I420 path and an NV12 buffer from the session pool. We encode in
 //! low-latency mode (real time, no reordering, no frame delay), and `encode` waits for
 //! it. VideoToolbox writes AVCC (length-prefixed NAL units, with the parameter sets in
 //! the format description); the output is rewritten as Annex B with SPS and PPS in front
@@ -13,8 +14,9 @@
 //! becomes the average bitrate.
 //! x264's macroblock hints have no VideoToolbox equivalent; the whole stripe is encoded.
 
+use super::capture::Frame;
 use super::ffi::*;
-use crate::encoder::{EncoderConfig, Planes};
+use crate::encoder::{Encoded, EncoderConfig, Planes};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use parking_lot::{Condvar, Mutex};
 use std::ffi::c_void;
@@ -300,16 +302,28 @@ impl Encoder {
         self.set_rate(crf, max_kbps);
     }
 
-    /// Encodes one picture and waits for it. Appends Annex B to `out` and returns whether
-    /// it's a keyframe; a frame the encoder drops appends nothing.
+    /// Encode an I420 stripe using a buffer from the session pool.
     pub fn encode(
         &mut self,
         p: &Planes,
         ts_ms: i64,
         force_idr: bool,
         out: &mut Vec<u8>,
-    ) -> Result<bool, String> {
-        let pb = self.nv12(p)?;
+    ) -> Result<Encoded, String> {
+        self.encode_frame(&self.nv12(p)?, ts_ms, force_idr, out)
+    }
+
+    /// Wait for Annex B output. A dropped frame leaves `out` unchanged.
+    pub fn encode_frame(
+        &mut self,
+        frame: &Frame,
+        ts_ms: i64,
+        force_idr: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<Encoded, String> {
+        frame.validate(self.width, self.height)?;
+        // VideoToolbox retains the buffer for any asynchronous work.
+        let pb = frame.pb;
         // Strictly increasing pts even if the wall clock stalls.
         self.pts = ts_ms.max(self.pts + 1);
         let pts = CMTime {
@@ -341,13 +355,11 @@ impl Encoder {
                 &mut flags,
             )
         };
-        // The session holds its own reference while it needs the buffer.
-        unsafe { CVPixelBufferRelease(pb) };
         if status != 0 {
             return Err(format!("VTCompressionSessionEncodeFrame failed ({status})"));
         }
         if flags & kVTEncodeInfo_FrameDropped != 0 {
-            return Ok(false);
+            return Ok(Encoded::default());
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut o = self.shared.out.lock();
@@ -366,17 +378,16 @@ impl Encoder {
         if let Some(e) = o.error.take() {
             return Err(format!("VideoToolbox encode failed ({e})"));
         }
-        Ok(match o.frame.take() {
-            Some((data, key)) => {
-                out.extend_from_slice(&data);
-                key
-            }
-            None => false,
-        })
+        let mut encoded = Encoded::default();
+        if let Some((data, key)) = o.frame.take() {
+            out.extend_from_slice(&data);
+            encoded.keyframe = key;
+        }
+        Ok(encoded)
     }
 
     /// The picture as an NV12 pixel buffer from the session's pool (retained).
-    fn nv12(&self, p: &Planes) -> Result<CVPixelBufferRef, String> {
+    fn nv12(&self, p: &Planes) -> Result<Frame, String> {
         let pool = unsafe { VTCompressionSessionGetPixelBufferPool(self.session) };
         if pool.is_null() {
             return Err("VideoToolbox has no pixel buffer pool".into());
@@ -386,9 +397,13 @@ impl Encoder {
         if status != 0 || pb.is_null() {
             return Err(format!("no pixel buffer for VideoToolbox ({status})"));
         }
+        let frame = Frame { pb };
         let (w, h) = (self.width, self.height);
         unsafe {
-            CVPixelBufferLockBaseAddress(pb, 0);
+            let status = CVPixelBufferLockBaseAddress(pb, 0);
+            if status != 0 {
+                return Err(format!("couldn't lock VideoToolbox buffer ({status})"));
+            }
             let y = CVPixelBufferGetBaseAddressOfPlane(pb, 0) as *mut u8;
             let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
             for row in 0..h {
@@ -411,7 +426,7 @@ impl Encoder {
             }
             CVPixelBufferUnlockBaseAddress(pb, 0);
         }
-        Ok(pb)
+        Ok(frame)
     }
 }
 
@@ -685,9 +700,23 @@ mod tests {
             };
             let want_key = f == 0 || f == 7;
             out.clear();
-            let key = enc
-                .encode(&planes, f as i64 * 16, want_key, &mut out)
-                .unwrap();
+            // Alternate the stripe path and a retained NV12 surface. Release the
+            // producer's reference first, as capture does when a new frame arrives.
+            let ts = f as i64 * 16;
+            let encoded = if f % 2 == 0 {
+                enc.encode(&planes, ts, want_key, &mut out).unwrap()
+            } else {
+                let producer = enc.nv12(&planes).unwrap();
+                let frame = producer.clone();
+                drop(producer);
+                if f == 1 {
+                    assert!(frame.read(w + 2, h).is_err());
+                    drop(frame.read(w, h).unwrap());
+                    drop(frame.read(w, h).unwrap());
+                }
+                enc.encode_frame(&frame, ts, want_key, &mut out).unwrap()
+            };
+            let key = encoded.keyframe;
             let types = nal_types(&out);
             assert!(!types.is_empty(), "frame {f}: no output");
             assert_eq!(

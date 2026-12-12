@@ -26,34 +26,61 @@ pub struct Band {
     pub y1: u32,
 }
 
-/// A retained ScreenCaptureKit frame, read-locked while it is the current one.
-struct Frame {
-    pb: CVPixelBufferRef,
-    locked: bool,
+/// One retain on an immutable NV12 surface. The encoder may outlive
+/// the capture that supplied it, including across a display change.
+pub(crate) struct Frame {
+    pub(super) pb: CVPixelBufferRef,
 }
+// A retained buffer may be handed to another thread. CPU reads take a scoped lock.
 unsafe impl Send for Frame {}
 
 impl Frame {
-    fn retain(pb: CVPixelBufferRef) -> Self {
+    /// SAFETY: pb must be a live pixel buffer during the retain.
+    pub(super) unsafe fn retain(pb: CVPixelBufferRef) -> Self {
         unsafe { CVPixelBufferRetain(pb) };
-        Frame { pb, locked: false }
+        Frame { pb }
     }
-    fn lock(&mut self) {
-        if !self.locked {
-            unsafe { CVPixelBufferLockBaseAddress(self.pb, kCVPixelBufferLock_ReadOnly) };
-            self.locked = true;
+
+    pub(super) fn validate(&self, width: usize, height: usize) -> Result<(), String> {
+        unsafe {
+            if CVPixelBufferGetWidth(self.pb) != width
+                || CVPixelBufferGetHeight(self.pb) != height
+                || CVPixelBufferGetPixelFormatType(self.pb)
+                    != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            {
+                return Err("unexpected NV12 frame format or dimensions".into());
+            }
         }
+        Ok(())
+    }
+
+    pub(super) fn read(&self, width: usize, height: usize) -> Result<ReadLock<'_>, String> {
+        self.validate(width, height)?;
+        let status = unsafe { CVPixelBufferLockBaseAddress(self.pb, kCVPixelBufferLock_ReadOnly) };
+        if status != 0 {
+            return Err(format!("couldn't lock captured pixels ({status})"));
+        }
+        Ok(ReadLock(self))
+    }
+}
+
+pub(super) struct ReadLock<'a>(&'a Frame);
+
+impl Drop for ReadLock<'_> {
+    fn drop(&mut self) {
+        unsafe { CVPixelBufferUnlockBaseAddress(self.0.pb, kCVPixelBufferLock_ReadOnly) };
+    }
+}
+
+impl Clone for Frame {
+    fn clone(&self) -> Self {
+        unsafe { Self::retain(self.pb) }
     }
 }
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        unsafe {
-            if self.locked {
-                CVPixelBufferUnlockBaseAddress(self.pb, kCVPixelBufferLock_ReadOnly);
-            }
-            CVPixelBufferRelease(self.pb);
-        }
+        unsafe { CVPixelBufferRelease(self.pb) };
     }
 }
 
@@ -61,8 +88,39 @@ impl Drop for Frame {
 #[derive(Default)]
 struct Incoming {
     frame: Option<Frame>,
+    refresh: bool,
     /// Changed areas as (x0, y0, x1, y1) in frame pixels.
     rects: Vec<(u32, u32, u32, u32)>,
+}
+
+impl Incoming {
+    // Validate before replacing even a queued frame. After a gap, the next
+    // sample's dirty rectangles alone may not describe everything we missed.
+    fn push(&mut self, frame: Frame, rects: Vec<(u32, u32, u32, u32)>, w: u32, h: u32) -> bool {
+        if let Err(e) = frame.validate(w as usize, h as usize) {
+            if !self.refresh {
+                log::warn!("discarding ScreenCaptureKit sample: {e}");
+            }
+            self.refresh = true;
+            return false;
+        }
+        self.frame = Some(frame);
+        if std::mem::take(&mut self.refresh) {
+            self.rects.clear();
+            self.rects.push((0, 0, w, h));
+        } else {
+            self.rects.extend(rects);
+        }
+        true
+    }
+
+    fn take_rects(&mut self, first: bool, width: u32, height: u32) -> Vec<(u32, u32, u32, u32)> {
+        // Report the first complete frame to /wait even on a still desktop.
+        if first && self.rects.is_empty() {
+            self.rects.push((0, 0, width, height));
+        }
+        std::mem::take(&mut self.rects)
+    }
 }
 
 pub struct Capturer {
@@ -71,10 +129,10 @@ pub struct Capturer {
     geometry: Geometry,
     incoming: Arc<Mutex<Incoming>>,
     wake_r: OwnedFd,
-    /// The frame conversions read from.
+    /// Enabled only after the full-display hardware encoder opened successfully.
+    pub direct: bool,
+    /// Most recent valid sample, including updates with no dirty rectangles.
     current: Option<Frame>,
-    /// Newest frame, adopted at the next grab.
-    next: Option<Frame>,
     pub damaged: bool,
     /// When the first damage since the last take arrived.
     pub damaged_at: Option<Instant>,
@@ -128,6 +186,7 @@ impl Capturer {
             }
             let pb = CMSampleBufferGetImageBuffer(sb);
             if pb.is_null() {
+                inc.lock().refresh = true;
                 return;
             }
             let mut rects = Vec::new();
@@ -159,12 +218,9 @@ impl Capturer {
                     rects
                 );
             }
-            {
-                let mut inc = inc.lock();
-                inc.frame = Some(Frame::retain(pb));
-                inc.rects.extend(rects);
+            if inc.lock().push(Frame::retain(pb), rects, w, h) {
+                let _ = write(&wake_w, &[1u8]);
             }
-            let _ = write(&wake_w, &[1u8]);
         };
         let stream = stream::start(
             display,
@@ -200,8 +256,8 @@ impl Capturer {
             geometry,
             incoming,
             wake_r,
+            direct: false,
             current: None,
-            next: None,
             damaged: true,
             damaged_at: None,
             acc: None,
@@ -214,14 +270,13 @@ impl Capturer {
         };
         // The stream opens with a full frame; have it before anything is converted.
         let t = Instant::now();
-        while me.next.is_none() && t.elapsed() < Duration::from_secs(3) {
+        while me.current.is_none() && t.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(5));
             me.pump()?;
         }
-        if me.next.is_none() {
+        if me.current.is_none() {
             log::warn!("no frame from ScreenCaptureKit yet");
         }
-        me.grab(me.full())?;
         log::info!("capturing display {display} with ScreenCaptureKit at {width}x{height}");
         Ok(me)
     }
@@ -236,10 +291,11 @@ impl Capturer {
         while matches!(read(&self.wake_r, &mut drain), Ok(n) if n > 0) {}
         let rects = {
             let mut inc = self.incoming.lock();
+            let first = inc.frame.is_some() && self.current.is_none();
             if let Some(f) = inc.frame.take() {
-                self.next = Some(f);
+                self.current = Some(f);
             }
-            std::mem::take(&mut inc.rects)
+            inc.take_rects(first, self.width, self.height)
         };
         for (x0, y0, x1, y1) in rects {
             DAMAGE_EVENTS.fetch_add(1, Ordering::Relaxed);
@@ -298,28 +354,38 @@ impl Capturer {
         }
     }
 
-    /// Make the newest frame the current one. Every ScreenCaptureKit frame is a whole
-    /// screen, so the band doesn't matter.
+    /// ScreenCaptureKit already supplied the whole screen in pump().
     pub fn grab(&mut self, _band: Band) -> Result<(), String> {
-        if let Some(mut f) = self.next.take() {
-            f.lock();
-            self.current = Some(f);
-        }
         Ok(())
     }
 
+    pub fn latest_frame(&self) -> Option<&Frame> {
+        self.current.as_ref()
+    }
+
+    /// Retry the entire image after a failed read, including on a still desktop.
+    pub fn invalidate(&mut self) {
+        self.acc = Some((0, self.height));
+        self.damaged = true;
+    }
+
+    fn current_frame(&self) -> Result<&Frame, String> {
+        self.latest_frame()
+            .ok_or_else(|| "no ScreenCaptureKit frame yet".into())
+    }
+
     /// Convert rows [y0, y1) of the current frame into `dst`.
-    pub fn convert(&self, dst: &mut crate::convert::I420, y0: usize, y1: usize, threads: usize) {
-        let Some(f) = &self.current else {
-            return;
-        };
+    pub fn convert(
+        &self,
+        dst: &mut crate::convert::I420,
+        y0: usize,
+        y1: usize,
+        threads: usize,
+    ) -> Result<(), String> {
+        let f = self.current_frame()?;
+        let _lock = f.read(self.width as usize, self.height as usize)?;
         unsafe {
             let pb = f.pb;
-            if CVPixelBufferGetWidth(pb) != self.width as usize
-                || CVPixelBufferGetHeight(pb) != self.height as usize
-            {
-                return;
-            }
             crate::convert::convert_nv12_band(
                 CVPixelBufferGetBaseAddressOfPlane(pb, 0),
                 CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
@@ -331,25 +397,18 @@ impl Capturer {
                 threads,
             );
         }
+        Ok(())
     }
 
     /// The current frame as packed BGRX (`width * 4` bytes per row), for screenshots.
     pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
-        // Each frame arrives together with its changed areas, so taking them and then
-        // adopting the newest frame leaves `changes` holding the damage for exactly
-        // these pixels.
         self.pump()?;
-        self.grab(self.full())?;
         let (w, h) = (self.width as usize, self.height as usize);
+        let f = self.current_frame()?;
+        let _lock = f.read(w, h)?;
         let mut out = vec![0u8; w * h * 4];
-        let Some(f) = &self.current else {
-            return Ok(out);
-        };
         unsafe {
             let pb = f.pb;
-            if CVPixelBufferGetWidth(pb) != w || CVPixelBufferGetHeight(pb) != h {
-                return Ok(out);
-            }
             let (ys, uvs) = (
                 CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
                 CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
@@ -372,5 +431,58 @@ impl Capturer {
     /// The display changed or the stream ended: capture must be set up again.
     pub fn needs_rebuild(&self) -> bool {
         self.rebuild || self.stream.stopped.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_samples_preserve_queued_pixels_and_force_a_full_refresh() {
+        fn sample(width: usize) -> Frame {
+            extern "C" {
+                fn CVPixelBufferCreate(
+                    allocator: *const c_void,
+                    width: usize,
+                    height: usize,
+                    format: u32,
+                    attrs: *const c_void,
+                    out: *mut CVPixelBufferRef,
+                ) -> i32;
+            }
+            let mut pb = std::ptr::null_mut();
+            let status = unsafe {
+                CVPixelBufferCreate(
+                    std::ptr::null(),
+                    width,
+                    32,
+                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                    std::ptr::null(),
+                    &mut pb,
+                )
+            };
+            assert_eq!(status, 0);
+            assert!(!pb.is_null());
+            Frame { pb }
+        }
+        let mut inc = Incoming::default();
+        let good = sample(64);
+        assert!(inc.push(good.clone(), vec![(2, 3, 4, 5)], 64, 32));
+        assert!(!inc.push(sample(128), vec![], 64, 32));
+        assert_eq!(inc.frame.take().unwrap().pb, good.pb);
+        assert_eq!(inc.take_rects(false, 64, 32), [(2, 3, 4, 5)]);
+        assert!(inc.push(sample(64), vec![], 64, 32));
+        assert_ne!(inc.frame.take().unwrap().pb, good.pb);
+        assert_eq!(inc.take_rects(false, 64, 32), [(0, 0, 64, 32)]);
+    }
+
+    #[test]
+    fn only_first_sample_needs_damage_on_a_still_display() {
+        let mut incoming = Incoming::default();
+        assert_eq!(incoming.take_rects(true, 64, 32), [(0, 0, 64, 32)]);
+        assert!(incoming.take_rects(false, 64, 32).is_empty());
+        incoming.rects.push((2, 3, 4, 5));
+        assert_eq!(incoming.take_rects(true, 64, 32), [(2, 3, 4, 5)]);
     }
 }

@@ -94,13 +94,7 @@ impl Encoder {
         match self {
             Encoder::X264(e) => e.encode(p, ts_ms, force_idr, qp, mb_info, out),
             #[cfg(target_os = "macos")]
-            Encoder::VideoToolbox(e) => {
-                e.encode(p, ts_ms, force_idr, out).map(|keyframe| Encoded {
-                    keyframe,
-                    qp: None,
-                    crf_avg: 0.0,
-                })
-            }
+            Encoder::VideoToolbox(e) => e.encode(p, ts_ms, force_idr, out),
         }
     }
 }
@@ -299,6 +293,7 @@ fn vbv_buffer_kbit(max_kbps: u32, fps: u32) -> u32 {
 }
 
 /// What the encoder made of one picture.
+#[derive(Default)]
 pub struct Encoded {
     pub keyframe: bool,
     /// The QP x264 started the frame at, rounded (None if x264 didn't say). VBV may

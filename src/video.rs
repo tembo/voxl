@@ -1,4 +1,4 @@
-//! Video pipeline: damage-driven capture -> I420 -> x264 -> clients, with ack-based flow control.
+//! Damage-driven capture and encoding with ack-based flow control.
 
 use crate::capture::{Band, Capturer};
 use crate::convert::I420;
@@ -33,8 +33,43 @@ pub struct VideoConfig {
     pub hardware: bool,
 }
 
+/// Two bounded slots, each holding either reusable planes or a retained display
+/// surface. Never keep a ScreenCaptureKit surface in the idle buffer pool.
+enum Picture {
+    Planar(I420),
+    #[cfg(target_os = "macos")]
+    Native(Option<crate::capture::Frame>),
+}
+
+struct Returned {
+    idx: usize,
+    buf: Box<Picture>,
+    /// Only forced keyframes affect the capture thread's retry timer.
+    forced_idr: Option<bool>,
+}
+
+impl Picture {
+    fn recycle(
+        mut self: Box<Self>,
+        idx: usize,
+        ret: &mpsc::Sender<Returned>,
+        keyframe: Option<bool>,
+    ) {
+        match &mut *self {
+            Self::Planar(_) => {}
+            #[cfg(target_os = "macos")]
+            Self::Native(frame) => *frame = None,
+        }
+        let _ = ret.send(Returned {
+            idx,
+            buf: self,
+            forced_idr: keyframe,
+        });
+    }
+}
+
 struct Job {
-    buf: Box<I420>,
+    buf: Box<Picture>,
     idx: usize,
     force_idr: bool,
     paintover: bool,
@@ -62,7 +97,7 @@ fn union(a: Option<Band>, b: Band) -> Band {
 struct Pipeline {
     cap: Capturer,
     job_tx: mpsc::SyncSender<Job>,
-    ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
+    ret_rx: mpsc::Receiver<Returned>,
     encode: std::thread::JoinHandle<()>,
 }
 
@@ -188,7 +223,7 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     );
 
     let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
-    let (ret_tx, ret_rx) = mpsc::channel::<(usize, Box<I420>)>();
+    let (ret_tx, ret_rx) = mpsc::channel::<Returned>();
     let layout = stripe_layout(h, cfg.stripes);
     let mut stripes = Vec::new();
     for &(y, sh) in &layout {
@@ -224,6 +259,15 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
             applied_crf: -1.0,
         });
     }
+    #[cfg(target_os = "macos")]
+    let cap = {
+        let mut cap = cap;
+        cap.direct = stripes.len() == 1 && stripes[0].enc.is_hardware();
+        if cap.direct {
+            log::info!("passing ScreenCaptureKit NV12 frames directly to VideoToolbox");
+        }
+        cap
+    };
     *hub.stripes.lock() = layout;
     let hub2 = hub.clone();
     let (crf, po_crf) = (cfg.crf, cfg.paintover_crf);
@@ -530,18 +574,54 @@ fn note_changes(cap: &mut Capturer, hub: &Hub) {
     }
 }
 
+/// Back off after one immediate retry without blocking the encoder.
+#[derive(Default)]
+struct Retry {
+    failures: u32,
+    deadline: Option<Instant>,
+}
+
+impl Retry {
+    fn fail(&mut self, now: Instant) {
+        let ms = [0, 100, 500, 1000][self.failures.min(3) as usize];
+        self.failures = self.failures.saturating_add(1);
+        self.deadline = Some(now + Duration::from_millis(ms));
+    }
+
+    fn remaining(&self, now: Instant) -> Option<i32> {
+        let d = self.deadline?.checked_duration_since(now)?;
+        (!d.is_zero()).then(|| d.as_nanos().div_ceil(1_000_000) as i32)
+    }
+
+    fn reclaim(&mut self, slot: Returned, pool: &mut [Option<Box<Picture>>; 2], hub: &Hub) {
+        pool[slot.idx] = Some(slot.buf);
+        match slot.forced_idr {
+            Some(false) if retry_keyframe(hub) => self.fail(Instant::now()),
+            Some(_) => *self = Self::default(),
+            None => {}
+        }
+    }
+}
+
 fn capture_loop(
     cap: &mut Capturer,
     cfg: VideoConfig,
     hub: Arc<Hub>,
     job_tx: mpsc::SyncSender<Job>,
-    ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
+    ret_rx: mpsc::Receiver<Returned>,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
-    let mut pool: Vec<Option<Box<I420>>> = vec![
-        Some(Box::new(I420::new(w, h))),
-        Some(Box::new(I420::new(w, h))),
-    ];
+    let slot = || {
+        #[cfg(target_os = "macos")]
+        if cap.direct {
+            return Some(Box::new(Picture::Native(None)));
+        }
+        Some(Box::new(Picture::Planar(I420::new(w, h))))
+    };
+    let mut pool = [slot(), slot()];
+    let mut idr_retry = Retry::default();
+    #[cfg(target_os = "macos")]
+    let mut read_retry = Retry::default();
     let mut pending: [Option<Band>; 2] = [Some(cap.full()), Some(cap.full())];
     let mut next_idx = 0usize;
     let interval = Duration::from_secs_f64(1.0 / cfg.fps as f64);
@@ -579,20 +659,32 @@ fn capture_loop(
             // are copied here (the framebuffer is live); the PNG is made off this thread.
             // The capturer takes the damage for exactly these pixels with them, so the
             // screenshot's seq covers what it shows and nothing drawn after it.
-            let bgrx = cap.snapshot()?;
+            let snapshot = cap.snapshot();
             note_changes(cap, &hub);
-            let shot = Arc::new(crate::record::Snapshot {
-                width: w,
-                height: h,
-                bgrx,
-                seq: hub.activity.seq(),
-            });
-            for tx in snaps {
-                let _ = tx.send(shot.clone());
+            match snapshot {
+                Ok(bgrx) => {
+                    let shot = Arc::new(crate::record::Snapshot {
+                        width: w,
+                        height: h,
+                        bgrx,
+                        seq: hub.activity.seq(),
+                    });
+                    for tx in snaps {
+                        let _ = tx.send(shot.clone());
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Err(e) => {
+                    // Dropping the senders returns 503 to these requests only.
+                    log::warn!("screenshot failed: {e}");
+                    drop(snaps);
+                }
+                #[cfg(not(target_os = "macos"))]
+                Err(e) => return Err(e),
             }
         }
-        while let Ok((i, b)) = ret_rx.try_recv() {
-            pool[i] = Some(b);
+        while let Ok(slot) = ret_rx.try_recv() {
+            idr_retry.reclaim(slot, &mut pool, &hub);
         }
         let clients = hub.video_clients();
         if clients.is_empty() {
@@ -601,20 +693,54 @@ fn capture_loop(
                 hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
             }
             had_clients = false;
+            #[cfg(target_os = "macos")]
+            {
+                read_retry = Retry::default();
+            }
             wait_any(&[cap.fd(), hub.waker.waitable()], 500);
             continue;
         }
+        // The first sample may arrive after the viewer. Wait before consuming
+        // damage or treating a missing sample as a failed pixel read.
+        #[cfg(target_os = "macos")]
+        if cap.latest_frame().is_none() {
+            wait_any(&[cap.fd(), hub.waker.waitable()], 50);
+            continue;
+        }
         rc.update(&hub, &clients);
-        let want_key = clients
+        #[cfg(target_os = "macos")]
+        if let Some(ms) = read_retry.remaining(Instant::now()) {
+            wait_any(&[cap.fd(), hub.waker.waitable()], ms);
+            continue;
+        }
+        // A waiting viewer may leave during backoff while others keep watching.
+        if idr_retry.deadline.is_some() && clients.iter().all(|c| c.started.load(Ordering::Relaxed))
+        {
+            idr_retry = Retry::default();
+        }
+        let mut idle_limit = i32::MAX;
+        let mut want_key = clients
             .iter()
             .any(|c| c.needs_keyframe.load(Ordering::Relaxed));
         if !had_clients {
             had_clients = true;
+            idr_retry = Retry::default();
             // Our shm copy may be stale: re-grab everything once.
             cap.grab(cap.full())?;
             pending = [Some(cap.full()), Some(cap.full())];
             cap.damaged = true;
             full_next = true;
+        } else if want_key {
+            if let Some(ms) = idr_retry.remaining(Instant::now()) {
+                if !clients.iter().any(|c| c.started.load(Ordering::Relaxed)) {
+                    wait_any(&[cap.fd(), hub.waker.waitable()], ms);
+                    continue;
+                }
+                // Keep delivering motion to viewers that already have a reference.
+                // A long paint-over delay must not postpone the next IDR.
+                idle_limit = ms;
+                want_key = false;
+            }
         }
         let paintover_due = paintover_left > 0
             && last_motion.elapsed() >= Duration::from_millis(cfg.paintover_delay_ms);
@@ -626,7 +752,7 @@ fn capture_loop(
                     .saturating_sub(last_motion.elapsed().as_millis() as u64) as i32
                     + 1
             };
-            wait_any(&[cap.fd(), hub.waker.waitable()], timeout);
+            wait_any(&[cap.fd(), hub.waker.waitable()], timeout.min(idle_limit));
             continue;
         }
         let since = last_capture.elapsed();
@@ -655,11 +781,12 @@ fn capture_loop(
         }
         // Need a free buffer (the encoder may still hold the other).
         if pool[next_idx].is_none() {
-            match ret_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok((i, b)) => pool[i] = Some(b),
-                Err(_) => continue,
-            }
-            if pool[next_idx].is_none() {
+            let Ok(slot) = ret_rx.recv_timeout(Duration::from_millis(50)) else {
+                continue;
+            };
+            let retry = slot.forced_idr == Some(false);
+            idr_retry.reclaim(slot, &mut pool, &hub);
+            if retry || pool[next_idx].is_none() {
                 continue;
             }
         }
@@ -725,8 +852,30 @@ fn capture_loop(
             pending[1 - idx] = Some(union(pending[1 - idx], b));
         }
         pending[idx] = None;
-        if let Some(t) = todo {
-            cap.convert(&mut buf, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
+        match &mut *buf {
+            Picture::Planar(planes) => {
+                if let Some(t) = todo {
+                    #[cfg(not(target_os = "macos"))]
+                    cap.convert(planes, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Err(e) =
+                            cap.convert(planes, t.y0 as usize, t.y1 as usize, cfg.convert_threads)
+                        {
+                            log::warn!("frame conversion failed: {e}");
+                            // Refresh each slot in full on its next use.
+                            pool[idx] = Some(buf);
+                            full_next = true;
+                            cap.invalidate();
+                            read_retry.fail(Instant::now());
+                            continue;
+                        }
+                        read_retry = Retry::default();
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Picture::Native(frame) => *frame = cap.latest_frame().cloned(),
         }
         let t2 = Instant::now();
         hub.stats
@@ -849,7 +998,7 @@ impl<T> Copy for SendPtr<T> {}
 
 struct StripeJob {
     /// Valid until the worker replies: the encode loop waits for every stripe.
-    buf: SendPtr<I420>,
+    buf: SendPtr<Picture>,
     ts: i64,
     force_idr: bool,
     /// A paint-over or refinement pass (`crf` is the paint-over CRF).
@@ -857,7 +1006,6 @@ struct StripeJob {
     crf: f32,
     cap: u32,
     mb_dirty: Option<Arc<Vec<u8>>>,
-    mb_cols: usize,
 }
 
 type StripeResult = (usize, Option<(bool, Vec<u8>)>);
@@ -1055,6 +1203,8 @@ fn stripe_worker(
         fit: CostFit::default(),
         predicted_ms: 0.0,
     };
+    let mb_cols = (s.cfg.width as usize).div_ceil(16);
+    let stripe_mbs = s.h.div_ceil(16) * mb_cols;
     let mut motion = MotionQuality::default();
     while let Ok(job) = rx.recv() {
         let buf = unsafe { &*job.buf.0 };
@@ -1080,46 +1230,57 @@ fn stripe_worker(
                 s.applied_kbps = job.cap;
             }
         }
-        let suv = buf.stride_uv();
-        let planes = Planes {
-            y: &buf.y[s.y * buf.width..],
-            u: &buf.u[(s.y / 2) * suv..],
-            v: &buf.v[(s.y / 2) * suv..],
-            stride_y: buf.width,
-            stride_uv: suv,
-        };
         let mut out = Vec::with_capacity(64 << 10);
         out.resize(HDR, 0);
-        // x264 wants X264_MBINFO_CONSTANT (1) on unchanged macroblocks of this stripe.
-        let mut info = job.mb_dirty.as_ref().map(|d| {
-            let rows = s.h.div_ceil(16);
-            let start = (s.y / 16) * job.mb_cols;
-            d[start..start + rows * job.mb_cols]
-                .iter()
-                .map(|&x| (x == 0) as u8)
-                .collect::<Vec<u8>>()
-        });
-        // Changed macroblocks in this stripe (all of them without a damage map).
-        let stripe_mbs = s.h.div_ceil(16) * job.mb_cols;
+        // x264 uses X264_MBINFO_CONSTANT (1) on unchanged blocks.
+        // The thread governor also needs the count after an encoder reopen.
+        let mut info = job
+            .mb_dirty
+            .as_ref()
+            .filter(|_| s.max_threads > 1 || !s.enc.is_hardware())
+            .map(|d| {
+                let start = (s.y / 16) * mb_cols;
+                d[start..start + stripe_mbs]
+                    .iter()
+                    .map(|&x| (x == 0) as u8)
+                    .collect::<Vec<u8>>()
+            });
         let changed = info
             .as_ref()
             .map_or(stripe_mbs, |m| m.iter().filter(|&&c| c == 0).count());
         let te = Instant::now();
-        let r = s.enc.encode(
-            &planes,
-            job.ts,
-            job.force_idr,
-            None,
-            info.as_deref_mut(),
-            &mut out,
-        );
+        let r = match (buf, &mut s.enc) {
+            (Picture::Planar(buf), enc) => {
+                let suv = buf.stride_uv();
+                let planes = Planes {
+                    y: &buf.y[s.y * buf.width..],
+                    u: &buf.u[(s.y / 2) * suv..],
+                    v: &buf.v[(s.y / 2) * suv..],
+                    stride_y: buf.width,
+                    stride_uv: suv,
+                };
+                enc.encode(
+                    &planes,
+                    job.ts,
+                    job.force_idr,
+                    None,
+                    info.as_deref_mut(),
+                    &mut out,
+                )
+            }
+            #[cfg(target_os = "macos")]
+            (Picture::Native(Some(frame)), Encoder::VideoToolbox(enc)) => {
+                enc.encode_frame(frame, job.ts, job.force_idr, &mut out)
+            }
+            #[cfg(target_os = "macos")]
+            (Picture::Native(_), _) => Err("missing native frame or VideoToolbox encoder".into()),
+        };
         if debug {
-            let cpu_now = thread_cpu_us();
             log::info!(
                 "stripe y{} encode {} us wall, thread cpu total {} us, {} bytes",
                 s.y,
                 te.elapsed().as_micros(),
-                cpu_now,
+                thread_cpu_us(),
                 out.len()
             );
         }
@@ -1173,10 +1334,23 @@ fn stripe_worker(
     }
 }
 
+/// The request was consumed before dispatch. If the encoder dropped the IDR,
+/// even a completely still desktop must get another chance to start the viewer.
+fn retry_keyframe(hub: &Hub) -> bool {
+    let mut waiting = false;
+    for client in hub.video_clients() {
+        if !client.started.load(Ordering::Relaxed) {
+            client.needs_keyframe.store(true, Ordering::Relaxed);
+            waiting = true;
+        }
+    }
+    waiting
+}
+
 fn encode_loop(
     stripes_in: Vec<Stripe>,
     rx: mpsc::Receiver<Job>,
-    ret: mpsc::Sender<(usize, Box<I420>)>,
+    ret: mpsc::Sender<Returned>,
     hub: Arc<Hub>,
     crf: f32,
     po_crf: f32,
@@ -1215,7 +1389,7 @@ fn encode_loop(
             })
             .collect();
         if !selected.iter().any(|&x| x) {
-            let _ = ret.send((job.idx, job.buf));
+            job.buf.recycle(job.idx, &ret, None);
             continue;
         }
         let target = hub.target_kbps.load(Ordering::Relaxed);
@@ -1225,7 +1399,7 @@ fn encode_loop(
         let share = ((target as u64 * 2) / n as u64).max(target as u64 / n as u64 + 1) as u32;
         let ts = job.captured_at.duration_since(epoch).as_millis() as i64;
         // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
-        let buf_ptr = SendPtr(&*job.buf as *const I420);
+        let buf_ptr = SendPtr(&*job.buf as *const Picture);
         let mut pending = 0;
         for (i, &on) in selected.iter().enumerate() {
             if on {
@@ -1242,7 +1416,6 @@ fn encode_loop(
                     crf: want_crf,
                     cap,
                     mb_dirty: job.mb_dirty.clone(),
-                    mb_cols: job.buf.width.div_ceil(16),
                 });
                 pending += 1;
             }
@@ -1253,7 +1426,7 @@ fn encode_loop(
                 results[i] = r;
             }
         }
-        let _ = ret.send((job.idx, job.buf));
+
         for (y, h, touched) in stripes.iter_mut() {
             if job.paintover_final {
                 *touched = false;
@@ -1270,11 +1443,16 @@ fn encode_loop(
             .enumerate()
             .filter_map(|(i, r)| r.map(|(k, o)| (i, k, o)))
             .collect();
+        let all_key = parts.len() == n && parts.iter().all(|p| p.1);
+        job.buf
+            .recycle(job.idx, &ret, job.force_idr.then_some(all_key));
+        if job.force_idr && !all_key {
+            hub.wake();
+        }
         if parts.is_empty() {
             continue;
         }
         let enc_us = t0.elapsed().as_micros() as u64;
-        let all_key = parts.len() == n && parts.iter().all(|p| p.1);
         let total: usize = parts.iter().map(|p| p.2.len()).sum();
         hub.stats.encode_us.fetch_add(enc_us, Ordering::Relaxed);
         hub.stats.encoded.fetch_add(1, Ordering::Relaxed);
@@ -1411,6 +1589,60 @@ fn marker_age(ms: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_back_off_and_a_success_resets_the_delay() {
+        let hub = Hub::new();
+        let mut retry = Retry::default();
+        let mut pool = [None, None];
+        let mut now = Instant::now();
+        for ms in [0, 100, 500, 1000, 1000] {
+            retry.fail(now);
+            assert_eq!(retry.remaining(now), (ms > 0).then_some(ms));
+            now += Duration::from_millis(ms as u64);
+            assert_eq!(retry.remaining(now - Duration::from_nanos(1)), Some(1));
+            assert_eq!(retry.remaining(now), None);
+        }
+        let slot = |forced_idr| Returned {
+            idx: 0,
+            buf: Box::new(Picture::Planar(I420::new(16, 16))),
+            forced_idr,
+        };
+        retry.reclaim(slot(None), &mut pool, &hub);
+        assert_eq!(retry.failures, 5);
+        retry.reclaim(slot(Some(true)), &mut pool, &hub);
+        retry.fail(now);
+        assert_eq!(retry.remaining(now), None);
+    }
+
+    #[test]
+    fn dropped_idr_rearms_only_waiting_viewers() {
+        let hub = Hub::new();
+        let viewer = || hub.add_client(tokio::sync::mpsc::unbounded_channel().0);
+        let (waiting, started, paused) = (viewer(), viewer(), viewer());
+        for c in [&waiting, &started, &paused] {
+            c.needs_keyframe.store(false, Ordering::Relaxed);
+        }
+        waiting.video.store(true, Ordering::Relaxed);
+        started.video.store(true, Ordering::Relaxed);
+        started.started.store(true, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        let mut pool = [None, None];
+        Box::new(Picture::Planar(I420::new(16, 16))).recycle(1, &tx, Some(false));
+        let mut retry = Retry::default();
+        retry.reclaim(rx.try_recv().unwrap(), &mut pool, &hub);
+        assert!(pool[1].is_some());
+        assert_eq!(retry.failures, 1);
+        assert!(waiting.needs_keyframe.load(Ordering::Relaxed));
+        assert!(!started.needs_keyframe.load(Ordering::Relaxed));
+        assert!(!paused.needs_keyframe.load(Ordering::Relaxed));
+
+        waiting.video.store(false, Ordering::Relaxed);
+        pool[1].take().unwrap().recycle(1, &tx, Some(false));
+        retry.reclaim(rx.try_recv().unwrap(), &mut pool, &hub);
+        assert_eq!(retry.failures, 0);
+        assert!(retry.deadline.is_none());
+    }
 
     const W: usize = 1280;
     const H: usize = 768;

@@ -251,6 +251,11 @@ apps that should hear you.
 | `--resize-scale`       | the capture scale                   | so a viewer's window maps to the same number of points on the Mac                      |
 | `--show-cursor`        | `false` (`true` with `--read-only`) | include the host cursor in the video stream (for viewers/observers)                    |
 
+With `--encoder=videotoolbox` and the default single stream, voxl passes the
+display's NV12 buffers directly from ScreenCaptureKit to the hardware encoder.
+Multiple stripes still use the I420 conversion path. If hardware initialization
+fails, voxl logs a warning and uses x264.
+
 The other flags work as on Linux; `--audio-device-name`, `--microphone-fifo` and the
 rounded-corner flags don't apply.
 
