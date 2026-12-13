@@ -84,7 +84,13 @@ extern "C" fn on_output(
         .then(|| unsafe { annex_b(sample) })
         .flatten();
     let mut o = shared.out.lock();
-    o.last = frame_refcon as u64;
+    let n = frame_refcon as u64;
+    // A callback for a dropped or timed-out submission can arrive after a later
+    // frame. Do not let it overwrite the later frame or move the sequence back.
+    if n <= o.last {
+        return;
+    }
+    o.last = n;
     o.frame = frame;
     o.error = (status != 0).then_some(status);
     shared.cv.notify_all();
@@ -422,6 +428,32 @@ impl Drop for Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_late_callback_from_an_older_submission() {
+        let shared = Shared::default();
+        let context = (&shared as *const Shared).cast_mut().cast();
+        on_output(
+            context,
+            ptr::without_provenance_mut(2),
+            -20,
+            0,
+            ptr::null_mut(),
+        );
+        on_output(
+            context,
+            ptr::without_provenance_mut(1),
+            -10,
+            0,
+            ptr::null_mut(),
+        );
+        let output = shared.out.lock();
+        assert_eq!(
+            output.last, 2,
+            "older callbacks must not overwrite newer output"
+        );
+        assert_eq!(output.error, Some(-20));
+    }
 
     /// NAL unit types in an Annex B stream.
     fn nal_types(mut s: &[u8]) -> Vec<u8> {
