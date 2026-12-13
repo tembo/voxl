@@ -212,6 +212,10 @@ extern "C" {
     pub fn CVPixelBufferUnlockBaseAddress(pb: CVPixelBufferRef, flags: u64) -> i32;
     pub fn CVPixelBufferGetBaseAddressOfPlane(pb: CVPixelBufferRef, plane: usize) -> *const u8;
     pub fn CVPixelBufferGetBytesPerRowOfPlane(pb: CVPixelBufferRef, plane: usize) -> usize;
+    pub fn CVPixelBufferIsPlanar(pb: CVPixelBufferRef) -> bool;
+    pub fn CVPixelBufferGetPlaneCount(pb: CVPixelBufferRef) -> usize;
+    pub fn CVPixelBufferGetWidthOfPlane(pb: CVPixelBufferRef, plane: usize) -> usize;
+    pub fn CVPixelBufferGetHeightOfPlane(pb: CVPixelBufferRef, plane: usize) -> usize;
     pub fn CVPixelBufferGetWidth(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetHeight(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetPixelFormatType(pb: CVPixelBufferRef) -> u32;

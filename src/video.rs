@@ -713,8 +713,11 @@ fn capture_loop(
             wait_any(&[cap.fd(), hub.waker.waitable()], ms);
             continue;
         }
-        // A waiting viewer may leave during backoff while others keep watching.
-        if idr_retry.deadline.is_some() && clients.iter().all(|c| c.started.load(Ordering::Relaxed))
+        // A viewer may leave during backoff while others keep watching.
+        if idr_retry.deadline.is_some()
+            && clients
+                .iter()
+                .all(|c| !c.needs_keyframe.load(Ordering::Relaxed))
         {
             idr_retry = Retry::default();
         }
@@ -1010,6 +1013,43 @@ struct StripeJob {
 
 type StripeResult = (usize, Option<(bool, Vec<u8>)>);
 
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct NativeRecovery {
+    planar: bool,
+    failures: u8,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
+enum NativeRecoveryAction {
+    Planar,
+    Software,
+}
+
+#[cfg(target_os = "macos")]
+impl NativeRecovery {
+    fn failed(&mut self, hardware: bool) -> Option<NativeRecoveryAction> {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures < 3 {
+            return None;
+        }
+        self.failures = 0;
+        if !self.planar {
+            self.planar = true;
+            Some(NativeRecoveryAction::Planar)
+        } else if hardware {
+            Some(NativeRecoveryAction::Software)
+        } else {
+            None
+        }
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+    }
+}
+
 /// x264's sliced threading costs ~3x the CPU of one thread on desktop content (and on
 /// small updates is even slower), so a stripe encodes single-threaded and only fans out
 /// while sustained heavy motion would otherwise blow the frame budget.
@@ -1193,6 +1233,7 @@ fn stripe_worker(
     rx: mpsc::Receiver<StripeJob>,
     done: mpsc::Sender<StripeResult>,
     debug: bool,
+    #[cfg(target_os = "macos")] hub: Arc<Hub>,
 ) {
     let mut gov = ThreadGovernor {
         threads: 1,
@@ -1206,6 +1247,10 @@ fn stripe_worker(
     let mb_cols = (s.cfg.width as usize).div_ceil(16);
     let stripe_mbs = s.h.div_ceil(16) * mb_cols;
     let mut motion = MotionQuality::default();
+    #[cfg(target_os = "macos")]
+    let mut native_recovery = NativeRecovery::default();
+    #[cfg(target_os = "macos")]
+    let mut native_i420: Option<I420> = None;
     while let Ok(job) = rx.recv() {
         let buf = unsafe { &*job.buf.0 };
         let is_motion = !job.force_idr && !job.paintover;
@@ -1249,6 +1294,8 @@ fn stripe_worker(
             .as_ref()
             .map_or(stripe_mbs, |m| m.iter().filter(|&&c| c == 0).count());
         let te = Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut native_submitted = false;
         let r = match (buf, &mut s.enc) {
             (Picture::Planar(buf), enc) => {
                 let suv = buf.stride_uv();
@@ -1269,12 +1316,75 @@ fn stripe_worker(
                 )
             }
             #[cfg(target_os = "macos")]
+            (Picture::Native(Some(frame)), enc) if native_recovery.planar => {
+                let planes =
+                    native_i420.get_or_insert_with(|| I420::new(s.cfg.width as usize, s.h));
+                match frame.copy_i420(planes, s.h, 1) {
+                    Ok(()) => {
+                        native_submitted = true;
+                        enc.encode(
+                            &Planes {
+                                y: &planes.y,
+                                u: &planes.u,
+                                v: &planes.v,
+                                stride_y: planes.width,
+                                stride_uv: planes.stride_uv(),
+                            },
+                            job.ts,
+                            job.force_idr,
+                            None,
+                            info.as_deref_mut(),
+                            &mut out,
+                        )
+                    }
+                    Err(e) => Err(format!("fallback frame conversion failed: {e}")),
+                }
+            }
+            #[cfg(target_os = "macos")]
             (Picture::Native(Some(frame)), Encoder::VideoToolbox(enc)) => {
+                native_submitted = true;
                 enc.encode_frame(frame, job.ts, job.force_idr, &mut out)
             }
             #[cfg(target_os = "macos")]
             (Picture::Native(_), _) => Err("missing native frame or VideoToolbox encoder".into()),
         };
+        #[cfg(target_os = "macos")]
+        if native_submitted {
+            if r.is_ok() {
+                native_recovery.succeeded();
+            } else {
+                // Retry on a still desktop as well as when new damage arrives.
+                retry_keyframe(&hub);
+                hub.wake();
+                let action = native_recovery.failed(s.enc.is_hardware());
+                match action {
+                    Some(NativeRecoveryAction::Planar) => {
+                        log::warn!("native VideoToolbox input failed repeatedly; using I420 input");
+                        hub.restart_clients();
+                        hub.wake();
+                    }
+                    Some(NativeRecoveryAction::Software) => {
+                        match Encoder::new(&EncoderConfig {
+                            hardware: false,
+                            ..s.cfg.clone()
+                        }) {
+                            Ok(enc) => {
+                                log::warn!("VideoToolbox failed repeatedly; falling back to x264");
+                                s.enc = enc;
+                                s.cfg.hardware = false;
+                                s.applied_kbps = 0;
+                                s.applied_crf = -1.0;
+                                motion = MotionQuality::default();
+                                hub.restart_clients();
+                                hub.wake();
+                            }
+                            Err(e) => log::error!("x264 recovery failed: {e}"),
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
         if debug {
             log::info!(
                 "stripe y{} encode {} us wall, thread cpu total {} us, {} bytes",
@@ -1334,15 +1444,13 @@ fn stripe_worker(
     }
 }
 
-/// The request was consumed before dispatch. If the encoder dropped the IDR,
-/// even a completely still desktop must get another chance to start the viewer.
+/// A failed forced IDR must be retried even when its requester was already
+/// streaming. An IDR is shared by all viewers, so rearm every active viewer.
 fn retry_keyframe(hub: &Hub) -> bool {
     let mut waiting = false;
     for client in hub.video_clients() {
-        if !client.started.load(Ordering::Relaxed) {
-            client.needs_keyframe.store(true, Ordering::Relaxed);
-            waiting = true;
-        }
+        client.needs_keyframe.store(true, Ordering::Relaxed);
+        waiting = true;
     }
     waiting
 }
@@ -1369,9 +1477,21 @@ fn encode_loop(
         .map(|(i, s)| {
             let (tx, rx) = mpsc::channel();
             let done = done_tx.clone();
+            #[cfg(target_os = "macos")]
+            let worker_hub = hub.clone();
             let h = std::thread::Builder::new()
                 .name(format!("enc-{i}"))
-                .spawn(move || stripe_worker(i, s, rx, done, debug_stripes))
+                .spawn(move || {
+                    stripe_worker(
+                        i,
+                        s,
+                        rx,
+                        done,
+                        debug_stripes,
+                        #[cfg(target_os = "macos")]
+                        worker_hub,
+                    )
+                })
                 .unwrap();
             (tx, h)
         })
@@ -1590,6 +1710,25 @@ fn marker_age(ms: i64) -> i64 {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn persistent_native_failures_step_down_to_planar_then_software() {
+        let mut recovery = NativeRecovery::default();
+        assert_eq!(recovery.failed(true), None);
+        assert_eq!(recovery.failed(true), None);
+        recovery.succeeded();
+        assert_eq!(recovery.failed(true), None);
+        assert_eq!(recovery.failed(true), None);
+        assert_eq!(recovery.failed(true), Some(NativeRecoveryAction::Planar));
+        assert!(recovery.planar);
+        assert_eq!(recovery.failed(true), None);
+        assert_eq!(recovery.failed(true), None);
+        assert_eq!(recovery.failed(true), Some(NativeRecoveryAction::Software));
+        assert_eq!(recovery.failed(false), None);
+        assert_eq!(recovery.failed(false), None);
+        assert_eq!(recovery.failed(false), None);
+    }
+
     #[test]
     fn retries_back_off_and_a_success_resets_the_delay() {
         let hub = Hub::new();
@@ -1616,7 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_idr_rearms_only_waiting_viewers() {
+    fn dropped_idr_rearms_all_active_viewers() {
         let hub = Hub::new();
         let viewer = || hub.add_client(tokio::sync::mpsc::unbounded_channel().0);
         let (waiting, started, paused) = (viewer(), viewer(), viewer());
@@ -1634,10 +1773,11 @@ mod tests {
         assert!(pool[1].is_some());
         assert_eq!(retry.failures, 1);
         assert!(waiting.needs_keyframe.load(Ordering::Relaxed));
-        assert!(!started.needs_keyframe.load(Ordering::Relaxed));
+        assert!(started.needs_keyframe.load(Ordering::Relaxed));
         assert!(!paused.needs_keyframe.load(Ordering::Relaxed));
 
         waiting.video.store(false, Ordering::Relaxed);
+        started.video.store(false, Ordering::Relaxed);
         pool[1].take().unwrap().recycle(1, &tx, Some(false));
         retry.reclaim(rx.try_recv().unwrap(), &mut pool, &hub);
         assert_eq!(retry.failures, 0);

@@ -368,9 +368,14 @@ impl Encoder {
                 // Low-latency mode emits every frame at once; if this one is held back
                 // anyway, have the encoder finish it (without the lock its callback takes).
                 drop(o);
-                unsafe { VTCompressionSessionCompleteFrames(self.session, pts) };
+                let status = unsafe { VTCompressionSessionCompleteFrames(self.session, pts) };
                 o = self.shared.out.lock();
                 if o.last < n {
+                    if status != 0 {
+                        return Err(format!(
+                            "VTCompressionSessionCompleteFrames failed ({status})"
+                        ));
+                    }
                     return Err("VideoToolbox didn't return the frame".into());
                 }
             }
@@ -399,11 +404,8 @@ impl Encoder {
         }
         let frame = Frame { pb };
         let (w, h) = (self.width, self.height);
+        let lock = frame.write(w, h)?;
         unsafe {
-            let status = CVPixelBufferLockBaseAddress(pb, 0);
-            if status != 0 {
-                return Err(format!("couldn't lock VideoToolbox buffer ({status})"));
-            }
             let y = CVPixelBufferGetBaseAddressOfPlane(pb, 0) as *mut u8;
             let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
             for row in 0..h {
@@ -424,8 +426,8 @@ impl Encoder {
                     pair[1] = v[i];
                 }
             }
-            CVPixelBufferUnlockBaseAddress(pb, 0);
         }
+        drop(lock);
         Ok(frame)
     }
 }
@@ -713,6 +715,11 @@ mod tests {
                     assert!(frame.read(w + 2, h).is_err());
                     drop(frame.read(w, h).unwrap());
                     drop(frame.read(w, h).unwrap());
+                    let mut recovered = crate::convert::I420::new(w, h);
+                    frame.copy_i420(&mut recovered, h, 1).unwrap();
+                    assert_eq!(recovered.y, y);
+                    assert_eq!(recovered.u, u);
+                    assert_eq!(recovered.v, v);
                 }
                 enc.encode_frame(&frame, ts, want_key, &mut out).unwrap()
             };

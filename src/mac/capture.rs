@@ -31,7 +31,9 @@ pub struct Band {
 pub(crate) struct Frame {
     pub(super) pb: CVPixelBufferRef,
 }
-// A retained buffer may be handed to another thread. CPU reads take a scoped lock.
+// Capture frames are retained and immutable until their last owner drops them;
+// the only writable frames are freshly allocated, unshared encoder-pool buffers.
+// CPU access takes a scoped lock, which outlives every stripe worker using it.
 unsafe impl Send for Frame {}
 
 impl Frame {
@@ -43,10 +45,19 @@ impl Frame {
 
     pub(super) fn validate(&self, width: usize, height: usize) -> Result<(), String> {
         unsafe {
-            if CVPixelBufferGetWidth(self.pb) != width
+            if self.pb.is_null()
+                || width == 0
+                || height == 0
+                || CVPixelBufferGetWidth(self.pb) != width
                 || CVPixelBufferGetHeight(self.pb) != height
                 || CVPixelBufferGetPixelFormatType(self.pb)
                     != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                || !CVPixelBufferIsPlanar(self.pb)
+                || CVPixelBufferGetPlaneCount(self.pb) != 2
+                || CVPixelBufferGetWidthOfPlane(self.pb, 0) < width
+                || CVPixelBufferGetHeightOfPlane(self.pb, 0) < height
+                || CVPixelBufferGetWidthOfPlane(self.pb, 1) < width.div_ceil(2)
+                || CVPixelBufferGetHeightOfPlane(self.pb, 1) < height.div_ceil(2)
             {
                 return Err("unexpected NV12 frame format or dimensions".into());
             }
@@ -54,21 +65,75 @@ impl Frame {
         Ok(())
     }
 
-    pub(super) fn read(&self, width: usize, height: usize) -> Result<ReadLock<'_>, String> {
+    fn lock(&self, width: usize, height: usize, flags: u64) -> Result<PixelLock<'_>, String> {
         self.validate(width, height)?;
-        let status = unsafe { CVPixelBufferLockBaseAddress(self.pb, kCVPixelBufferLock_ReadOnly) };
+        let status = unsafe { CVPixelBufferLockBaseAddress(self.pb, flags) };
         if status != 0 {
             return Err(format!("couldn't lock captured pixels ({status})"));
         }
-        Ok(ReadLock(self))
+        let lock = PixelLock { frame: self, flags };
+        unsafe {
+            let y = CVPixelBufferGetBaseAddressOfPlane(self.pb, 0);
+            let uv = CVPixelBufferGetBaseAddressOfPlane(self.pb, 1);
+            let ys = CVPixelBufferGetBytesPerRowOfPlane(self.pb, 0);
+            let uvs = CVPixelBufferGetBytesPerRowOfPlane(self.pb, 1);
+            let chroma_width = width.div_ceil(2).checked_mul(2);
+            let y_size = ys.checked_mul(height);
+            let uv_size = uvs.checked_mul(height.div_ceil(2));
+            if y.is_null()
+                || uv.is_null()
+                || ys < width
+                || chroma_width.is_none_or(|w| uvs < w)
+                || y_size.is_none_or(|n| n > isize::MAX as usize)
+                || uv_size.is_none_or(|n| n > isize::MAX as usize)
+            {
+                return Err("invalid NV12 plane addresses or strides".into());
+            }
+        }
+        Ok(lock)
+    }
+
+    pub(super) fn read(&self, width: usize, height: usize) -> Result<PixelLock<'_>, String> {
+        self.lock(width, height, kCVPixelBufferLock_ReadOnly)
+    }
+
+    /// Only call on a newly allocated buffer that has not been shared.
+    pub(super) fn write(&self, width: usize, height: usize) -> Result<PixelLock<'_>, String> {
+        self.lock(width, height, 0)
+    }
+
+    /// Convert a retained capture frame for an encoder that cannot accept it directly.
+    pub(crate) fn copy_i420(
+        &self,
+        dst: &mut crate::convert::I420,
+        height: usize,
+        threads: usize,
+    ) -> Result<(), String> {
+        let _lock = self.read(dst.width, height)?;
+        unsafe {
+            crate::convert::convert_nv12_band(
+                CVPixelBufferGetBaseAddressOfPlane(self.pb, 0),
+                CVPixelBufferGetBytesPerRowOfPlane(self.pb, 0),
+                CVPixelBufferGetBaseAddressOfPlane(self.pb, 1),
+                CVPixelBufferGetBytesPerRowOfPlane(self.pb, 1),
+                dst,
+                0,
+                height,
+                threads,
+            );
+        }
+        Ok(())
     }
 }
 
-pub(super) struct ReadLock<'a>(&'a Frame);
+pub(super) struct PixelLock<'a> {
+    frame: &'a Frame,
+    flags: u64,
+}
 
-impl Drop for ReadLock<'_> {
+impl Drop for PixelLock<'_> {
     fn drop(&mut self) {
-        unsafe { CVPixelBufferUnlockBaseAddress(self.0.pb, kCVPixelBufferLock_ReadOnly) };
+        unsafe { CVPixelBufferUnlockBaseAddress(self.frame.pb, self.flags) };
     }
 }
 
@@ -89,11 +154,26 @@ impl Drop for Frame {
 struct Incoming {
     frame: Option<Frame>,
     refresh: bool,
+    invalid_count: u32,
+    invalid_since: Option<Instant>,
     /// Changed areas as (x0, y0, x1, y1) in frame pixels.
     rects: Vec<(u32, u32, u32, u32)>,
 }
 
 impl Incoming {
+    fn invalid_sample(&mut self, now: Instant) {
+        self.refresh = true;
+        self.invalid_count = self.invalid_count.saturating_add(1);
+        self.invalid_since.get_or_insert(now);
+    }
+
+    fn needs_rebuild(&self, now: Instant) -> bool {
+        self.invalid_count >= 3
+            && self
+                .invalid_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_secs(2))
+    }
+
     // Validate before replacing even a queued frame. After a gap, the next
     // sample's dirty rectangles alone may not describe everything we missed.
     fn push(&mut self, frame: Frame, rects: Vec<(u32, u32, u32, u32)>, w: u32, h: u32) -> bool {
@@ -101,9 +181,11 @@ impl Incoming {
             if !self.refresh {
                 log::warn!("discarding ScreenCaptureKit sample: {e}");
             }
-            self.refresh = true;
+            self.invalid_sample(Instant::now());
             return false;
         }
+        self.invalid_count = 0;
+        self.invalid_since = None;
         self.frame = Some(frame);
         if std::mem::take(&mut self.refresh) {
             self.rects.clear();
@@ -186,7 +268,8 @@ impl Capturer {
             }
             let pb = CMSampleBufferGetImageBuffer(sb);
             if pb.is_null() {
-                inc.lock().refresh = true;
+                inc.lock().invalid_sample(Instant::now());
+                let _ = write(&wake_w, &[1u8]);
                 return;
             }
             let mut rects = Vec::new();
@@ -218,9 +301,8 @@ impl Capturer {
                     rects
                 );
             }
-            if inc.lock().push(Frame::retain(pb), rects, w, h) {
-                let _ = write(&wake_w, &[1u8]);
-            }
+            inc.lock().push(Frame::retain(pb), rects, w, h);
+            let _ = write(&wake_w, &[1u8]);
         };
         let stream = stream::start(
             display,
@@ -430,7 +512,9 @@ impl Capturer {
 
     /// The display changed or the stream ended: capture must be set up again.
     pub fn needs_rebuild(&self) -> bool {
-        self.rebuild || self.stream.stopped.load(Ordering::Relaxed)
+        self.rebuild
+            || self.stream.stopped.load(Ordering::Relaxed)
+            || self.incoming.lock().needs_rebuild(Instant::now())
     }
 }
 
@@ -440,7 +524,7 @@ mod tests {
 
     #[test]
     fn invalid_samples_preserve_queued_pixels_and_force_a_full_refresh() {
-        fn sample(width: usize) -> Frame {
+        fn sample(width: usize, format: u32) -> Frame {
             extern "C" {
                 fn CVPixelBufferCreate(
                     allocator: *const c_void,
@@ -457,7 +541,7 @@ mod tests {
                     std::ptr::null(),
                     width,
                     32,
-                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                    format,
                     std::ptr::null(),
                     &mut pb,
                 )
@@ -467,12 +551,18 @@ mod tests {
             Frame { pb }
         }
         let mut inc = Incoming::default();
-        let good = sample(64);
+        let nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        let good = sample(64, nv12);
         assert!(inc.push(good.clone(), vec![(2, 3, 4, 5)], 64, 32));
-        assert!(!inc.push(sample(128), vec![], 64, 32));
+        assert!(!inc.push(sample(128, nv12), vec![], 64, 32));
+        let bgra = sample(64, 0x4247_5241);
+        assert!(bgra.read(64, 32).is_err());
+        assert!(!inc.push(bgra, vec![], 64, 32));
         assert_eq!(inc.frame.take().unwrap().pb, good.pb);
         assert_eq!(inc.take_rects(false, 64, 32), [(2, 3, 4, 5)]);
-        assert!(inc.push(sample(64), vec![], 64, 32));
+        assert!(inc.push(sample(64, nv12), vec![], 64, 32));
+        assert_eq!(inc.invalid_count, 0);
+        assert!(inc.invalid_since.is_none());
         assert_ne!(inc.frame.take().unwrap().pb, good.pb);
         assert_eq!(inc.take_rects(false, 64, 32), [(0, 0, 64, 32)]);
     }
@@ -484,5 +574,17 @@ mod tests {
         assert!(incoming.take_rects(false, 64, 32).is_empty());
         incoming.rects.push((2, 3, 4, 5));
         assert_eq!(incoming.take_rects(true, 64, 32), [(2, 3, 4, 5)]);
+    }
+
+    #[test]
+    fn repeated_invalid_complete_samples_trigger_bounded_recovery() {
+        let mut incoming = Incoming::default();
+        let now = Instant::now();
+        incoming.invalid_sample(now);
+        incoming.invalid_sample(now);
+        assert!(!incoming.needs_rebuild(now + Duration::from_secs(3)));
+        incoming.invalid_sample(now + Duration::from_secs(1));
+        assert!(!incoming.needs_rebuild(now + Duration::from_secs(1)));
+        assert!(incoming.needs_rebuild(now + Duration::from_secs(2)));
     }
 }
