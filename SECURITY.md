@@ -26,7 +26,8 @@ voxl runs with `--read-only`, type, click, use the clipboard and move files. So:
   SSH tunnel, or the password and the stream cross the network unencrypted.
 - **Listen address:** on Linux voxl listens on `0.0.0.0`, since a VM's display usually
   sits behind its platform's proxy. On macOS and Windows, where it streams your own
-  screen, it listens on `127.0.0.1`. `--addr` changes either.
+  screen, it listens on `127.0.0.1`, as does the experimental `--backend portal` for a
+  Linux desktop. `--addr` changes either.
 - **Other sites:** voxl only answers requests for an IP address, `localhost` or a host
   `--allowed-hosts` names, and turns away browsers' requests from other sites' pages
   unless `--allowed-origins` names them. That keeps out DNS rebinding and pages that

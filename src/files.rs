@@ -34,6 +34,43 @@ pub const UPLOAD_HEADER: &str = "x-voxl-upload";
 
 type Q = Query<HashMap<String, String>>;
 
+/// Folders the Files routes never read, list or write, wherever the root is: the portal
+/// backend's restore token (portal/mod.rs) lives under $HOME, and with it anyone could
+/// skip the desktop's consent dialog. Empty unless the portal backend runs.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+static HIDDEN: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+/// Keeps `dir` (and everything in it) out of the Files routes.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+pub fn hide(dir: PathBuf) {
+    HIDDEN.lock().push(dir);
+}
+
+/// The hidden folders as they are on disk now (they may not have existed when hidden).
+#[cfg(all(target_os = "linux", feature = "portal"))]
+fn hidden_dirs() -> Vec<PathBuf> {
+    HIDDEN
+        .lock()
+        .iter()
+        .flat_map(|d| [Some(d.clone()), d.canonicalize().ok()])
+        .flatten()
+        .collect()
+}
+
+/// `p` is, or is inside, one of `hidden`.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+fn is_hidden(hidden: &[PathBuf], p: &Path) -> bool {
+    hidden.iter().any(|d| p.starts_with(d))
+}
+
+/// `p`, as given or with its links resolved, is hidden.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+fn is_hidden_path(p: &Path) -> bool {
+    let hidden = hidden_dirs();
+    !hidden.is_empty()
+        && (is_hidden(&hidden, p) || p.canonicalize().is_ok_and(|c| is_hidden(&hidden, &c)))
+}
+
 fn err(code: StatusCode, msg: &str) -> Response {
     (
         code,
@@ -61,6 +98,11 @@ impl Files {
         if rel.contains('\0') {
             return Err(bad());
         }
+        // As if it weren't there.
+        #[cfg(all(target_os = "linux", feature = "portal"))]
+        if is_hidden_path(&p) {
+            return Err(err(StatusCode::NOT_FOUND, "not found"));
+        }
         match p.canonicalize() {
             Ok(c) if c.starts_with(&self.root) => Ok(c),
             Ok(_) => Err(err(StatusCode::FORBIDDEN, "outside the shared folder")),
@@ -86,11 +128,22 @@ pub async fn list(State(f): State<Arc<Files>>, Query(q): Q) -> Response {
         Err(e) => return e,
     };
     let mut entries = Vec::new();
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    let hidden = hidden_dirs();
     match tokio::fs::read_dir(&dir).await {
         Ok(mut rd) => {
             while let Ok(Some(e)) = rd.next_entry().await {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name.starts_with('.') {
+                    continue;
+                }
+                #[cfg(all(target_os = "linux", feature = "portal"))]
+                if !hidden.is_empty()
+                    && (is_hidden(&hidden, &e.path())
+                        || tokio::fs::canonicalize(e.path())
+                            .await
+                            .is_ok_and(|c| is_hidden(&hidden, &c)))
+                {
                     continue;
                 }
                 // Follow symlinks for type and size, as a file manager would, but
@@ -301,6 +354,8 @@ fn write_zip(dir: &Path, top: &str, out: ChunkWriter) -> zip::result::ZipResult<
     use zip::write::SimpleFileOptions;
     let mut z = zip::ZipWriter::new_stream(out);
     let base = SimpleFileOptions::default();
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    let hidden = hidden_dirs();
     let mut todo = vec![(dir.to_path_buf(), top.to_string())];
     while let Some((path, rel)) = todo.pop() {
         z.add_directory(format!("{rel}/"), base)?;
@@ -318,6 +373,10 @@ fn write_zip(dir: &Path, top: &str, out: ChunkWriter) -> zip::result::ZipResult<
             };
             let name = e.file_name().to_string_lossy().into_owned();
             let rel = format!("{rel}/{name}");
+            #[cfg(all(target_os = "linux", feature = "portal"))]
+            if is_hidden(&hidden, &e.path()) {
+                continue;
+            }
             if md.is_dir() {
                 dirs.push((e.path(), rel));
                 continue;
@@ -444,6 +503,10 @@ pub async fn upload(
         // lead outside the shared folder, and nothing may be created out there. `dir` is
         // canonical and `p` a single plain name (clean_name rejects `.` and `..`).
         let next = dir.join(p);
+        #[cfg(all(target_os = "linux", feature = "portal"))]
+        if is_hidden(&hidden_dirs(), &next) {
+            return err(StatusCode::NOT_FOUND, "not found");
+        }
         if let Err(e) = tokio::fs::create_dir(&next).await {
             if e.kind() != std::io::ErrorKind::AlreadyExists {
                 return err(
@@ -453,6 +516,10 @@ pub async fn upload(
             }
         }
         match tokio::fs::canonicalize(&next).await {
+            #[cfg(all(target_os = "linux", feature = "portal"))]
+            Ok(c) if is_hidden(&hidden_dirs(), &c) => {
+                return err(StatusCode::NOT_FOUND, "not found")
+            }
             Ok(c) if c.starts_with(&f.root) && c.is_dir() => dir = c,
             Ok(c) if c.starts_with(&f.root) => {
                 return err(StatusCode::CONFLICT, "a file is in the way of the folder")
@@ -546,4 +613,98 @@ pub async fn upload(
         body.to_string(),
     )
         .into_response()
+}
+
+#[cfg(all(test, target_os = "linux", feature = "portal"))]
+mod tests {
+    use super::*;
+
+    async fn json(r: Response) -> (StatusCode, serde_json::Value) {
+        let code = r.status();
+        let b = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (code, serde_json::from_slice(&b).unwrap_or_default())
+    }
+
+    fn q(pairs: &[(&str, &str)]) -> Q {
+        Query(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_portal_token_folder_is_never_served() {
+        let root = std::env::temp_dir().join(format!("voxl-files-hide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join(".local/state");
+        std::fs::create_dir_all(state.join("voxl")).unwrap();
+        std::fs::write(state.join("voxl/portal-restore-token"), "secret").unwrap();
+        std::fs::write(state.join("other"), "fine").unwrap();
+        // A link to it from a visible folder.
+        std::os::unix::fs::symlink(state.join("voxl"), root.join("link")).unwrap();
+        let root = root.canonicalize().unwrap();
+        hide(root.join(".local/state/voxl"));
+        let f = Arc::new(Files {
+            drops: Default::default(),
+            root: root.clone(),
+            upload: true,
+            download: true,
+            default_dir: "Downloads".into(),
+            max_upload_bytes: 0,
+        });
+        for path in [
+            ".local/state/voxl",
+            ".local/state/voxl/portal-restore-token",
+            "link/portal-restore-token",
+            "link",
+        ] {
+            let (code, _) = json(download(State(f.clone()), q(&[("path", path)])).await).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "download {path}");
+            let (code, _) = json(list(State(f.clone()), q(&[("path", path)])).await).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "list {path}");
+        }
+        // Its parent lists without it.
+        let (code, body) = json(list(State(f.clone()), q(&[("path", ".local/state")])).await).await;
+        assert_eq!(code, StatusCode::OK);
+        let names: Vec<_> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, vec!["other"]);
+        // A zip of a folder above it leaves it out.
+        let r = download(State(f.clone()), q(&[("path", ".local")])).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let zip = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let has = |needle: &[u8]| zip.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"state/other"));
+        assert!(!has(b"portal-restore-token") && !has(b"secret") && !has(b"state/voxl"));
+        // Nothing can be written into it, directly or as a folder upload.
+        let mut h = HeaderMap::new();
+        h.insert(UPLOAD_HEADER, "1".parse().unwrap());
+        for p in [
+            &[("path", ".local/state/voxl"), ("name", "x")][..],
+            &[("path", ".local/state"), ("name", "x"), ("sub", "voxl")][..],
+            &[("path", "link"), ("name", "x")][..],
+        ] {
+            let r = upload(State(f.clone()), q(p), h.clone(), Body::from("x")).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "upload {p:?}");
+        }
+        let names: Vec<_> = std::fs::read_dir(root.join(".local/state/voxl"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("portal-restore-token")]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

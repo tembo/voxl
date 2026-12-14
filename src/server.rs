@@ -18,8 +18,9 @@ use tokio::sync::mpsc;
 #[derive(Clone)]
 pub struct AppState {
     pub hub: Arc<Hub>,
+    /// The desktop backend; file drop into apps (file_drop.rs) needs X11.
     #[cfg(target_os = "linux")]
-    pub display: Option<String>,
+    pub backend: crate::backend::Backend,
     pub audio: bool,
     pub epoch: Instant,
     pub files: Arc<crate::files::Files>,
@@ -504,7 +505,7 @@ mod tests {
         let s = AppState {
             hub: hub.clone(),
             #[cfg(target_os = "linux")]
-            display: None,
+            backend: crate::backend::Backend::X11 { display: None },
             audio: true,
             epoch: Instant::now(),
             files: Arc::new(crate::files::Files {

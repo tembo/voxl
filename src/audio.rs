@@ -58,7 +58,28 @@ extern "C" {
 const RATE: u32 = 48000;
 const FRAME: usize = 480;
 
+/// What to capture.
+enum Source {
+    /// This source, as named (retried until it exists).
+    Named(String),
+    /// The experimental portal backend's desktop: what portal/audio.rs picks at each
+    /// connect, which may follow the default output.
+    #[cfg(feature = "portal")]
+    Desktop,
+}
+
 pub fn spawn(device: String, bitrate: i32, hub: Arc<Hub>) {
+    start(Source::Named(device), bitrate, hub);
+}
+
+/// The portal backend's audio: `device` if --audio-device-name was given, else
+/// `Source::Desktop`.
+#[cfg(feature = "portal")]
+pub fn spawn_desktop(device: Option<String>, bitrate: i32, hub: Arc<Hub>) {
+    start(device.map_or(Source::Desktop, Source::Named), bitrate, hub);
+}
+
+fn start(source: Source, bitrate: i32, hub: Arc<Hub>) {
     std::thread::Builder::new()
         .name("audio".into())
         .spawn(move || unsafe {
@@ -70,7 +91,6 @@ pub fn spawn(device: String, bitrate: i32, hub: Arc<Hub>) {
             }
             opus_encoder_ctl(enc, 4002, bitrate as c_int);
             let name = c"voxl";
-            let dev = CString::new(device).unwrap();
             let ss = PaSampleSpec {
                 format: 3,
                 rate: RATE,
@@ -97,6 +117,14 @@ pub fn spawn(device: String, bitrate: i32, hub: Arc<Hub>) {
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
+                #[cfg(feature = "portal")]
+                let (dev, mut watch) = match &source {
+                    Source::Named(d) => (d.clone(), None),
+                    Source::Desktop => crate::portal::audio::source(),
+                };
+                #[cfg(not(feature = "portal"))]
+                let Source::Named(dev) = &source;
+                let dev = CString::new(dev.as_str()).unwrap();
                 let s = pa_simple_new(
                     std::ptr::null(),
                     name.as_ptr(),
@@ -124,6 +152,11 @@ pub fn spawn(device: String, bitrate: i32, hub: Arc<Hub>) {
                     }
                     checked += 1;
                     if checked % 50 == 0 && !want() {
+                        break;
+                    }
+                    // Follow a change of default output (checked every second).
+                    #[cfg(feature = "portal")]
+                    if checked % 100 == 0 && watch.as_mut().is_some_and(|w| w.changed()) {
                         break;
                     }
                     if pcm.iter().all(|&s| s == 0) {
