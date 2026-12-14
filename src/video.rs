@@ -105,6 +105,7 @@ pub fn spawn(
             if let Some(request) = display_request {
                 // A resize for the old monitor must not be applied to the new one.
                 hub.resize_req.lock().take();
+                hub.resize_failed.lock().take();
                 p = switch_display(request, &cfg, &hub, &mut screen).unwrap_or_else(|e| {
                     log::error!("display switch failed: {e}");
                     std::process::exit(1);
@@ -113,8 +114,13 @@ pub fn spawn(
             }
             let req = hub.resize_req.lock().take();
             if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
-                if let Err(e) = s.resize(w, h) {
-                    log::warn!("resize to {w}x{h} failed: {e}");
+                match s.resize(w, h) {
+                    Ok(()) => *hub.resize_failed.lock() = None,
+                    Err(e) => {
+                        log::warn!("resize to {w}x{h} failed: {e}");
+                        // Viewers ask again after every restart; don't rebuild in a loop.
+                        *hub.resize_failed.lock() = Some(s.fit(w, h));
+                    }
                 }
             }
             p = match build(&cfg, &hub) {

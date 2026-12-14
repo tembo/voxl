@@ -257,6 +257,8 @@ pub struct Hub {
     pub last_clipboard: Mutex<Option<String>>,
     /// Desktop size a client asked for (dynamic resolution), applied by the video thread.
     pub resize_req: Mutex<Option<(u32, u32)>>,
+    /// The last desktop size the screen failed to take, not to be asked for again.
+    pub resize_failed: Mutex<Option<(u32, u32)>>,
     /// Largest desktop size (Some when dynamic resolution is on).
     pub resize_max: Mutex<Option<(u32, u32)>>,
     /// Server settings sent in every `hello` besides the geometry (audio, files, ...).
@@ -286,6 +288,7 @@ impl Hub {
             input: Mutex::new(None),
             last_clipboard: Mutex::new(None),
             resize_req: Mutex::new(None),
+            resize_failed: Mutex::new(None),
             resize_max: Mutex::new(None),
             hello_extra: Mutex::new(serde_json::Map::new()),
             snapshots: Mutex::new(Vec::new()),
