@@ -2,6 +2,16 @@
 
 [![crates.io](https://img.shields.io/crates/v/voxl-server.svg)](https://crates.io/crates/voxl-server)
 
+<p>
+ <a href="https://www.star-history.com/tembo/voxl">
+  <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=tembo/voxl&type=trending&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=tembo/voxl&type=trending" />
+   <img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=tembo/voxl&type=trending" />
+  </picture>
+ </a>
+</p>
+
 Low-latency desktop streaming for the browser, written in Rust. voxl streams an X11
 display, a Mac's screen or a Windows desktop as H.264 over a WebSocket to a small web
 client that decodes with WebCodecs, with input, clipboard, audio, microphone, file and
