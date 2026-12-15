@@ -3,3 +3,4 @@ bench/loadgen
 bench/rootlat
 result
 node_modules
+.env

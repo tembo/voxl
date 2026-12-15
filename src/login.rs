@@ -24,6 +24,11 @@ const PUBLIC: &[&str] = &[
     "/healthz",
 ];
 
+/// The page's shell: served without credentials, so a link's `#token=` (which the browser
+/// never sends) can be read by the page. It holds no data; everything else still needs the
+/// password. A request that carries credentials is checked as usual.
+const SHELL: &[&str] = &["/", "/index.html"];
+
 pub struct Login {
     /// The user name Basic credentials have to carry; any name when `None`.
     user: Option<String>,
@@ -62,6 +67,9 @@ impl Login {
     /// Whether a request to `uri` with these headers may go through.
     fn admits(&self, uri: &Uri, headers: &HeaderMap) -> bool {
         if PUBLIC.contains(&uri.path()) {
+            return true;
+        }
+        if SHELL.contains(&uri.path()) && !headers.contains_key(header::AUTHORIZATION) {
             return true;
         }
         let authorization = headers
@@ -165,13 +173,25 @@ mod tests {
         )
     }
 
+    /// The page's shell opens without credentials; the data behind it doesn't.
+    #[test]
+    fn the_shell_is_public_and_the_rest_is_not() {
+        let (login, pw) = with_random_password(None);
+        for uri in ["/", "/index.html"] {
+            assert!(admitted(&login, uri, None), "{uri}");
+            assert!(!admitted(&login, uri, Some("Basic not-base64!")), "{uri}");
+            assert!(
+                admitted(&login, uri, Some(&format!("Bearer {pw}"))),
+                "{uri}"
+            );
+        }
+    }
+
     #[test]
     fn requests_without_the_password_are_refused() {
         let (login, pw) = with_random_password(None);
         let wrong = &pw[1..];
         for uri in [
-            "/",
-            "/index.html",
             "/ws",
             "/screenshot",
             "/files/list?path=",

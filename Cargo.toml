@@ -80,6 +80,8 @@ rcgen = { version = "0.13", default-features = false, features = [
 	"pem",
 	"ring",
 ] }
+# The CA fingerprint (src/tls.rs); already in the tree through rustls and rcgen.
+ring = "0.17"
 hyper-util = { version = "0.1", features = [
 	"server-auto",
 	"service",

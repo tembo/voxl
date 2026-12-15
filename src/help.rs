@@ -8,16 +8,18 @@ WebSocket, and prints a link that signs you in. Flags take --name=value or
 --name value; true/false flags also work on their own (--read-only).
 
 Server:
-  --addr, --port                listen address (default ADDR_DEFAULT, 6901)
-  --title                       the page's title (default: Voxl Computer Stream)
+  --addr, --port                listen address (default ADDR_DEFAULT, 6901); the
+                                HOST and PORT environment variables stand in when
+                                the flags are absent
+  --title                       the page's title (default: HOSTNAME - voxl)
   --favicon                     the page's icon: an .ico, .png, .gif, .webp or .svg
                                 file (default: voxl's own)
   --allowed-hosts               host names to answer for besides IP addresses and
                                 localhost (.example.com covers subdomains, * any)
   --allowed-origins             other sites whose pages may connect (* any)
-  --tls                         serve HTTPS with a self-signed certificate, made once
-                                and kept (VOXL_TLS_DIR, else %LOCALAPPDATA%\\voxl or
-                                ~/.config/voxl)
+  --tls                         serve HTTPS with a certificate from a root CA voxl makes
+                                once and keeps (VOXL_TLS_DIR, else %LOCALAPPDATA%\\voxl or
+                                ~/.config/voxl); install the CA from http://HOST:PORT/ca
   --tls-cert, --tls-key         serve HTTPS with this PEM certificate chain and key
 
 Login:
