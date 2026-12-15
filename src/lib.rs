@@ -27,6 +27,8 @@ mod login;
 mod mac;
 mod mic;
 mod mp4;
+#[cfg(windows)]
+mod nvenc;
 mod record;
 #[cfg(target_os = "linux")]
 mod screen;
@@ -146,10 +148,22 @@ async fn serve(a: HashMap<String, String>) {
     let ncpu = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4) as u32;
+    let encoder_choice = a
+        .get("encoder")
+        .cloned()
+        .or_else(|| std::env::var("VOXL_ENCODER").ok())
+        .map(|v| {
+            encoder::EncoderChoice::parse(&v).unwrap_or_else(|e| {
+                log::error!("{e}");
+                std::process::exit(1);
+            })
+        })
+        .unwrap_or_else(encoder::EncoderChoice::default_for_platform);
     let vcfg = video::VideoConfig {
         display: display.clone(),
         #[cfg(target_os = "macos")]
         enable_resize: truthy(a.get("enable-resize"), false) && !truthy(a.get("read-only"), false),
+        encoder: encoder_choice,
         fps: range_max(a.get("framerate"), 60.0) as u32,
         preset: a
             .get("preset")

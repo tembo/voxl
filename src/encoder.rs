@@ -13,6 +13,99 @@ mod ffi {
 use std::ffi::CString;
 use std::ptr;
 
+/// Video encoder backend selected via `--encoder` / `VOXL_ENCODER`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderChoice {
+    /// Prefer hardware NVENC on Windows (with x264 fallback); use x264 elsewhere.
+    Auto,
+    /// Require NVIDIA NVENC on Windows (fail if unavailable).
+    Nvenc,
+    /// Force CPU x264.
+    X264,
+}
+
+impl EncoderChoice {
+    pub fn default_for_platform() -> Self {
+        if cfg!(windows) {
+            Self::Auto
+        } else {
+            Self::X264
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "nvenc" => Ok(Self::Nvenc),
+            "x264" => Ok(Self::X264),
+            other => Err(format!(
+                "unknown --encoder '{other}' (expected auto, nvenc or x264)"
+            )),
+        }
+    }
+}
+
+/// Active per-stripe encoder backend: CPU x264 or Windows GPU-resident NVENC.
+pub enum StripeEncoder {
+    X264(Box<Encoder>),
+    #[cfg(windows)]
+    Nvenc(Box<crate::nvenc::NvencEncoder>),
+}
+
+impl StripeEncoder {
+    pub fn is_gpu(&self) -> bool {
+        match self {
+            Self::X264(_) => false,
+            #[cfg(windows)]
+            Self::Nvenc(_) => true,
+        }
+    }
+
+    pub fn set_rate(&mut self, crf: f32, max_kbps: u32) {
+        match self {
+            Self::X264(e) => e.set_rate(crf, max_kbps),
+            #[cfg(windows)]
+            Self::Nvenc(e) => e.set_rate(crf, max_kbps),
+        }
+    }
+
+    pub fn set_rate_buf(&mut self, crf: f32, max_kbps: u32, buf_kbit: u32) {
+        match self {
+            Self::X264(e) => e.set_rate_buf(crf, max_kbps, buf_kbit),
+            #[cfg(windows)]
+            Self::Nvenc(e) => e.set_rate_buf(crf, max_kbps, buf_kbit),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_stripe(
+        &mut self,
+        buf: &crate::convert::I420,
+        stripe_y: usize,
+        ts_ms: i64,
+        force_idr: bool,
+        qp: Option<i32>,
+        mb_info: Option<&mut [u8]>,
+        out: &mut Vec<u8>,
+    ) -> Result<Encoded, String> {
+        match self {
+            Self::X264(e) => {
+                let suv = buf.stride_uv();
+                let planes = Planes {
+                    y: &buf.y[stripe_y * buf.width..],
+                    u: &buf.u[(stripe_y / 2) * suv..],
+                    v: &buf.v[(stripe_y / 2) * suv..],
+                    stride_y: buf.width,
+                    stride_uv: suv,
+                };
+                e.encode(&planes, ts_ms, force_idr, qp, mb_info, out)
+            }
+            #[cfg(windows)]
+            Self::Nvenc(e) => e.encode_gpu(stripe_y as u32, ts_ms, force_idr, out),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EncoderConfig {
     pub width: u32,
@@ -214,7 +307,7 @@ impl Encoder {
 /// A VBV buffer of 1.25 frames at `max_kbps`, rounded up: x264 treats a buffer under
 /// 1.1 frames as a single-frame VBV, which may lower rows of a frame below its starting
 /// QP (video.rs's MotionQuality relies on it not doing that).
-fn vbv_buffer_kbit(max_kbps: u32, fps: u32) -> u32 {
+pub(crate) fn vbv_buffer_kbit(max_kbps: u32, fps: u32) -> u32 {
     (max_kbps * 5).div_ceil(4 * fps.max(1))
 }
 
@@ -232,6 +325,19 @@ pub struct Encoded {
 impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe { ffi::x264_encoder_close(self.h) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EncoderChoice;
+
+    #[test]
+    fn encoder_choice_parse_accepts_known_values() {
+        assert_eq!(EncoderChoice::parse("auto"), Ok(EncoderChoice::Auto));
+        assert_eq!(EncoderChoice::parse("NVENC"), Ok(EncoderChoice::Nvenc));
+        assert_eq!(EncoderChoice::parse(" x264 "), Ok(EncoderChoice::X264));
+        assert!(EncoderChoice::parse("bogus").is_err());
     }
 }
 
