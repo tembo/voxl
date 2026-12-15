@@ -281,6 +281,18 @@ fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
     let mut seen = unsafe { GetClipboardSequenceNumber() };
     let png = png_format();
     loop {
+        {
+            let mut clients = hub.clients.lock();
+            if clients.is_empty() {
+                while clients.is_empty() {
+                    hub.clients_changed.wait(&mut clients);
+                }
+                drop(clients);
+                // Ignore changes that happened while nobody was connected.
+                seen = unsafe { GetClipboardSequenceNumber() };
+                continue;
+            }
+        }
         std::thread::sleep(Duration::from_millis(250));
         let n = unsafe { GetClipboardSequenceNumber() };
         if n == seen {
@@ -477,25 +489,34 @@ fn cursor_image(c: HICON) -> Option<(usize, usize, u32, u32, Vec<u8>)> {
 
 /// Polls the cursor and sends its image whenever the shape changes.
 fn cursor_loop(hub: Arc<Hub>) {
+    use std::sync::atomic::Ordering;
+
     super::follow_input_desktop();
     let mut last: Option<(isize, bool)> = None;
     let mut serial = 0u32;
     loop {
-        std::thread::sleep(Duration::from_millis(16));
-        if hub.clients.lock().is_empty() {
-            last = None;
-            continue;
+        {
+            let mut clients = hub.clients.lock();
+            if !clients.iter().any(|c| c.video.load(Ordering::Relaxed)) {
+                last = None;
+                while !clients.iter().any(|c| c.video.load(Ordering::Relaxed)) {
+                    hub.clients_changed.wait(&mut clients);
+                }
+                drop(clients);
+            }
         }
         let mut ci = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
             ..Default::default()
         };
         if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+            std::thread::sleep(Duration::from_millis(16));
             continue;
         }
         let shown = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
         let key = (ci.hCursor.0 as isize, shown);
         if last == Some(key) {
+            std::thread::sleep(Duration::from_millis(16));
             continue;
         }
         last = Some(key);
@@ -503,7 +524,10 @@ fn cursor_loop(hub: Arc<Hub>) {
         let (w, h, hx, hy, rgba) = if shown {
             match cursor_image(HICON(ci.hCursor.0)) {
                 Some(c) => c,
-                None => continue,
+                None => {
+                    std::thread::sleep(Duration::from_millis(16));
+                    continue;
+                }
             }
         } else {
             (1, 1, 0, 0, vec![0; 4])
@@ -521,6 +545,7 @@ fn cursor_loop(hub: Arc<Hub>) {
         let b = Bytes::from(msg);
         *hub.cursor.lock() = Some(b.clone());
         hub.broadcast(|| Out::Bin(b.clone()));
+        std::thread::sleep(Duration::from_millis(16));
     }
 }
 
