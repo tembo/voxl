@@ -98,6 +98,49 @@ struct MbRect {
     y1: usize,
 }
 
+#[cfg(not(target_os = "macos"))]
+unsafe fn convert_bgra_y_only_row(
+    src_row: *const u8,
+    src_stride: usize,
+    dst_y_row: *mut u8,
+    dst_stride_y: usize,
+    pw: usize,
+) {
+    // Convert a single odd-boundary row's luma via libyuv while discarding chroma into a
+    // stack scratch buffer so chroma rows straddling the band edge stay untouched.
+    let mut u_tmp = [0u8; 256];
+    let mut v_tmp = [0u8; 256];
+    let mut off = 0;
+    while off < pw {
+        let chunk = (pw - off).min(512);
+        let cw = chunk.div_ceil(2) as i32;
+        ARGBToI420(
+            src_row.add(off * 4),
+            src_stride as i32,
+            dst_y_row.add(off),
+            dst_stride_y as i32,
+            u_tmp.as_mut_ptr(),
+            cw,
+            v_tmp.as_mut_ptr(),
+            cw,
+            chunk as i32,
+            1,
+        );
+        off += chunk;
+    }
+}
+
+fn clamp_rect(r: MbRect, w: usize, y0: usize, y1: usize) -> Option<(usize, usize, usize, usize)> {
+    let px = r.x0 * 16;
+    if px >= w {
+        return None;
+    }
+    let pw = ((r.x1 - r.x0) * 16).min(w - px);
+    let py0 = (r.y0 * 16).max(y0);
+    let py1 = (r.y1 * 16).min(y1);
+    (pw > 0 && py0 < py1).then_some((px, py0, pw, py1))
+}
+
 impl ConvertPool {
     pub fn new(threads: usize) -> Self {
         let bg = threads.saturating_sub(1);
@@ -182,7 +225,7 @@ impl ConvertPool {
         f(bg);
     }
 
-    /// Runs `run(a, b)` over even-aligned row chunks of `[y0, y1)`.
+    /// Runs `run(a, b)` over row chunks of `[y0, y1)` with even-aligned internal splits.
     fn split_rows(&self, y0: usize, y1: usize, run: impl Fn(usize, usize) + Sync) {
         let rows = y1 - y0;
         if rows == 0 {
@@ -196,10 +239,16 @@ impl ConvertPool {
         let chunk = (rows.div_ceil(n) + 1) & !1;
         let parts = rows.div_ceil(chunk);
         self.dispatch(parts, &|id| {
-            let a = y0 + id * chunk;
+            let a = if id == 0 { y0 } else { (y0 + id * chunk) & !1 };
             if a < y1 {
-                let b = (a + chunk).min(y1);
-                run(a, b);
+                let b = if id + 1 == parts {
+                    y1
+                } else {
+                    ((y0 + (id + 1) * chunk) & !1).min(y1)
+                };
+                if a < b {
+                    run(a, b);
+                }
             }
         });
     }
@@ -208,12 +257,15 @@ impl ConvertPool {
     /// Returns `None` if more than half the band is dirty (full-band conversion is faster).
     fn collect_dirty_rects(&mut self, y0: usize, y1: usize, dirty: DirtyMap<'_>) -> Option<usize> {
         let cols = dirty.cols;
-        let r0 = y0 / 16;
-        let r1 = y1.div_ceil(16).min(dirty.versions.len() / cols);
-        let band_mbs = (r1 - r0) * cols;
-        if band_mbs == 0 {
+        if cols == 0 {
             return Some(0);
         }
+        let r0 = y0 / 16;
+        let r1 = y1.div_ceil(16).min(dirty.versions.len() / cols);
+        if r1 <= r0 {
+            return Some(0);
+        }
+        let band_mbs = (r1 - r0) * cols;
         self.rects.clear();
         let mut dirty_mbs = 0usize;
         let mut prev_start = 0usize;
@@ -272,6 +324,10 @@ impl ConvertPool {
         dirty: Option<DirtyMap<'_>>,
         rect_convert: impl Fn(usize, usize, usize, usize) + Sync,
     ) {
+        let y1 = y1.min(h);
+        if y1 <= y0 {
+            return;
+        }
         if let Some(d) = dirty {
             if let Some(dirty_mbs) = self.collect_dirty_rects(y0, y1, d) {
                 if dirty_mbs == 0 {
@@ -282,22 +338,17 @@ impl ConvertPool {
                 // regions) convert faster inline than waking sleeping worker threads.
                 let total_px = dirty_mbs * 256;
                 if total_px < 512 * 1024 || self.threads() == 1 {
-                    for r in rects {
-                        let px = r.x0 * 16;
-                        let py = r.y0 * 16;
-                        let pw = ((r.x1 - r.x0) * 16).min(w - px);
-                        let ph = ((r.y1 - r.y0) * 16).min(h - py);
-                        rect_convert(px, py, pw, ph);
+                    for &r in rects {
+                        if let Some((px, py0, pw, py1)) = clamp_rect(r, w, y0, y1) {
+                            rect_convert(px, py0, pw, py1 - py0);
+                        }
                     }
                     return;
                 }
                 if rects.len() == 1 {
-                    let r = rects[0];
-                    let px = r.x0 * 16;
-                    let py0 = r.y0 * 16;
-                    let py1 = (r.y1 * 16).min(h);
-                    let pw = ((r.x1 - r.x0) * 16).min(w - px);
-                    self.split_rows(py0, py1, |a, b| rect_convert(px, a, pw, b - a));
+                    if let Some((px, py0, pw, py1)) = clamp_rect(rects[0], w, y0, y1) {
+                        self.split_rows(py0, py1, |a, b| rect_convert(px, a, pw, b - a));
+                    }
                     return;
                 }
                 // Multiple rects: distribute across workers.
@@ -305,12 +356,9 @@ impl ConvertPool {
                 self.dispatch(n, &|id| {
                     let mut i = id;
                     while i < rects.len() {
-                        let r = rects[i];
-                        let px = r.x0 * 16;
-                        let py = r.y0 * 16;
-                        let pw = ((r.x1 - r.x0) * 16).min(w - px);
-                        let ph = ((r.y1 - r.y0) * 16).min(h - py);
-                        rect_convert(px, py, pw, ph);
+                        if let Some((px, py0, pw, py1)) = clamp_rect(rects[i], w, y0, y1) {
+                            rect_convert(px, py0, pw, py1 - py0);
+                        }
                         i += n;
                     }
                 });
@@ -321,8 +369,9 @@ impl ConvertPool {
         self.split_rows(y0, y1, |a, b| rect_convert(0, a, w, b - a));
     }
 
-    /// Convert rows `[y0, y1)` (even-aligned) of `src` into `dst`, restricting work to
-    /// macroblocks newer than `dirty.held` when fewer than half the band changed.
+    /// Convert rows `[y0, y1)` of `src` into `dst`, restricting work to macroblocks newer
+    /// than `dirty.held` when fewer than half the band changed. Rows outside `[y0, y1)`
+    /// (and chroma row pairs straddling an odd boundary) are never written.
     #[cfg(not(target_os = "macos"))]
     pub fn convert_band(
         &mut self,
@@ -333,11 +382,12 @@ impl ConvertPool {
         y1: usize,
         dirty: Option<DirtyMap<'_>>,
     ) {
+        let w = dst.width;
+        let h = dst.height;
+        let y1 = y1.min(h);
         if y1 <= y0 {
             return;
         }
-        let w = dst.width;
-        let h = dst.height;
         let suv = dst.stride_uv();
         let (yp, up, vp) = (
             SendPtr(dst.y.as_mut_ptr()),
@@ -347,23 +397,57 @@ impl ConvertPool {
         let src_p = SendPtr(src.as_ptr() as *mut u8);
 
         self.convert_regions(w, h, y0, y1, dirty, |px, py, pw, ph| unsafe {
-            ARGBToI420(
-                src_p.get().add(py * src_stride + px * 4),
-                src_stride as i32,
-                yp.get().add(py * w + px),
-                w as i32,
-                up.get().add((py / 2) * suv + px / 2),
-                suv as i32,
-                vp.get().add((py / 2) * suv + px / 2),
-                suv as i32,
-                pw as i32,
-                ph as i32,
-            );
+            let py1 = py + ph;
+            let even_y0 = (py + 1) & !1;
+            let even_y1 = if py1 == h { h } else { py1 & !1 };
+            if even_y0 < even_y1 {
+                if py < even_y0 {
+                    convert_bgra_y_only_row(
+                        src_p.get().add(py * src_stride + px * 4),
+                        src_stride,
+                        yp.get().add(py * w + px),
+                        w,
+                        pw,
+                    );
+                }
+                ARGBToI420(
+                    src_p.get().add(even_y0 * src_stride + px * 4),
+                    src_stride as i32,
+                    yp.get().add(even_y0 * w + px),
+                    w as i32,
+                    up.get().add((even_y0 / 2) * suv + px / 2),
+                    suv as i32,
+                    vp.get().add((even_y0 / 2) * suv + px / 2),
+                    suv as i32,
+                    pw as i32,
+                    (even_y1 - even_y0) as i32,
+                );
+                if even_y1 < py1 {
+                    convert_bgra_y_only_row(
+                        src_p.get().add(even_y1 * src_stride + px * 4),
+                        src_stride,
+                        yp.get().add(even_y1 * w + px),
+                        w,
+                        pw,
+                    );
+                }
+            } else {
+                for r in py..py1 {
+                    convert_bgra_y_only_row(
+                        src_p.get().add(r * src_stride + px * 4),
+                        src_stride,
+                        yp.get().add(r * w + px),
+                        w,
+                        pw,
+                    );
+                }
+            }
         });
     }
 
-    /// Copy rows `[y0, y1)` (even-aligned) of an NV12 frame into `dst`: the luma rows as
-    /// they are, the interleaved chroma split into U and V.
+    /// Copy rows `[y0, y1)` of an NV12 frame into `dst`: the luma rows as they are, the
+    /// interleaved chroma split into U and V. Rows outside `[y0, y1)` (and chroma row
+    /// pairs straddling an odd boundary) are never written.
     #[cfg(any(target_os = "macos", test))]
     #[allow(clippy::too_many_arguments)]
     pub fn convert_nv12_band(
@@ -377,11 +461,12 @@ impl ConvertPool {
         y1: usize,
         dirty: Option<DirtyMap<'_>>,
     ) {
+        let w = dst.width;
+        let h = dst.height;
+        let y1 = y1.min(h);
         if y1 <= y0 {
             return;
         }
-        let w = dst.width;
-        let h = dst.height;
         let suv = dst.stride_uv();
         let (yp, up, vp) = (
             SendPtr(dst.y.as_mut_ptr()),
@@ -391,16 +476,19 @@ impl ConvertPool {
         let (sy, suv_src) = (SendPtr(src_y as *mut u8), SendPtr(src_uv as *mut u8));
 
         self.convert_regions(w, h, y0, y1, dirty, |px, py, pw, ph| unsafe {
+            let py1 = py + ph;
             let cw = pw.div_ceil(2);
             let cx = px / 2;
-            for r in py..py + ph {
+            for r in py..py1 {
                 std::ptr::copy_nonoverlapping(
                     sy.get().add(r * stride_y + px),
                     yp.get().add(r * w + px),
                     pw,
                 );
             }
-            for r in py / 2..(py + ph).div_ceil(2) {
+            let cy0 = py.div_ceil(2);
+            let cy1 = if py1 == h { h.div_ceil(2) } else { py1 / 2 };
+            for r in cy0..cy1 {
                 let src =
                     std::slice::from_raw_parts(suv_src.get().add(r * stride_uv + cx * 2), cw * 2);
                 let u = std::slice::from_raw_parts_mut(up.get().add(r * suv + cx), cw);
@@ -701,6 +789,423 @@ mod tests {
             assert_eq!(partial.u, full.u, "U mismatch at {w}x{h}");
             assert_eq!(partial.v, full.v, "V mismatch at {w}x{h}");
         }
+    }
+
+    fn assert_band_sentinels(
+        dst: &I420,
+        expected: &I420,
+        y0: usize,
+        y1: usize,
+        dirty_px_rects: &[(usize, usize, usize, usize)],
+        sentinel: (u8, u8, u8),
+        label: &str,
+    ) {
+        let (w, h) = (dst.width, dst.height);
+        let suv = dst.stride_uv();
+        let ch = h.div_ceil(2);
+        let cy0 = y0.div_ceil(2);
+        let cy1 = if y1 == h { ch } else { y1 / 2 };
+
+        for y in 0..h {
+            let row = &dst.y[y * w..(y + 1) * w];
+            if y < y0 || y >= y1 {
+                let bad = row.iter().filter(|&&b| b != sentinel.0).count();
+                assert_eq!(
+                    bad, 0,
+                    "{label}: luma row {y} outside [{y0}, {y1}) had {bad} overwritten bytes"
+                );
+            } else {
+                for (x, &actual) in row.iter().enumerate() {
+                    let in_dirty = dirty_px_rects
+                        .iter()
+                        .any(|&(rx0, ry0, rx1, ry1)| x >= rx0 && x < rx1 && y >= ry0 && y < ry1);
+                    let want = if in_dirty {
+                        expected.y[y * w + x]
+                    } else {
+                        sentinel.0
+                    };
+                    assert_eq!(
+                        actual, want,
+                        "{label}: luma ({x}, {y}) mismatch inside [{y0}, {y1})"
+                    );
+                }
+            }
+        }
+
+        for cy in 0..ch {
+            let u_row = &dst.u[cy * suv..(cy + 1) * suv];
+            let v_row = &dst.v[cy * suv..(cy + 1) * suv];
+            if cy < cy0 || cy >= cy1 {
+                let bad_u = u_row.iter().filter(|&&b| b != sentinel.1).count();
+                let bad_v = v_row.iter().filter(|&&b| b != sentinel.2).count();
+                assert_eq!(
+                    bad_u, 0,
+                    "{label}: U chroma row {cy} outside [{cy0}, {cy1}) (band [{y0}, {y1})) had {bad_u} overwritten bytes"
+                );
+                assert_eq!(
+                    bad_v, 0,
+                    "{label}: V chroma row {cy} outside [{cy0}, {cy1}) (band [{y0}, {y1})) had {bad_v} overwritten bytes"
+                );
+            } else {
+                for cx in 0..suv {
+                    let px = cx * 2;
+                    let py = cy * 2;
+                    let in_dirty = dirty_px_rects.iter().any(|&(rx0, ry0, rx1, ry1)| {
+                        px >= rx0 && px < rx1 && py >= ry0 && py < ry1
+                    });
+                    let (want_u, want_v) = if in_dirty {
+                        (expected.u[cy * suv + cx], expected.v[cy * suv + cx])
+                    } else {
+                        (sentinel.1, sentinel.2)
+                    };
+                    assert_eq!(
+                        u_row[cx], want_u,
+                        "{label}: U chroma ({cx}, {cy}) mismatch inside [{y0}, {y1})"
+                    );
+                    assert_eq!(
+                        v_row[cx], want_v,
+                        "{label}: V chroma ({cx}, {cy}) mismatch inside [{y0}, {y1})"
+                    );
+                }
+            }
+        }
+    }
+
+    fn make_sentinel_i420(w: usize, h: usize, sentinel: (u8, u8, u8)) -> I420 {
+        let mut img = I420::new(w, h);
+        img.y.fill(sentinel.0);
+        img.u.fill(sentinel.1);
+        img.v.fill(sentinel.2);
+        img
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn dirty_rect_bgra_respects_band_bounds() {
+        let sentinel = (0xFE, 0xFD, 0xFC);
+        let mut pool = ConvertPool::new(4);
+
+        // 1. Small/narrow & odd-boundary cases (inline dirty path)
+        for &(w, h, y0, y1, mb_rects, label) in &[
+            (
+                128usize,
+                64usize,
+                18usize,
+                20usize,
+                &[(1usize, 1usize, 2usize, 2usize)][..],
+                "128x64 narrow even [18,20) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                17,
+                21,
+                &[(1, 1, 2, 2)][..],
+                "128x64 odd [17,21) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                17,
+                20,
+                &[(1, 1, 2, 2)][..],
+                "128x64 odd-start [17,20) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                18,
+                21,
+                &[(1, 1, 2, 2)][..],
+                "128x64 odd-end [18,21) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                17,
+                19,
+                &[(1, 1, 2, 2)][..],
+                "128x64 no-complete-chroma [17,19) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                17,
+                18,
+                &[(1, 1, 2, 2)][..],
+                "128x64 single odd row [17,18) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                18,
+                19,
+                &[(1, 1, 2, 2)][..],
+                "128x64 single even row [18,19) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                13,
+                35,
+                &[(1, 0, 3, 3)][..],
+                "128x64 straddling multi-MB [13,35)",
+            ),
+            (
+                133,
+                63,
+                61,
+                63,
+                &[(1, 3, 2, 4)][..],
+                "133x63 odd-height tail [61,63)",
+            ),
+            // 2. Single large dirty rect (>= 512 Ki px, < 50% of band -> rects.len() == 1 split_rows path)
+            (
+                2048,
+                1024,
+                17,
+                601,
+                &[(4, 0, 64, 40)][..],
+                "2048x1024 single-large-rect [17,601)",
+            ),
+            // 3. Multiple large dirty rects (>= 512 Ki px, < 50% of band -> parallel rect dispatch path)
+            (
+                2048,
+                1024,
+                19,
+                603,
+                &[(2, 0, 34, 40), (50, 10, 84, 50)][..],
+                "2048x1024 multi-large-rects [19,603)",
+            ),
+        ] {
+            let src = make_bgrx(w, h, 9);
+            let mut expected = I420::new(w, h);
+            pool.convert_band(&src, w * 4, &mut expected, 0, h, None);
+
+            let cols = w.div_ceil(16);
+            let rows = h.div_ceil(16);
+            let mut versions = vec![1u32; cols * rows];
+            let mut px_rects = Vec::new();
+            for &(mx0, my0, mx1, my1) in mb_rects {
+                for ry in my0..my1 {
+                    for rx in mx0..mx1 {
+                        versions[ry * cols + rx] = 2;
+                    }
+                }
+                px_rects.push((mx0 * 16, my0 * 16, (mx1 * 16).min(w), (my1 * 16).min(h)));
+            }
+
+            let mut dst = make_sentinel_i420(w, h, sentinel);
+            pool.convert_band(
+                &src,
+                w * 4,
+                &mut dst,
+                y0,
+                y1,
+                Some(DirtyMap {
+                    versions: &versions,
+                    held: 1,
+                    cols,
+                }),
+            );
+            assert_band_sentinels(&dst, &expected, y0, y1, &px_rects, sentinel, label);
+        }
+
+        // 4. Full-band fallback (dirty = None and >=50% dirty) with odd bounds across workers
+        let (w, h, y0, y1) = (256usize, 256usize, 17usize, 201usize);
+        let src = make_bgrx(w, h, 9);
+        let mut expected = I420::new(w, h);
+        pool.convert_band(&src, w * 4, &mut expected, 0, h, None);
+        let mut dst = make_sentinel_i420(w, h, sentinel);
+        pool.convert_band(&src, w * 4, &mut dst, y0, y1, None);
+        assert_band_sentinels(
+            &dst,
+            &expected,
+            y0,
+            y1,
+            &[(0, 0, w, h)],
+            sentinel,
+            "BGRA full-band odd [17,201)",
+        );
+    }
+
+    #[test]
+    fn dirty_rect_nv12_respects_band_bounds() {
+        let sentinel = (0xFE, 0xFD, 0xFC);
+        let mut pool = ConvertPool::new(4);
+
+        for &(w, h, y0, y1, mb_rects, label) in &[
+            (
+                128usize,
+                64usize,
+                18usize,
+                20usize,
+                &[(1usize, 1usize, 2usize, 2usize)][..],
+                "NV12 128x64 narrow even [18,20) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                17,
+                21,
+                &[(1, 1, 2, 2)][..],
+                "NV12 128x64 odd [17,21) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                17,
+                20,
+                &[(1, 1, 2, 2)][..],
+                "NV12 128x64 odd-start [17,20) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                18,
+                21,
+                &[(1, 1, 2, 2)][..],
+                "NV12 128x64 odd-end [18,21) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                17,
+                19,
+                &[(1, 1, 2, 2)][..],
+                "NV12 128x64 no-complete-chroma [17,19) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                17,
+                18,
+                &[(1, 1, 2, 2)][..],
+                "NV12 128x64 single odd row [17,18) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                18,
+                19,
+                &[(1, 1, 2, 2)][..],
+                "NV12 128x64 single even row [18,19) mb(1,1)",
+            ),
+            (
+                128,
+                64,
+                13,
+                35,
+                &[(1, 0, 3, 3)][..],
+                "NV12 128x64 straddling multi-MB [13,35)",
+            ),
+            (
+                133,
+                63,
+                61,
+                63,
+                &[(1, 3, 2, 4)][..],
+                "NV12 133x63 odd-height tail [61,63)",
+            ),
+            (
+                2048,
+                1024,
+                17,
+                601,
+                &[(4, 0, 64, 40)][..],
+                "NV12 2048x1024 single-large-rect [17,601)",
+            ),
+            (
+                2048,
+                1024,
+                19,
+                603,
+                &[(2, 0, 34, 40), (50, 10, 84, 50)][..],
+                "NV12 2048x1024 multi-large-rects [19,603)",
+            ),
+        ] {
+            let stride_y = (w + 63) & !63;
+            let stride_uv = (w.div_ceil(2) * 2 + 63) & !63;
+            let (src_y, src_uv) = make_nv12(w, h, stride_y, stride_uv, 9);
+            let mut expected = I420::new(w, h);
+            pool.convert_nv12_band(
+                src_y.as_ptr(),
+                stride_y,
+                src_uv.as_ptr(),
+                stride_uv,
+                &mut expected,
+                0,
+                h,
+                None,
+            );
+
+            let cols = w.div_ceil(16);
+            let rows = h.div_ceil(16);
+            let mut versions = vec![1u32; cols * rows];
+            let mut px_rects = Vec::new();
+            for &(mx0, my0, mx1, my1) in mb_rects {
+                for ry in my0..my1 {
+                    for rx in mx0..mx1 {
+                        versions[ry * cols + rx] = 2;
+                    }
+                }
+                px_rects.push((mx0 * 16, my0 * 16, (mx1 * 16).min(w), (my1 * 16).min(h)));
+            }
+
+            let mut dst = make_sentinel_i420(w, h, sentinel);
+            pool.convert_nv12_band(
+                src_y.as_ptr(),
+                stride_y,
+                src_uv.as_ptr(),
+                stride_uv,
+                &mut dst,
+                y0,
+                y1,
+                Some(DirtyMap {
+                    versions: &versions,
+                    held: 1,
+                    cols,
+                }),
+            );
+            assert_band_sentinels(&dst, &expected, y0, y1, &px_rects, sentinel, label);
+        }
+
+        // Full-band fallback with odd bounds across workers
+        let (w, h, y0, y1) = (256usize, 256usize, 17usize, 201usize);
+        let stride_y = (w + 63) & !63;
+        let stride_uv = (w.div_ceil(2) * 2 + 63) & !63;
+        let (src_y, src_uv) = make_nv12(w, h, stride_y, stride_uv, 9);
+        let mut expected = I420::new(w, h);
+        pool.convert_nv12_band(
+            src_y.as_ptr(),
+            stride_y,
+            src_uv.as_ptr(),
+            stride_uv,
+            &mut expected,
+            0,
+            h,
+            None,
+        );
+        let mut dst = make_sentinel_i420(w, h, sentinel);
+        pool.convert_nv12_band(
+            src_y.as_ptr(),
+            stride_y,
+            src_uv.as_ptr(),
+            stride_uv,
+            &mut dst,
+            y0,
+            y1,
+            None,
+        );
+        assert_band_sentinels(
+            &dst,
+            &expected,
+            y0,
+            y1,
+            &[(0, 0, w, h)],
+            sentinel,
+            "NV12 full-band odd [17,201)",
+        );
     }
 
     /// cargo test --release convert_cost -- --ignored --nocapture

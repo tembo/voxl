@@ -228,11 +228,13 @@ async function main() {
 		await waitForFile(xSock, 5000);
 
 		const voxlArgs = [
+			'--addr=127.0.0.1',
 			`--port=${port}`,
 			'--framerate=60',
 			'--preset=ultrafast',
 			'--max-kbps=30000',
 			'--audio-enabled=false',
+			'--file-transfers=none',
 			'--enable-basic-auth=false',
 			...extraVoxlArgs,
 		];
