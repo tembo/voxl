@@ -30,12 +30,6 @@ export function createZoom(app: App) {
 		box = { x: r.left - tx, y: r.top - ty, w: r.width / z, h: r.height / z };
 	}
 
-	if (typeof ResizeObserver !== 'undefined') {
-		new ResizeObserver(() => {
-			box.w = 0;
-		}).observe(surface);
-	}
-
 	const limit = (nz: number) =>
 		Math.min(
 			Math.max(1, MAX_CSS_PX_PER_DESK_PX / app.view.scale),
@@ -82,16 +76,6 @@ export function createZoom(app: App) {
 		fit() {
 			measure();
 			set(z, tx, ty);
-		},
-		/** Current on-screen box of the surface, without forcing layout on every pointer event. */
-		rect() {
-			if (!box.w) measure();
-			return {
-				left: box.x + tx,
-				top: box.y + ty,
-				width: box.w * z,
-				height: box.h * z,
-			};
 		},
 	};
 }

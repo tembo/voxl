@@ -133,18 +133,22 @@ impl SmoothScroll {
         let mut vals = [0i32; 6];
         vals[self.vaxis as usize] = vertical;
         vals[self.haxis as usize] = horizontal;
-        let mut req = [0u8; 68];
-        req[0..4].copy_from_slice(&[self.xtest_opcode, 2, 17, 0]); // FakeInput, 68 bytes = 17 words
-        req[4] = self.xi_first_event + 5; // XI DeviceMotionNotify
-        req[5] = 1; // relative
-        req[35] = self.device as u8;
-        req[36] = self.xi_first_event; // XI DeviceValuator
-        req[37] = self.device as u8;
-        req[42] = n as u8; // num_valuators
-        req[43] = 0; // first_valuator
+        let mut req = Vec::with_capacity(4 + 64);
+        req.extend_from_slice(&[self.xtest_opcode, 2, 17, 0]); // FakeInput, 68 bytes = 17 words
+        let mut ev = [0u8; 32];
+        ev[0] = self.xi_first_event + 5; // XI DeviceMotionNotify
+        ev[1] = 1; // relative
+        ev[31] = self.device as u8;
+        req.extend_from_slice(&ev);
+        let mut dv = [0u8; 32];
+        dv[0] = self.xi_first_event; // XI DeviceValuator
+        dv[1] = self.device as u8;
+        dv[6] = n as u8; // num_valuators
+        dv[7] = 0; // first_valuator
         for (i, v) in vals.iter().take(n).enumerate() {
-            req[44 + i * 4..48 + i * 4].copy_from_slice(&v.to_ne_bytes());
+            dv[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_ne_bytes());
         }
+        req.extend_from_slice(&dv);
         let _ = conn.send_request_without_reply(&[std::io::IoSlice::new(&req)], vec![]);
     }
 }

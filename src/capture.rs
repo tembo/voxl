@@ -104,7 +104,6 @@ pub struct Capturer {
     pub mb_cols: usize,
     /// Areas (x0, y0, x1, y1) changed since the video thread last took them, for `/wait`.
     pub changes: Vec<(u32, u32, u32, u32)>,
-    debug_damage: bool,
 }
 
 impl Capturer {
@@ -196,7 +195,6 @@ impl Capturer {
             mb_dirty: vec![0; (width as usize).div_ceil(16) * (height as usize).div_ceil(16)],
             mb_cols: (width as usize).div_ceil(16),
             changes: Vec::new(),
-            debug_damage: std::env::var("VOXL_DEBUG_DAMAGE").is_ok(),
         })
     }
 
@@ -216,7 +214,7 @@ impl Capturer {
             }
             if let Event::DamageNotify(e) = ev {
                 DAMAGE_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if self.debug_damage {
+                if std::env::var("VOXL_DEBUG_DAMAGE").is_ok() {
                     log::info!(
                         "dmg {:?} x{} y{} {}x{}",
                         std::time::SystemTime::now()

@@ -364,7 +364,7 @@ impl ConvertPool {
 
     /// Copy rows `[y0, y1)` (even-aligned) of an NV12 frame into `dst`: the luma rows as
     /// they are, the interleaved chroma split into U and V.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     #[allow(clippy::too_many_arguments)]
     pub fn convert_nv12_band(
         &mut self,
@@ -479,10 +479,11 @@ pub fn nv12_to_bgrx(
     }
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "macos"))]
     fn make_bgrx(w: usize, h: usize, seed: u8) -> Vec<u8> {
         let mut buf = vec![0u8; w * h * 4];
         for y in 0..h {
@@ -497,6 +498,152 @@ mod tests {
         buf
     }
 
+    fn make_nv12(
+        w: usize,
+        h: usize,
+        stride_y: usize,
+        stride_uv: usize,
+        seed: u8,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let ch = h.div_ceil(2);
+        let cw = w.div_ceil(2);
+        let mut y_plane = vec![0xaa; stride_y * h];
+        let mut uv_plane = vec![0x55; stride_uv * ch];
+        for y in 0..h {
+            for x in 0..w {
+                y_plane[y * stride_y + x] = ((x * 3 + y * 5) as u8).wrapping_add(seed);
+            }
+        }
+        for y in 0..ch {
+            for x in 0..cw {
+                let i = y * stride_uv + x * 2;
+                uv_plane[i] = (((x * 7) ^ (y * 11)) as u8).wrapping_add(seed.wrapping_mul(3));
+                uv_plane[i + 1] = ((x + y * 13) as u8).wrapping_add(seed.wrapping_mul(7));
+            }
+        }
+        (y_plane, uv_plane)
+    }
+
+    #[test]
+    fn dirty_rect_nv12_conversion_is_bit_exact() {
+        for (w, h) in [
+            (2560usize, 1600usize),
+            (1920, 1080),
+            (1366, 770),
+            (333, 211),
+        ] {
+            // Pad strides to 64 bytes, matching macOS CVPixelBuffer row alignment.
+            let stride_y = (w + 63) & !63;
+            let stride_uv = (w.div_ceil(2) * 2 + 63) & !63;
+            let (mut src_y, mut src_uv) = make_nv12(w, h, stride_y, stride_uv, 1);
+            let mut pool = ConvertPool::new(4);
+            let mut full = I420::new(w, h);
+            let mut partial = I420::new(w, h);
+
+            // Initial full frame into both.
+            pool.convert_nv12_band(
+                src_y.as_ptr(),
+                stride_y,
+                src_uv.as_ptr(),
+                stride_uv,
+                &mut full,
+                0,
+                h,
+                None,
+            );
+            pool.convert_nv12_band(
+                src_y.as_ptr(),
+                stride_y,
+                src_uv.as_ptr(),
+                stride_uv,
+                &mut partial,
+                0,
+                h,
+                None,
+            );
+
+            // Exercise both inline (<512 Ki px) and multi-threaded (>512 Ki px) dirty paths
+            // as well as non-mod-16 right/bottom edges.
+            let cols = w.div_ceil(16);
+            let rows = h.div_ceil(16);
+            let mut versions = vec![1u32; cols * rows];
+            let small_rects = [
+                (16usize, 16usize, 96usize.min(w), 80usize.min(h)),
+                (w.saturating_sub(70), h.saturating_sub(50), w, h),
+            ];
+            let large_rects = [
+                (32usize, 32usize, 960usize.min(w), 480usize.min(h)),
+                (w.saturating_sub(640), h.saturating_sub(320), w, h),
+            ];
+            type Rect = (usize, usize, usize, usize);
+            let cases: &[(&[Rect], u32)] = if w >= 1920 {
+                &[(&small_rects, 2), (&large_rects, 3)]
+            } else {
+                &[(&small_rects, 2)]
+            };
+
+            for &(rects, next_ver) in cases {
+                for &(x0, y0, x1, y1) in rects {
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            src_y[y * stride_y + x] ^= 0x5a;
+                        }
+                    }
+                    for y in (y0 / 2)..y1.div_ceil(2) {
+                        for x in (x0 / 2)..x1.div_ceil(2) {
+                            let i = y * stride_uv + x * 2;
+                            src_uv[i] = src_uv[i].wrapping_add(37);
+                            src_uv[i + 1] ^= 0xa5;
+                        }
+                    }
+                    for ry in (y0 / 16)..y1.div_ceil(16) {
+                        for rx in (x0 / 16)..x1.div_ceil(16) {
+                            versions[ry * cols + rx] = next_ver;
+                        }
+                    }
+                }
+
+                pool.convert_nv12_band(
+                    src_y.as_ptr(),
+                    stride_y,
+                    src_uv.as_ptr(),
+                    stride_uv,
+                    &mut full,
+                    0,
+                    h,
+                    None,
+                );
+                pool.convert_nv12_band(
+                    src_y.as_ptr(),
+                    stride_y,
+                    src_uv.as_ptr(),
+                    stride_uv,
+                    &mut partial,
+                    0,
+                    h,
+                    Some(DirtyMap {
+                        versions: &versions,
+                        held: next_ver - 1,
+                        cols,
+                    }),
+                );
+                assert_eq!(
+                    partial.y, full.y,
+                    "NV12 Y mismatch at {w}x{h} ver {next_ver}"
+                );
+                assert_eq!(
+                    partial.u, full.u,
+                    "NV12 U mismatch at {w}x{h} ver {next_ver}"
+                );
+                assert_eq!(
+                    partial.v, full.v,
+                    "NV12 V mismatch at {w}x{h} ver {next_ver}"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn dirty_rect_conversion_is_bit_exact() {
         for (w, h) in [
@@ -557,6 +704,7 @@ mod tests {
     }
 
     /// cargo test --release convert_cost -- --ignored --nocapture
+    #[cfg(not(target_os = "macos"))]
     #[test]
     #[ignore]
     fn convert_cost() {

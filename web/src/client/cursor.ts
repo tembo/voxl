@@ -9,20 +9,10 @@ import { el } from './app';
 // into a small window (an embedded sidebar) keeps a normal-sized pointer.
 const MIN_CURSOR_PX = 24;
 const MAX_CURSOR_PX = 128;
-const CURSOR_CACHE_MAX = 32;
-
-function hashRgba(bytes: Uint8ClampedArray): number {
-	let h = 0x811c9dc5;
-	for (let i = 0; i < bytes.length; i++)
-		h = Math.imul(h ^ bytes[i], 0x01000193);
-	return h >>> 0;
-}
 
 export function createCursor(app: App) {
 	let msg: ArrayBuffer | null = null;
-	const src = document.createElement('canvas');
 	const scaled = document.createElement('canvas');
-	const cache = new Map<string, string>();
 	/** Trackpad mode's cursor (pointer.ts), which shows the same image. */
 	const pointer = el('pointer');
 
@@ -38,6 +28,16 @@ export function createCursor(app: App) {
 			pointer.classList.add('none');
 			return;
 		}
+		const src = document.createElement('canvas');
+		src.width = w;
+		src.height = h;
+		src
+			.getContext('2d')!
+			.putImageData(
+				new ImageData(new Uint8ClampedArray(msg, 14, w * h * 4), w, h),
+				0,
+				0
+			);
 		// Cursor images are in desktop pixels; show them at the on-screen scale, but
 		// never smaller than a normal pointer.
 		const dpr = window.devicePixelRatio || 1;
@@ -50,28 +50,13 @@ export function createCursor(app: App) {
 			ch = Math.max(1, Math.round(h * s));
 		const dpw = Math.max(1, Math.round(cw * dpr)),
 			dph = Math.max(1, Math.round(ch * dpr));
-		const rgba = new Uint8ClampedArray(msg, 14, w * h * 4);
-		const key = `${w}x${h}:${dpw}x${dph}:${hashRgba(rgba)}`;
-		let url = cache.get(key);
-		if (!url) {
-			if (src.width !== w || src.height !== h) {
-				src.width = w;
-				src.height = h;
-			}
-			src.getContext('2d')!.putImageData(new ImageData(rgba, w, h), 0, 0);
-			scaled.width = dpw;
-			scaled.height = dph;
-			const cx = scaled.getContext('2d')!;
-			cx.imageSmoothingQuality = 'high';
-			cx.clearRect(0, 0, dpw, dph);
-			cx.drawImage(src, 0, 0, dpw, dph);
-			url = scaled.toDataURL('image/png');
-			if (cache.size >= CURSOR_CACHE_MAX) {
-				const oldest = cache.keys().next().value;
-				if (oldest !== undefined) cache.delete(oldest);
-			}
-			cache.set(key, url);
-		}
+		scaled.width = dpw;
+		scaled.height = dph;
+		const cx = scaled.getContext('2d')!;
+		cx.imageSmoothingQuality = 'high';
+		cx.clearRect(0, 0, dpw, dph);
+		cx.drawImage(src, 0, 0, dpw, dph);
+		const url = scaled.toDataURL('image/png');
 		const hsx = Math.round(hx * s),
 			hsy = Math.round(hy * s);
 		app.surface.style.cursor =

@@ -32,7 +32,6 @@ pub struct Encoder {
     pts: i64,
     pub width: u32,
     pub height: u32,
-    debug_marker: bool,
 }
 
 unsafe impl Send for Encoder {}
@@ -123,7 +122,6 @@ impl Encoder {
                 pts: 0,
                 width: cfg.width,
                 height: cfg.height,
-                debug_marker: std::env::var("VOXL_DEBUG_MARKER").is_ok(),
             })
         }
     }
@@ -162,44 +160,6 @@ impl Encoder {
         mb_info: Option<&mut [u8]>,
         out: &mut Vec<u8>,
     ) -> Result<Encoded, String> {
-        let (encoded, payload) = self.encode_raw(p, ts_ms, force_idr, qp, mb_info)?;
-        if !payload.is_empty() {
-            out.extend_from_slice(payload);
-        }
-        Ok(encoded)
-    }
-
-    /// Encode one picture into an exact-sized packet with `header_len` leading zero bytes.
-    /// Returns an empty `Vec` if x264 produced no output bytes.
-    pub fn encode_packet(
-        &mut self,
-        p: &Planes,
-        ts_ms: i64,
-        force_idr: bool,
-        qp: Option<i32>,
-        mb_info: Option<&mut [u8]>,
-        header_len: usize,
-    ) -> Result<(Encoded, Vec<u8>), String> {
-        let (encoded, payload) = self.encode_raw(p, ts_ms, force_idr, qp, mb_info)?;
-        let out = if payload.is_empty() {
-            Vec::new()
-        } else {
-            let mut buf = Vec::with_capacity(header_len + payload.len());
-            buf.resize(header_len, 0);
-            buf.extend_from_slice(payload);
-            buf
-        };
-        Ok((encoded, out))
-    }
-
-    fn encode_raw(
-        &mut self,
-        p: &Planes,
-        ts_ms: i64,
-        force_idr: bool,
-        qp: Option<i32>,
-        mb_info: Option<&mut [u8]>,
-    ) -> Result<(Encoded, &[u8]), String> {
         unsafe {
             self.pic.img.plane[0] = p.y.as_ptr() as *mut u8;
             self.pic.img.plane[1] = p.u.as_ptr() as *mut u8;
@@ -226,14 +186,12 @@ impl Encoder {
             if size < 0 {
                 return Err("x264_encoder_encode failed".into());
             }
-            let payload = if size > 0 && !nals.is_null() {
-                // NAL payloads are contiguous in memory and valid until the next encode call.
+            if size > 0 && !nals.is_null() {
+                // NAL payloads are contiguous in memory.
                 let first = &*nals;
-                std::slice::from_raw_parts(first.p_payload, size as usize)
-            } else {
-                &[]
-            };
-            if self.debug_marker {
+                out.extend_from_slice(std::slice::from_raw_parts(first.p_payload, size as usize));
+            }
+            if std::env::var("VOXL_DEBUG_MARKER").is_ok() {
                 log::info!(
                     "x264 out {} bytes, delayed {}, pts in {} out {}",
                     size,
@@ -242,16 +200,13 @@ impl Encoder {
                     pic_out.i_pts
                 );
             }
-            Ok((
-                Encoded {
-                    keyframe: pic_out.b_keyframe != 0,
-                    // Undocumented as an output, but x264 has filled it in for years and
-                    // FFmpeg's libx264 wrapper reads it the same way.
-                    qp: (pic_out.i_qpplus1 > 0).then(|| (pic_out.i_qpplus1 - 1) as f32),
-                    crf_avg: pic_out.prop.f_crf_avg as f32,
-                },
-                payload,
-            ))
+            Ok(Encoded {
+                keyframe: pic_out.b_keyframe != 0,
+                // Undocumented as an output, but x264 has filled it in for years and
+                // FFmpeg's libx264 wrapper reads it the same way.
+                qp: (pic_out.i_qpplus1 > 0).then(|| (pic_out.i_qpplus1 - 1) as f32),
+                crf_avg: pic_out.prop.f_crf_avg as f32,
+            })
         }
     }
 }

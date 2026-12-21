@@ -241,39 +241,20 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     }
     let writer = tokio::spawn(async move {
         let dbg = std::env::var("VOXL_DEBUG_MARKER").is_ok();
-        let to_ws = |m: Out| match m {
-            Out::Bin(b) => Message::Binary(b),
-            Out::Text(t) => Message::Text(t.into()),
-        };
         while let Some(m) = rx.recv().await {
             let t = Instant::now();
-            let mut big = matches!(&m, Out::Bin(b) if b.len() > 2000);
-            if sink.feed(to_ws(m)).await.is_err() {
-                break;
-            }
-            // Coalesce already-queued messages (e.g. multi-stripe parts, audio + video)
-            // into one flush without waiting.
-            let mut batch = 1usize;
-            while batch < 16 {
-                match rx.try_recv() {
-                    Ok(next) => {
-                        big |= matches!(&next, Out::Bin(b) if b.len() > 2000);
-                        if sink.feed(to_ws(next)).await.is_err() {
-                            return;
-                        }
-                        batch += 1;
-                    }
-                    Err(_) => break,
-                }
-            }
-            if sink.flush().await.is_err() {
+            let big = matches!(&m, Out::Bin(b) if b.len() > 2000);
+            let msg = match m {
+                Out::Bin(b) => Message::Binary(b),
+                Out::Text(t) => Message::Text(t.into()),
+            };
+            if sink.send(msg).await.is_err() {
                 break;
             }
             if dbg && big {
                 log::info!(
-                    "ws send took {} us (batch {}, queued {})",
+                    "ws send took {} us (queued {})",
                     t.elapsed().as_micros(),
-                    batch,
                     rx.len()
                 );
             }
@@ -383,9 +364,7 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         "a" => {
             if let Some(id) = num::<u32>(&mut it) {
                 c.on_ack(id);
-                if s.hub.flow_blocked.load(Ordering::Acquire) {
-                    s.hub.wake();
-                }
+                s.hub.wake();
             }
         }
         "m" => {

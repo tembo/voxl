@@ -29,17 +29,12 @@ class PcmPlayer extends AudioWorkletProcessor {
 	}
 
 	private push({ l, r }: PcmChunk) {
-		const n = l.length;
-		const rSrc = r || l;
-		const first = Math.min(n, this.cap - this.wr);
-		this.l.set(l.subarray(0, first), this.wr);
-		this.r.set(rSrc.subarray(0, first), this.wr);
-		if (first < n) {
-			this.l.set(l.subarray(first), 0);
-			this.r.set(rSrc.subarray(first), 0);
+		for (let i = 0; i < l.length; i++) {
+			this.l[this.wr] = l[i];
+			this.r[this.wr] = r ? r[i] : l[i];
+			this.wr = (this.wr + 1) % this.cap;
 		}
-		this.wr = (this.wr + n) % this.cap;
-		this.fill += n;
+		this.fill += l.length;
 		// Too much queued: drop the oldest so latency stays bounded.
 		if (this.fill > this.target * 3) {
 			const drop = this.fill - this.target;
@@ -59,15 +54,11 @@ class PcmPlayer extends AudioWorkletProcessor {
 			this.priming = true;
 			return true;
 		}
-		const first = Math.min(n, this.cap - this.rd);
-		out[0].set(this.l.subarray(this.rd, this.rd + first), 0);
-		if (out[1]) out[1].set(this.r.subarray(this.rd, this.rd + first), 0);
-		if (first < n) {
-			const rem = n - first;
-			out[0].set(this.l.subarray(0, rem), first);
-			if (out[1]) out[1].set(this.r.subarray(0, rem), first);
+		for (let i = 0; i < n; i++) {
+			out[0][i] = this.l[this.rd];
+			if (out[1]) out[1][i] = this.r[this.rd];
+			this.rd = (this.rd + 1) % this.cap;
 		}
-		this.rd = (this.rd + n) % this.cap;
 		this.fill -= n;
 		return true;
 	}
