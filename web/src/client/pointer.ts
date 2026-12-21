@@ -28,8 +28,29 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 	let pos: { x: number; y: number } | null = null;
 	let trackpad = false;
 
+	// Read surface bounds at most once per input event so multi-read handlers
+	// (wheel, trackpad glide, touch drag start) avoid duplicate reflows without
+	// carrying stale geometry across events or same-frame layout shifts.
+	let eventRect: DOMRect | null = null;
+	let eventDepth = 0;
+	function rect(): DOMRect {
+		if (!eventDepth) return surface.getBoundingClientRect();
+		return (eventRect ??= surface.getBoundingClientRect());
+	}
+	function withRect(fn: () => void) {
+		const prev = eventRect;
+		eventRect = null;
+		eventDepth++;
+		try {
+			fn();
+		} finally {
+			eventDepth--;
+			eventRect = prev;
+		}
+	}
+
 	function toDesk(p: { clientX: number; clientY: number }): [number, number] {
-		const r = zoom.rect();
+		const r = rect();
 		const x = Math.round(((p.clientX - r.left) * app.desk.w) / r.width);
 		const y = Math.round(((p.clientY - r.top) * app.desk.h) / r.height);
 		return [
@@ -68,7 +89,7 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 		if (!app.desk.w) return;
 		const from = pos ?? { x: app.desk.w / 2, y: app.desk.h / 2 };
 		const at = moveDesk(from.x + dx, from.y + dy, force);
-		const r = zoom.rect();
+		const r = rect();
 		const cx = r.left + (at.x * r.width) / app.desk.w,
 			cy = r.top + (at.y * r.height) / app.desk.h;
 		const px = inside(cx, window.innerWidth),
@@ -95,7 +116,7 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 		});
 	}
 	/** Desktop pixels per on-screen pixel. */
-	const deskPerPx = () => app.desk.w / zoom.rect().width;
+	const deskPerPx = () => app.desk.w / rect().width;
 
 	const touch = createTouch(app, {
 		moveTo: (x, y) => move({ clientX: x, clientY: y }, true),
@@ -107,32 +128,37 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 	});
 
 	surface.addEventListener('pointermove', (e) => {
-		if (e.pointerType === 'touch') touch.move(e);
-		else move(e);
+		withRect(() => {
+			if (e.pointerType === 'touch') touch.move(e);
+			else move(e);
+		});
 	});
 	surface.addEventListener('pointerdown', (e) => {
 		e.preventDefault();
 		onInteract();
-		if (e.pointerType === 'touch') {
-			touch.down(e);
-			return;
-		}
-		app.kbd.focus({ preventScroll: true });
-		zoom.invalidate();
-		move(e);
-		try {
-			surface.setPointerCapture(e.pointerId);
-		} catch {}
-		send(cmd.button(BUTTONS[e.button] || 1, true));
+		withRect(() => {
+			if (e.pointerType === 'touch') {
+				touch.down(e);
+				return;
+			}
+			app.kbd.focus({ preventScroll: true });
+			move(e);
+			try {
+				surface.setPointerCapture(e.pointerId);
+			} catch {}
+			send(cmd.button(BUTTONS[e.button] || 1, true));
+		});
 	});
 	surface.addEventListener('pointerup', (e) => {
 		e.preventDefault();
-		if (e.pointerType === 'touch') {
-			touch.up(e);
-			return;
-		}
-		move(e);
-		send(cmd.button(BUTTONS[e.button] || 1, false));
+		withRect(() => {
+			if (e.pointerType === 'touch') {
+				touch.up(e);
+				return;
+			}
+			move(e);
+			send(cmd.button(BUTTONS[e.button] || 1, false));
+		});
 	});
 	surface.addEventListener('pointercancel', (e) => {
 		if (e.pointerType === 'touch') touch.cancel(e);
@@ -143,7 +169,7 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 		if (e.pointerType !== 'touch') return;
 		e.preventDefault();
 		onInteract();
-		touch.down(e);
+		withRect(() => touch.down(e));
 	});
 	pad.addEventListener('contextmenu', (e) => e.preventDefault());
 	surface.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -151,10 +177,12 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 		'wheel',
 		(e) => {
 			e.preventDefault();
-			move(e);
-			const k =
-				(e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1) * deskPerPx();
-			queueScroll(e.deltaX * k, e.deltaY * k);
+			withRect(() => {
+				move(e);
+				const k =
+					(e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1) * deskPerPx();
+				queueScroll(e.deltaX * k, e.deltaY * k);
+			});
 		},
 		{ passive: false }
 	);

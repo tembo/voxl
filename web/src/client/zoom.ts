@@ -22,48 +22,13 @@ export function createZoom(app: App) {
 		ty = 0;
 	/** The surface's untransformed box, in client pixels. */
 	let box = { x: 0, y: 0, w: 0, h: 0 };
-	/** Cached on-screen box of the surface for the current frame; null when invalidated. */
-	let rectCache: {
-		left: number;
-		top: number;
-		width: number;
-		height: number;
-	} | null = null;
-	let rafId = 0;
 	/** The view and the fingers' centroid and spread when the pinch began. */
 	let from = { z: 1, tx: 0, ty: 0, x: 0, y: 0, spread: 1 };
-
-	function invalidate() {
-		rectCache = null;
-		box.w = 0;
-	}
 
 	function measure() {
 		const r = surface.getBoundingClientRect();
 		box = { x: r.left - tx, y: r.top - ty, w: r.width / z, h: r.height / z };
-		rectCache = { left: r.left, top: r.top, width: r.width, height: r.height };
-		if (!rafId && typeof requestAnimationFrame !== 'undefined') {
-			rafId = requestAnimationFrame(() => {
-				rafId = 0;
-				rectCache = null;
-			});
-		}
 	}
-
-	if (typeof ResizeObserver !== 'undefined') {
-		new ResizeObserver(invalidate).observe(surface);
-	}
-	window.addEventListener('scroll', invalidate, {
-		capture: true,
-		passive: true,
-	});
-	window.addEventListener('resize', invalidate, { passive: true });
-	window.visualViewport?.addEventListener('resize', invalidate, {
-		passive: true,
-	});
-	window.visualViewport?.addEventListener('scroll', invalidate, {
-		passive: true,
-	});
 
 	const limit = (nz: number) =>
 		Math.min(
@@ -72,20 +37,17 @@ export function createZoom(app: App) {
 		);
 
 	function set(nz: number, ntx: number, nty: number) {
-		if (!box.w) measure();
 		z = limit(nz);
 		// Trackpad mode's cursor scales back by this to keep its size (index.html).
 		surface.style.setProperty('--zoom', String(z));
 		if (z === 1) {
 			tx = ty = 0;
 			surface.style.transform = '';
-			rectCache = null;
 			return;
 		}
 		tx = place(ntx, box.x, box.w * z, window.innerWidth);
 		ty = place(nty, box.y, box.h * z, window.innerHeight);
 		surface.style.transform = `translate(${tx}px, ${ty}px) scale(${z})`;
-		rectCache = null;
 	}
 
 	return {
@@ -96,7 +58,6 @@ export function createZoom(app: App) {
 		},
 		/** Zoom by how much the fingers spread, keeping the desktop under them. */
 		pinch(x: number, y: number, spread: number) {
-			if (!box.w) measure();
 			const nz = limit((from.z * Math.max(1, spread)) / from.spread);
 			// The desktop point that was under the centroid stays under it.
 			const ux = (from.x - box.x - from.tx) / from.z,
@@ -115,13 +76,6 @@ export function createZoom(app: App) {
 		fit() {
 			measure();
 			set(z, tx, ty);
-		},
-		/** Drop the cached surface box so the next `rect()` re-measures. */
-		invalidate,
-		/** Current on-screen box of the surface, without forcing layout on every pointer event. */
-		rect() {
-			if (!rectCache) measure();
-			return rectCache!;
 		},
 	};
 }
