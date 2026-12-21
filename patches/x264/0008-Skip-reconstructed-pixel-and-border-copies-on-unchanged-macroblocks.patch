@@ -1,0 +1,291 @@
+From ce5d7ca00e62cc8c37e74756ee2da66f5a0bff98 Mon Sep 17 00:00:00 2001
+From: "tembo[bot]" <208362400+tembo-io[bot]@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:47:49 +0000
+Subject: [PATCH] Skip reconstructed pixel and border copies on unchanged
+ macroblocks
+
+Track which encoded frame sequence last modified each macroblock's reconstructed pixels
+on the full path (mb_fdec_changed) and which sequence each recycled fdec frame holds
+(i_fdec_seq). When macroblock_skip_constant skips an unchanged macroblock whose pixels
+are already current in the recycled fdec buffer, skip the 16x16 luma and chroma copies.
+Also defer the left-column p_fdec and top intra_border_backup copies out of
+macroblock_skip_constant and restore them from fdec->plane only before macroblocks
+that take the full path (valid since b_skip_constant requires no deblocking).
+
+The stream comes out bit for bit identical to stock x264 on single-threaded runs.
+---
+ common/common.h   |   5 ++
+ common/frame.c    |   2 +-
+ common/frame.h    |   1 +
+ encoder/encoder.c | 148 ++++++++++++++++++++++++++++++++++++----------
+ 4 files changed, 125 insertions(+), 31 deletions(-)
+
+diff --git a/common/common.h b/common/common.h
+index 429c33b..0c815f2 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -396,6 +396,11 @@ struct x264_t
+          * the last to change all of them (one without mb_info). */
+         int *mb_input_changed;
+         int i_input_all_changed;
++        /* The encoded frame sequence that last modified each macroblock's reconstructed
++         * pixels (full path), the last sequence to modify all of them, and the current one. */
++        int *mb_fdec_changed;
++        int i_fdec_all_changed;
++        int i_fdec_seq;
+ 
+         int i_max_dpb;  /* Number of frames allocated in the decoded picture buffer */
+         int i_max_ref0;
+diff --git a/common/frame.c b/common/frame.c
+index 231010a..39cd1fa 100644
+--- a/common/frame.c
++++ b/common/frame.c
+@@ -79,7 +79,7 @@ static x264_frame_t *frame_new( x264_t *h, int b_fdec )
+ #endif
+ 
+     CHECKED_MALLOCZERO( frame, sizeof(x264_frame_t) );
+-    frame->i_input_frame = frame->i_lowres_frame = -1;
++    frame->i_input_frame = frame->i_lowres_frame = frame->i_fdec_seq = -1;
+     PREALLOC_INIT
+ 
+     /* allocate frame data (+64 for extra data for me) */
+diff --git a/common/frame.h b/common/frame.h
+index 380d17d..a744c04 100644
+--- a/common/frame.h
++++ b/common/frame.h
+@@ -56,6 +56,7 @@ typedef struct x264_frame
+     int     i_frame;     /* Presentation frame number */
+     int     i_input_frame; /* The input frame whose pixels the planes hold, -1 for none */
+     int     i_lowres_frame; /* The input frame the lowres planes were filtered from, -1 for none */
++    int     i_fdec_seq; /* The encoded frame sequence whose recon pixels the planes hold, -1 for none */
+     int     i_coded;     /* Coded frame number */
+     int64_t i_field_cnt; /* Presentation field count */
+     int     i_frame_num; /* 7.4.3 frame_num */
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index 07c72d5..cbc0928 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -2760,7 +2760,63 @@ static ALWAYS_INLINE void bitstream_restore( x264_t *h, x264_bs_bak_t *bak, int
+  * and the next frame read, the intra border backup, and the right column of the cache the next
+  * macroblock takes its left neighbour from. The stream comes out bit for bit as the full path
+  * codes it; returns 0, leaving everything untouched, wherever the full path would decide. */
+-static int macroblock_skip_constant( x264_t *h, int mb_x, int mb_y )
++/* Restore the left-column cache and top intra border backup from fdec->plane before taking
++ * the full path when macroblock_skip_constant deferred those copies on skipped neighbours.
++ * Valid whenever b_skip_constant holds (progressive, no deblocking, so fdec->plane holds the
++ * exact un-deblocked reconstruction). */
++static void macroblock_restore_skip_borders( x264_t *h, int mb_x, int mb_y, int b_prev_skipped )
++{
++    if( b_prev_skipped )
++    {
++        for( int p = 0; p < (CHROMA444 ? 3 : 1); p++ )
++        {
++            int stride = h->fdec->i_stride[p];
++            pixel *src = &h->fdec->plane[p][16 * (mb_x - 1) + 16 * mb_y * stride];
++            for( int j = 0; j < 16; j++ )
++                h->mb.pic.p_fdec[p][15 + j*FDEC_STRIDE] = src[15 + j*stride];
++        }
++        if( CHROMA_FORMAT && !CHROMA444 )
++        {
++            int height = 16 >> CHROMA_V_SHIFT;
++            int stride = h->fdec->i_stride[1];
++            pixel *src = &h->fdec->plane[1][16 * (mb_x - 1) + height * mb_y * stride];
++            for( int j = 0; j < height; j++ )
++            {
++                h->mb.pic.p_fdec[1][7 + j*FDEC_STRIDE] = src[14 + j*stride];
++                h->mb.pic.p_fdec[2][7 + j*FDEC_STRIDE] = src[15 + j*stride];
++            }
++        }
++    }
++    if( mb_y > h->i_threadslice_start )
++    {
++        int top_idx = !(mb_y & 1);
++        for( int p = 0; p < (CHROMA444 ? 3 : 1); p++ )
++        {
++            int stride = h->fdec->i_stride[p];
++            pixel *last = &h->fdec->plane[p][16 * mb_x + (16 * mb_y - 1) * stride];
++            memcpy( &h->intra_border_backup[top_idx][p][mb_x*16 - 1], last - 1, 25 * SIZEOF_PIXEL );
++        }
++        if( CHROMA_FORMAT && !CHROMA444 )
++        {
++            int height = 16 >> CHROMA_V_SHIFT;
++            int stride = h->fdec->i_stride[1];
++            pixel *last = &h->fdec->plane[1][16 * mb_x + (height * mb_y - 1) * stride];
++            pixel *dst = &h->intra_border_backup[top_idx][1][mb_x*16];
++            if( mb_x > 0 )
++            {
++                dst[-9] = last[-2];
++                dst[-1] = last[-1];
++            }
++            for( int i = 0; i < 8; i++ )
++            {
++                dst[i] = last[2*i];
++                dst[8 + i] = last[2*i + 1];
++            }
++        }
++    }
++}
++
++static int macroblock_skip_constant( x264_t *h, int mb_x, int mb_y, int b_copy_fdec )
+ {
+     const int mb_xy = mb_x + mb_y * h->mb.i_mb_stride;
+     if( mb_x == 0 || !(h->fdec->mb_info[mb_xy] & X264_MBINFO_CONSTANT) )
+@@ -2796,33 +2852,20 @@ static int macroblock_skip_constant( x264_t *h, int mb_x, int mb_y )
+         return 0;
+     h->fdec->effective_qp[mb_xy] = qp;
+ 
+-    for( int p = 0; p < (CHROMA444 ? 3 : 1); p++ )
++    if( b_copy_fdec )
+     {
+-        int stride = h->fdec->i_stride[p];
+-        int off = 16 * mb_x + 16 * mb_y * stride;
+-        pixel *dst = &h->fdec->plane[p][off];
+-        h->mc.copy[PIXEL_16x16]( dst, stride, &h->fref[0][0]->plane[p][off], stride, 16 );
+-        memcpy( &h->intra_border_backup[mb_y&1][p][mb_x*16], dst + 15*stride, 16*SIZEOF_PIXEL );
+-        for( int j = 0; j < 16; j++ )
+-            h->mb.pic.p_fdec[p][15 + j*FDEC_STRIDE] = dst[15 + j*stride];
+-    }
+-    if( CHROMA_FORMAT && !CHROMA444 )
+-    {
+-        int height = 16 >> CHROMA_V_SHIFT;
+-        int stride = h->fdec->i_stride[1];
+-        int off = 16 * mb_x + height * mb_y * stride;
+-        pixel *dst = &h->fdec->plane[1][off];
+-        h->mc.copy[PIXEL_16x16]( dst, stride, &h->fref[0][0]->plane[1][off], stride, height );
+-        pixel *last = dst + (height - 1) * stride;
+-        for( int i = 0; i < 8; i++ )
++        for( int p = 0; p < (CHROMA444 ? 3 : 1); p++ )
+         {
+-            h->intra_border_backup[mb_y&1][1][mb_x*16 + i] = last[2*i];
+-            h->intra_border_backup[mb_y&1][1][mb_x*16 + 8 + i] = last[2*i + 1];
++            int stride = h->fdec->i_stride[p];
++            int off = 16 * mb_x + 16 * mb_y * stride;
++            h->mc.copy[PIXEL_16x16]( &h->fdec->plane[p][off], stride, &h->fref[0][0]->plane[p][off], stride, 16 );
+         }
+-        for( int j = 0; j < height; j++ )
++        if( CHROMA_FORMAT && !CHROMA444 )
+         {
+-            h->mb.pic.p_fdec[1][7 + j*FDEC_STRIDE] = dst[14 + j*stride];
+-            h->mb.pic.p_fdec[2][7 + j*FDEC_STRIDE] = dst[15 + j*stride];
++            int height = 16 >> CHROMA_V_SHIFT;
++            int stride = h->fdec->i_stride[1];
++            int off = 16 * mb_x + height * mb_y * stride;
++            h->mc.copy[PIXEL_16x16]( &h->fdec->plane[1][off], stride, &h->fref[0][0]->plane[1][off], stride, height );
+         }
+     }
+ 
+@@ -2880,6 +2923,14 @@ static intptr_t slice_write( x264_t *h )
+     x264_bs_bak_t bs_bak[4];
+     b_deblock &= b_hpel || h->param.b_full_recon || h->param.psz_dump_yuv;
+     b_skip_constant &= !b_deblock;
++    x264_t *h0 = h->thread[0];
++    int *fdec_changed = h0->frames.mb_fdec_changed;
++    int fdec_seq = h0->frames.i_fdec_seq;
++    int fdec_held = h->fdec->i_fdec_seq;
++    int b_fdec_reuse = b_skip_constant && h->i_thread_frames == 1 && fdec_changed
++        && fdec_held >= 0 && h0->frames.i_fdec_all_changed <= fdec_held
++        && h->fref[0][0]->i_fdec_seq == fdec_seq - 1;
++    int b_prev_skipped = 0;
+     bs_realign( &h->out.bs );
+ 
+     /* Slice */
+@@ -2923,6 +2974,7 @@ static intptr_t slice_write( x264_t *h )
+ 
+         if( i_mb_x == 0 )
+         {
++            b_prev_skipped = 0;
+             if( bitstream_check_buffer( h ) )
+                 return -1;
+             if( !(i_mb_y & SLICE_MBAFF) && h->param.rc.i_vbv_buffer_size )
+@@ -2959,14 +3011,17 @@ static intptr_t slice_write( x264_t *h )
+             h->mb.field[mb_xy] = MB_INTERLACED;
+         }
+ 
+-        if( b_skip_constant && !h->mb.b_reencode_mb && macroblock_skip_constant( h, i_mb_x, i_mb_y ) )
++        if( b_skip_constant && !h->mb.b_reencode_mb
++            && macroblock_skip_constant( h, i_mb_x, i_mb_y, !(b_fdec_reuse && fdec_changed[mb_xy] <= fdec_held) ) )
+         {
++            b_prev_skipped = 1;
+             i_skip++;
+             if( x264_ratecontrol_mb( h, 0 ) < 0 )
+             {
+                 bitstream_restore( h, &bs_bak[BS_BAK_ROW_VBV], &i_skip, 1 );
+                 h->mb.b_reencode_mb = 1;
+                 i_mb_x = 0;
++                b_prev_skipped = 0;
+                 h->mb.i_mb_prev_xy = i_mb_y * h->mb.i_mb_stride - 1;
+                 h->sh.i_last_mb = orig_last_mb;
+                 continue;
+@@ -2982,6 +3037,12 @@ static intptr_t slice_write( x264_t *h )
+             continue;
+         }
+ 
++        if( b_skip_constant )
++            macroblock_restore_skip_borders( h, i_mb_x, i_mb_y, b_prev_skipped );
++        b_prev_skipped = 0;
++        if( fdec_changed && h->i_thread_frames == 1 )
++            fdec_changed[mb_xy] = fdec_seq;
++
+         /* load cache */
+         if( SLICE_MBAFF )
+             x264_macroblock_cache_load_interlaced( h, i_mb_x, i_mb_y );
+@@ -4016,17 +4077,43 @@ int     x264_encoder_encode( x264_t *h,
+     h->i_threadslice_end = h->mb.i_mb_height;
+     if( h->i_thread_frames > 1 )
+     {
++        h->fdec->i_fdec_seq = -1;
+         x264_threadpool_run( h->threadpool, (void*)slices_write, h );
+         h->b_thread_active = 1;
+     }
+-    else if( h->param.b_sliced_threads )
++    else
+     {
+-        if( threaded_slices_write( h ) )
++        int fdec_seq = ++h->frames.i_fdec_seq;
++        if( !h->frames.mb_fdec_changed )
++        {
++            int mbs = h->mb.i_mb_width * h->mb.i_mb_height;
++            h->frames.mb_fdec_changed = x264_malloc( mbs * sizeof(int) );
++            if( h->frames.mb_fdec_changed )
++                for( int i = 0; i < mbs; i++ )
++                    h->frames.mb_fdec_changed[i] = -1;
++            h->frames.i_fdec_all_changed = -1;
++        }
++        int b_deblock = h->sh.i_disable_deblocking_filter_idc != 1
++            && (h->fdec->b_kept_as_ref || h->param.b_full_recon || h->param.psz_dump_yuv);
++        int b_can_skip = h->frames.mb_fdec_changed && h->fdec->mb_info
++            && h->sh.i_type == SLICE_TYPE_P && !h->param.b_cabac
++            && !SLICE_MBAFF && !PARAM_INTERLACED && !h->sh.b_weighted_pred
++            && !h->param.b_intra_refresh && !b_deblock
++            && h->fdec->i_frame - h->fref[0][0]->i_frame == 1
++            && h->fref[0][0]->i_fdec_seq == fdec_seq - 1;
++        if( !b_can_skip )
++            h->frames.i_fdec_all_changed = fdec_seq;
++
++        if( h->param.b_sliced_threads )
++        {
++            if( threaded_slices_write( h ) )
++                return -1;
++        }
++        else if( (intptr_t)slices_write( h ) )
+             return -1;
++
++        h->fdec->i_fdec_seq = fdec_seq;
+     }
+-    else
+-        if( (intptr_t)slices_write( h ) )
+-            return -1;
+ 
+     return encoder_frame_end( thread_oldest, thread_current, pp_nal, pi_nal, pic_out );
+ }
+@@ -4334,6 +4421,7 @@ void    x264_encoder_close  ( x264_t *h )
+ 
+     x264_lookahead_delete( h );
+     x264_free( h->frames.mb_input_changed );
++    x264_free( h->frames.mb_fdec_changed );
+ 
+ #if HAVE_OPENCL
+     x264_opencl_lookahead_delete( h );
+-- 
+2.54.0
+

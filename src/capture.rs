@@ -104,6 +104,7 @@ pub struct Capturer {
     pub mb_cols: usize,
     /// Areas (x0, y0, x1, y1) changed since the video thread last took them, for `/wait`.
     pub changes: Vec<(u32, u32, u32, u32)>,
+    debug_damage: bool,
 }
 
 impl Capturer {
@@ -195,6 +196,7 @@ impl Capturer {
             mb_dirty: vec![0; (width as usize).div_ceil(16) * (height as usize).div_ceil(16)],
             mb_cols: (width as usize).div_ceil(16),
             changes: Vec::new(),
+            debug_damage: std::env::var("VOXL_DEBUG_DAMAGE").is_ok(),
         })
     }
 
@@ -214,7 +216,7 @@ impl Capturer {
             }
             if let Event::DamageNotify(e) = ev {
                 DAMAGE_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if std::env::var("VOXL_DEBUG_DAMAGE").is_ok() {
+                if self.debug_damage {
                     log::info!(
                         "dmg {:?} x{} y{} {}x{}",
                         std::time::SystemTime::now()
@@ -284,8 +286,15 @@ impl Capturer {
     }
 
     /// Convert rows [y0, y1) of the current frame into `dst`.
-    pub fn convert(&self, dst: &mut crate::convert::I420, y0: usize, y1: usize, threads: usize) {
-        crate::convert::convert_band(self.pixels(), self.stride, dst, y0, y1, threads);
+    pub fn convert(
+        &self,
+        pool: &mut crate::convert::ConvertPool,
+        dst: &mut crate::convert::I420,
+        y0: usize,
+        y1: usize,
+        dirty: Option<crate::convert::DirtyMap<'_>>,
+    ) {
+        pool.convert_band(self.pixels(), self.stride, dst, y0, y1, dirty);
     }
 
     /// The current frame as packed BGRX (`width * 4` bytes per row), for screenshots,

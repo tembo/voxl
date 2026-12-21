@@ -1,7 +1,7 @@
 //! Video pipeline: damage-driven capture -> I420 -> x264 -> clients, with ack-based flow control.
 
 use crate::capture::{Band, Capturer};
-use crate::convert::I420;
+use crate::convert::{ConvertPool, DirtyMap, I420};
 use crate::encoder::{Encoded, Encoder, EncoderConfig, Planes};
 use crate::hub::wait_any;
 use crate::hub::{Hub, Inflight, Out};
@@ -217,6 +217,7 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
             max_threads,
             applied_kbps: 0,
             applied_crf: -1.0,
+            mb_info: Vec::new(),
         });
     }
     *hub.stripes.lock() = layout;
@@ -250,8 +251,8 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     })
 }
 
-fn flow_ok(hub: &Hub, interval_ms: f64) -> bool {
-    for c in hub.video_clients() {
+fn flow_ok(clients: &[Arc<crate::hub::Client>], interval_ms: f64) -> bool {
+    for c in clients {
         let (n, age) = c.backlog();
         if n == 0 {
             continue;
@@ -423,6 +424,7 @@ struct Refiner {
     epoch: Instant,
     changed_ms: Vec<u32>,
     pending: Vec<bool>,
+    pending_count: usize,
     last_refine: Instant,
     cols: usize,
 }
@@ -436,6 +438,7 @@ impl Refiner {
             epoch: Instant::now(),
             changed_ms: vec![0; blocks],
             pending: vec![false; blocks],
+            pending_count: 0,
             last_refine: Instant::now(),
             cols,
         }
@@ -443,25 +446,46 @@ impl Refiner {
     fn now(&self) -> u32 {
         self.epoch.elapsed().as_millis() as u32
     }
-    fn mark(&mut self, dirty: &[u8]) {
+    fn mark(&mut self, dirty: &[u8], band: Option<Band>) {
+        let Some(b) = band else {
+            return;
+        };
+        let r0 = (b.y0 as usize) / 16;
+        let r1 = (b.y1 as usize)
+            .div_ceil(16)
+            .min(self.pending.len() / self.cols);
+        let start = r0 * self.cols;
+        let end = r1 * self.cols;
         let now = self.now();
-        for (i, &d) in dirty.iter().enumerate() {
+        let mut added = 0usize;
+        for ((&d, p), ms) in dirty[start..end]
+            .iter()
+            .zip(&mut self.pending[start..end])
+            .zip(&mut self.changed_ms[start..end])
+        {
             if d != 0 {
-                self.pending[i] = true;
-                self.changed_ms[i] = now;
+                added += usize::from(!*p);
+                *p = true;
+                *ms = now;
             }
         }
+        self.pending_count += added;
     }
     fn mark_all(&mut self) {
         let now = self.now();
         self.pending.fill(true);
+        self.pending_count = self.pending.len();
         self.changed_ms.fill(now);
     }
     fn clear_all(&mut self) {
         self.pending.fill(false);
+        self.pending_count = 0;
     }
     /// Every block not yet sharpened (1 = encode) and the row band they span.
     fn pending_map(&self) -> Option<(Vec<u8>, Band)> {
+        if self.pending_count == 0 {
+            return None;
+        }
         let (mut r0, mut r1) = (usize::MAX, 0);
         let map: Vec<u8> = self
             .pending
@@ -487,7 +511,7 @@ impl Refiner {
     }
     /// Blocks due for sharpening (1 = refine) and the row band they span.
     fn due(&mut self) -> Option<(Vec<u8>, Band)> {
-        if self.last_refine.elapsed() < REFINE_EVERY {
+        if self.pending_count == 0 || self.last_refine.elapsed() < REFINE_EVERY {
             return None;
         }
         let now = self.now();
@@ -497,6 +521,7 @@ impl Refiner {
             if self.pending[i] && now.saturating_sub(self.changed_ms[i]) >= REFINE_STILL_MS {
                 *m = 1;
                 self.pending[i] = false;
+                self.pending_count -= 1;
                 let row = i / self.cols;
                 r0 = r0.min(row);
                 r1 = r1.max(row + 1);
@@ -533,11 +558,18 @@ fn capture_loop(
     ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
+    let mb_cols = w.div_ceil(16);
+    let mb_rows = h.div_ceil(16);
+    let mut conv_pool = ConvertPool::new(cfg.convert_threads);
     let mut pool: Vec<Option<Box<I420>>> = vec![
         Some(Box::new(I420::new(w, h))),
         Some(Box::new(I420::new(w, h))),
     ];
     let mut pending: [Option<Band>; 2] = [Some(cap.full()), Some(cap.full())];
+    let mut mb_ver = vec![0u32; mb_cols * mb_rows];
+    let mut ver = 1u32;
+    let mut all_ver = 1u32;
+    let mut buf_ver = [0u32; 2];
     let mut next_idx = 0usize;
     let interval = Duration::from_secs_f64(1.0 / cfg.fps as f64);
     // Allow slight early capture so source jitter doesn't alias into dropped frames.
@@ -608,6 +640,8 @@ fn capture_loop(
             // Our shm copy may be stale: re-grab everything once.
             cap.grab(cap.full())?;
             pending = [Some(cap.full()), Some(cap.full())];
+            ver += 1;
+            all_ver = ver;
             cap.damaged = true;
             full_next = true;
         }
@@ -643,10 +677,15 @@ fn capture_loop(
                 continue;
             }
         }
-        if !want_key && !flow_ok(&hub, interval_ms) {
-            hub.stats.flow_blocked.fetch_add(1, Ordering::Relaxed);
-            wait_any(&[cap.fd(), hub.waker.waitable()], 4);
-            continue;
+        if !want_key && !flow_ok(&clients, interval_ms) {
+            hub.flow_blocked.store(true, Ordering::Release);
+            if !flow_ok(&clients, interval_ms) {
+                hub.stats.flow_blocked.fetch_add(1, Ordering::Relaxed);
+                wait_any(&[cap.fd(), hub.waker.waitable()], 4);
+                hub.flow_blocked.store(false, Ordering::Relaxed);
+                continue;
+            }
+            hub.flow_blocked.store(false, Ordering::Relaxed);
         }
         // Need a free buffer (the encoder may still hold the other).
         if pool[next_idx].is_none() {
@@ -670,15 +709,15 @@ fn capture_loop(
             cap.take_mb_map();
             full_next = false;
         }
-        match &mb_dirty {
-            Some(m) => refiner.mark(m),
-            None => refiner.mark_all(),
-        }
         if cap.damaged {
             band = cap.take_damage()?;
             if let Some(b) = band {
                 cap.grab(b)?;
             }
+        }
+        match &mb_dirty {
+            Some(m) => refiner.mark(m, band),
+            None => refiner.mark_all(),
         }
         let t1 = Instant::now();
         if debug_marker {
@@ -717,11 +756,45 @@ fn capture_loop(
             (p, None) => p,
         };
         if let Some(b) = band {
+            if ver == u32::MAX {
+                mb_ver.fill(0);
+                buf_ver = [0, 0];
+                ver = 1;
+                all_ver = 1;
+            } else {
+                ver += 1;
+            }
+            if let Some(m) = &mb_dirty {
+                let r0 = (b.y0 as usize) / 16;
+                let r1 = (b.y1 as usize).div_ceil(16).min(mb_rows);
+                let start = r0 * mb_cols;
+                let end = r1 * mb_cols;
+                for (dst, &d) in mb_ver[start..end].iter_mut().zip(&m[start..end]) {
+                    if d != 0 {
+                        *dst = ver;
+                    }
+                }
+            } else {
+                all_ver = ver;
+            }
             pending[1 - idx] = Some(union(pending[1 - idx], b));
         }
         pending[idx] = None;
         if let Some(t) = todo {
-            cap.convert(&mut buf, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
+            let held = buf_ver[idx];
+            let dirty = (all_ver <= held).then_some(DirtyMap {
+                versions: &mb_ver,
+                held,
+                cols: mb_cols,
+            });
+            cap.convert(
+                &mut conv_pool,
+                &mut buf,
+                t.y0 as usize,
+                t.y1 as usize,
+                dirty,
+            );
+            buf_ver[idx] = ver;
         }
         let t2 = Instant::now();
         hub.stats
@@ -829,6 +902,8 @@ struct Stripe {
     max_threads: u32,
     applied_kbps: u32,
     applied_crf: f32,
+    /// Reusable X264_MBINFO_CONSTANT buffer for this stripe.
+    mb_info: Vec<u8>,
 }
 
 const HDR: usize = 16;
@@ -1034,45 +1109,67 @@ struct MotionSize {
     crf: f32,
 }
 
-fn stripe_worker(
-    i: usize,
-    mut s: Stripe,
-    rx: mpsc::Receiver<StripeJob>,
-    done: mpsc::Sender<StripeResult>,
+struct StripeRunner {
+    idx: usize,
+    stripe: Stripe,
+    gov: ThreadGovernor,
+    motion: MotionQuality,
     debug: bool,
-) {
-    let mut gov = ThreadGovernor {
-        threads: 1,
-        ewma_ms: 0.0,
-        heavy: 0,
-        light_since: None,
-        budget_ms: 1000.0 / s.cfg.fps as f64,
-        fit: CostFit::default(),
-        predicted_ms: 0.0,
-    };
-    let mut motion = MotionQuality::default();
-    while let Ok(job) = rx.recv() {
-        let buf = unsafe { &*job.buf.0 };
-        let is_motion = !job.force_idr && !job.paintover;
+}
+
+impl StripeRunner {
+    fn new(idx: usize, stripe: Stripe, debug: bool) -> Self {
+        let budget_ms = 1000.0 / stripe.cfg.fps as f64;
+        StripeRunner {
+            idx,
+            stripe,
+            gov: ThreadGovernor {
+                threads: 1,
+                ewma_ms: 0.0,
+                heavy: 0,
+                light_since: None,
+                budget_ms,
+                fit: CostFit::default(),
+                predicted_ms: 0.0,
+            },
+            motion: MotionQuality::default(),
+            debug,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &mut self,
+        buf: &I420,
+        ts: i64,
+        force_idr: bool,
+        paintover: bool,
+        want_crf: f32,
+        cap: u32,
+        mb_dirty: Option<&[u8]>,
+        mb_cols: usize,
+    ) -> Option<(bool, Vec<u8>)> {
+        let s = &mut self.stripe;
+        let is_motion = !force_idr && !paintover;
         let crf = if is_motion {
-            motion.crf(job.crf)
+            self.motion.crf(want_crf)
         } else {
-            job.crf
+            want_crf
         };
-        if job.force_idr {
+        if force_idr {
             // A keyframe is what a new viewer sees first; don't starve it to the
             // steady-state frame budget (up to ~8 frames' worth at 4x the cap).
-            let boost = job.cap.saturating_mul(4).max(16_000);
+            let boost = cap.saturating_mul(4).max(16_000);
             s.enc
-                .set_rate_buf(job.crf, boost, boost / s.cfg.fps.max(1) * 8);
+                .set_rate_buf(want_crf, boost, boost / s.cfg.fps.max(1) * 8);
             s.applied_kbps = 0;
         } else {
             let moved = s.applied_kbps == 0
-                || (job.cap as f64 - s.applied_kbps as f64).abs() > s.applied_kbps as f64 * 0.04;
+                || (cap as f64 - s.applied_kbps as f64).abs() > s.applied_kbps as f64 * 0.04;
             if crf != s.applied_crf || moved {
-                s.enc.set_rate(crf, job.cap);
+                s.enc.set_rate(crf, cap);
                 s.applied_crf = crf;
-                s.applied_kbps = job.cap;
+                s.applied_kbps = cap;
             }
         }
         let suv = buf.stride_uv();
@@ -1083,43 +1180,39 @@ fn stripe_worker(
             stride_y: buf.width,
             stride_uv: suv,
         };
-        let mut out = Vec::with_capacity(64 << 10);
-        out.resize(HDR, 0);
         // x264 wants X264_MBINFO_CONSTANT (1) on unchanged macroblocks of this stripe.
-        let mut info = job.mb_dirty.as_ref().map(|d| {
-            let rows = s.h.div_ceil(16);
-            let start = (s.y / 16) * job.mb_cols;
-            d[start..start + rows * job.mb_cols]
-                .iter()
-                .map(|&x| (x == 0) as u8)
-                .collect::<Vec<u8>>()
-        });
-        // Changed macroblocks in this stripe (all of them without a damage map).
-        let stripe_mbs = s.h.div_ceil(16) * job.mb_cols;
-        let changed = info
-            .as_ref()
-            .map_or(stripe_mbs, |m| m.iter().filter(|&&c| c == 0).count());
+        // Invert into the stripe's reusable scratch buffer and count changed MBs in one pass.
+        let stripe_mbs = s.h.div_ceil(16) * mb_cols;
+        let (has_info, changed) = if let Some(d) = mb_dirty {
+            let start = (s.y / 16) * mb_cols;
+            let src = &d[start..start + stripe_mbs];
+            s.mb_info.resize(stripe_mbs, 0);
+            let mut changed = 0usize;
+            for (dst, &x) in s.mb_info.iter_mut().zip(src) {
+                let c = (x == 0) as u8;
+                *dst = c;
+                changed += (c == 0) as usize;
+            }
+            (true, changed)
+        } else {
+            (false, stripe_mbs)
+        };
+        let info = has_info.then_some(s.mb_info.as_mut_slice());
         let te = Instant::now();
-        let r = s.enc.encode(
-            &planes,
-            job.ts,
-            job.force_idr,
-            None,
-            info.as_deref_mut(),
-            &mut out,
-        );
-        if debug {
+        let r = s.enc.encode_packet(&planes, ts, force_idr, None, info, HDR);
+        if self.debug {
             let cpu_now = thread_cpu_us();
+            let len = r.as_ref().map_or(0, |(_, o)| o.len());
             log::info!(
                 "stripe y{} encode {} us wall, thread cpu total {} us, {} bytes",
                 s.y,
                 te.elapsed().as_micros(),
                 cpu_now,
-                out.len()
+                len
             );
         }
         if s.max_threads > 1 {
-            if let Some(t) = gov.want(
+            if let Some(t) = self.gov.want(
                 te.elapsed().as_secs_f64() * 1000.0,
                 changed as f64,
                 s.max_threads,
@@ -1130,46 +1223,148 @@ fn stripe_worker(
                 }) {
                     Ok(e) => {
                         log::info!(
-                            "stripe {i}: encoder now {t} thread(s) (encode {:.1} ms)",
-                            gov.ewma_ms
+                            "stripe {}: encoder now {t} thread(s) (encode {:.1} ms)",
+                            self.idx,
+                            self.gov.ewma_ms
                         );
                         // A fresh encoder opens with an IDR on its next frame, and
                         // its rate control starts over.
                         s.enc = e;
-                        motion = MotionQuality::default();
+                        self.motion = MotionQuality::default();
                         s.applied_kbps = 0;
-                        gov.threads = t;
-                        gov.heavy = 0;
-                        gov.light_since = None;
+                        self.gov.threads = t;
+                        self.gov.heavy = 0;
+                        self.gov.light_since = None;
                     }
                     Err(e) => log::error!("encoder reopen failed: {e}"),
                 }
             }
         }
-        let res = match r {
-            Ok(e) => {
+        match r {
+            Ok((e, out)) => {
+                let payload_bytes = out.len().saturating_sub(HDR);
                 let size = is_motion.then(|| MotionSize {
-                    bits: (out.len() - HDR) * 8,
+                    bits: payload_bytes * 8,
                     changed,
                     mbs: stripe_mbs,
-                    crf: job.crf,
+                    crf: want_crf,
                 });
-                motion.note(&e, crf, size);
+                self.motion.note(&e, crf, size);
                 (out.len() > HDR).then_some((e.keyframe, out))
             }
             Err(e) => {
                 log::error!("{e}");
                 None
             }
-        };
-        if done.send((i, res)).is_err() {
+        }
+    }
+}
+
+fn stripe_worker(
+    mut runner: StripeRunner,
+    rx: mpsc::Receiver<StripeJob>,
+    done: mpsc::Sender<StripeResult>,
+) {
+    while let Ok(job) = rx.recv() {
+        let buf = unsafe { &*job.buf.0 };
+        let res = runner.encode(
+            buf,
+            job.ts,
+            job.force_idr,
+            job.paintover,
+            job.crf,
+            job.cap,
+            job.mb_dirty.as_deref().map(Vec::as_slice),
+            job.mb_cols,
+        );
+        if done.send((runner.idx, res)).is_err() {
             return;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_header(
+    out: &mut [u8],
+    key: bool,
+    paintover: bool,
+    frame_id: u32,
+    pipe: u32,
+    stripe_idx: usize,
+    stripe_count: usize,
+    nparts: u8,
+    y: usize,
+) {
+    // type, flags, frame id, pipe, stripe, stripe count, parts in frame, reserved, y
+    out[0] = 0x01;
+    out[1] = (key as u8) | if paintover { 2 } else { 0 };
+    out[2..6].copy_from_slice(&frame_id.to_be_bytes());
+    out[6..10].copy_from_slice(&pipe.to_be_bytes());
+    out[10] = stripe_idx as u8;
+    out[11] = stripe_count as u8;
+    out[12] = nparts;
+    out[13] = 0;
+    out[14..16].copy_from_slice(&(y as u16).to_be_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn broadcast_frame(
+    hub: &Hub,
+    msgs: &[Bytes],
+    frame_id: u32,
+    all_key: bool,
+    total: usize,
+    enc_us: u64,
+    captured_at: Instant,
+    marker_ms: i64,
+) {
+    hub.stats.encode_us.fetch_add(enc_us, Ordering::Relaxed);
+    hub.stats.encoded.fetch_add(1, Ordering::Relaxed);
+    hub.stats.bytes.fetch_add(total as u64, Ordering::Relaxed);
+    if all_key {
+        hub.stats.keyframes.fetch_add(1, Ordering::Relaxed);
+    }
+    let now = Instant::now();
+    for c in hub.video_clients() {
+        if !c.started.load(Ordering::Relaxed) {
+            if !all_key {
+                continue;
+            }
+            c.started.store(true, Ordering::Relaxed);
+            c.inflight.lock().clear();
+        }
+        {
+            let mut q = c.inflight.lock();
+            if q.len() > 600 {
+                log::warn!("client {} hopelessly behind; dropping", c.id);
+                drop(q);
+                c.send(Out::Text("{\"t\":\"close\"}".into()));
+                continue;
+            }
+            q.push_back(Inflight {
+                id: frame_id,
+                sent: now,
+                bytes: total,
+            });
+        }
+        for m in msgs {
+            c.send(Out::Bin(m.clone()));
+        }
+    }
+    hub.stats
+        .send_lat_us
+        .fetch_add(captured_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if marker_ms >= 0 {
+        log::info!(
+            "marker sent age {} ms (encode {} us)",
+            marker_age(marker_ms),
+            enc_us
+        );
+    }
+}
+
 fn encode_loop(
-    stripes_in: Vec<Stripe>,
+    mut stripes_in: Vec<Stripe>,
     rx: mpsc::Receiver<Job>,
     ret: mpsc::Sender<(usize, Box<I420>)>,
     hub: Arc<Hub>,
@@ -1180,6 +1375,84 @@ fn encode_loop(
     let mut frame_id: u32 = 0;
     let n = stripes_in.len();
     let debug_stripes = std::env::var("VOXL_DEBUG_STRIPES").is_ok();
+
+    // Common case (default --stripes=1): encode directly on this thread with no extra
+    // worker thread or channel round-trip.
+    if n == 1 {
+        let mut runner = StripeRunner::new(0, stripes_in.pop().unwrap(), debug_stripes);
+        let (sy, sh) = (runner.stripe.y, runner.stripe.h);
+        let mut touched = false;
+        while let Ok(job) = rx.recv() {
+            let t0 = Instant::now();
+            let on = job.force_idr
+                || (job.paintover && touched)
+                || job
+                    .band
+                    .is_some_and(|b| (b.y0 as usize) < sy + sh && (b.y1 as usize) > sy);
+            if !on {
+                let _ = ret.send((job.idx, job.buf));
+                continue;
+            }
+            let target = hub.target_kbps.load(Ordering::Relaxed);
+            let want_crf = if job.paintover { po_crf } else { crf };
+            let share = (target as u64 * 2).max(target as u64 + 1) as u32;
+            let cap = if job.paintover {
+                share.saturating_mul(2)
+            } else {
+                share
+            };
+            let ts = job.captured_at.duration_since(epoch).as_millis() as i64;
+            let mb_cols = job.buf.width.div_ceil(16);
+            let res = runner.encode(
+                &job.buf,
+                ts,
+                job.force_idr,
+                job.paintover,
+                want_crf,
+                cap,
+                job.mb_dirty.as_deref().map(Vec::as_slice),
+                mb_cols,
+            );
+            let _ = ret.send((job.idx, job.buf));
+            if job.paintover_final {
+                touched = false;
+            }
+            if job
+                .band
+                .is_some_and(|b| (b.y0 as usize) < sy + sh && (b.y1 as usize) > sy)
+            {
+                touched = true;
+            }
+            let Some((key, mut out)) = res else {
+                continue;
+            };
+            let enc_us = t0.elapsed().as_micros() as u64;
+            let total = out.len();
+            frame_id = frame_id.wrapping_add(1);
+            let pipe = if job.marker_ms >= 0 {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u32
+            } else {
+                (job.captured_at.elapsed().as_micros() / 100).min(u32::MAX as u128) as u32
+            };
+            write_header(&mut out, key, job.paintover, frame_id, pipe, 0, 1, 1, sy);
+            let msg = [Bytes::from(out)];
+            broadcast_frame(
+                &hub,
+                &msg,
+                frame_id,
+                key,
+                total,
+                enc_us,
+                job.captured_at,
+                job.marker_ms,
+            );
+        }
+        return;
+    }
+
     // Geometry and paint-over bookkeeping stay here; encoders move to their workers.
     let mut stripes: Vec<(usize, usize, bool)> =
         stripes_in.iter().map(|s| (s.y, s.h, false)).collect();
@@ -1190,26 +1463,31 @@ fn encode_loop(
         .map(|(i, s)| {
             let (tx, rx) = mpsc::channel();
             let done = done_tx.clone();
+            let runner = StripeRunner::new(i, s, debug_stripes);
             let h = std::thread::Builder::new()
                 .name(format!("enc-{i}"))
-                .spawn(move || stripe_worker(i, s, rx, done, debug_stripes))
+                .spawn(move || stripe_worker(runner, rx, done))
                 .unwrap();
             (tx, h)
         })
         .collect();
+    let mut selected = vec![false; n];
+    let mut results: Vec<Option<(bool, Vec<u8>)>> = Vec::with_capacity(n);
+    let mut parts: Vec<(usize, bool, Vec<u8>)> = Vec::with_capacity(n);
+    let mut msgs: Vec<Bytes> = Vec::with_capacity(n);
     while let Ok(job) = rx.recv() {
         let t0 = Instant::now();
-        let selected: Vec<bool> = stripes
-            .iter()
-            .map(|&(y, h, touched)| {
-                job.force_idr
-                    || (job.paintover && touched)
-                    || job
-                        .band
-                        .is_some_and(|b| (b.y0 as usize) < y + h && (b.y1 as usize) > y)
-            })
-            .collect();
-        if !selected.iter().any(|&x| x) {
+        let mut any = false;
+        for (sel, &(y, h, touched)) in selected.iter_mut().zip(&stripes) {
+            let on = job.force_idr
+                || (job.paintover && touched)
+                || job
+                    .band
+                    .is_some_and(|b| (b.y0 as usize) < y + h && (b.y1 as usize) > y);
+            *sel = on;
+            any |= on;
+        }
+        if !any {
             let _ = ret.send((job.idx, job.buf));
             continue;
         }
@@ -1242,7 +1520,8 @@ fn encode_loop(
                 pending += 1;
             }
         }
-        let mut results: Vec<Option<(bool, Vec<u8>)>> = (0..n).map(|_| None).collect();
+        results.clear();
+        results.resize_with(n, || None);
         for _ in 0..pending {
             if let Ok((i, r)) = done_rx.recv() {
                 results[i] = r;
@@ -1260,23 +1539,18 @@ fn encode_loop(
                 *touched = true;
             }
         }
-        let parts: Vec<(usize, bool, Vec<u8>)> = results
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.map(|(k, o)| (i, k, o)))
-            .collect();
+        parts.clear();
+        for (i, r) in results.iter_mut().enumerate() {
+            if let Some((k, o)) = r.take() {
+                parts.push((i, k, o));
+            }
+        }
         if parts.is_empty() {
             continue;
         }
         let enc_us = t0.elapsed().as_micros() as u64;
         let all_key = parts.len() == n && parts.iter().all(|p| p.1);
         let total: usize = parts.iter().map(|p| p.2.len()).sum();
-        hub.stats.encode_us.fetch_add(enc_us, Ordering::Relaxed);
-        hub.stats.encoded.fetch_add(1, Ordering::Relaxed);
-        hub.stats.bytes.fetch_add(total as u64, Ordering::Relaxed);
-        if all_key {
-            hub.stats.keyframes.fetch_add(1, Ordering::Relaxed);
-        }
         frame_id = frame_id.wrapping_add(1);
         // Server-side pipeline latency (capture -> sent) in 1/10 ms, for client stats.
         let mut pipe = (job.captured_at.elapsed().as_micros() / 100).min(u32::MAX as u128) as u32;
@@ -1288,60 +1562,31 @@ fn encode_loop(
                 .as_millis() as u32;
         }
         let nparts = parts.len() as u8;
-        let msgs: Vec<Bytes> = parts
-            .into_iter()
-            .map(|(i, key, mut out)| {
-                // type, flags, frame id, pipe, stripe, stripe count, parts in frame, reserved, y
-                out[0] = 0x01;
-                out[1] = (key as u8) | if job.paintover { 2 } else { 0 };
-                out[2..6].copy_from_slice(&frame_id.to_be_bytes());
-                out[6..10].copy_from_slice(&pipe.to_be_bytes());
-                out[10] = i as u8;
-                out[11] = n as u8;
-                out[12] = nparts;
-                out[13] = 0;
-                out[14..16].copy_from_slice(&(stripes[i].0 as u16).to_be_bytes());
-                Bytes::from(out)
-            })
-            .collect();
-        let now = Instant::now();
-        for c in hub.video_clients() {
-            if !c.started.load(Ordering::Relaxed) {
-                if !all_key {
-                    continue;
-                }
-                c.started.store(true, Ordering::Relaxed);
-                c.inflight.lock().clear();
-            }
-            {
-                let mut q = c.inflight.lock();
-                if q.len() > 600 {
-                    log::warn!("client {} hopelessly behind; dropping", c.id);
-                    drop(q);
-                    c.send(Out::Text("{\"t\":\"close\"}".into()));
-                    continue;
-                }
-                q.push_back(Inflight {
-                    id: frame_id,
-                    sent: now,
-                    bytes: total,
-                });
-            }
-            for m in &msgs {
-                c.send(Out::Bin(m.clone()));
-            }
-        }
-        hub.stats.send_lat_us.fetch_add(
-            job.captured_at.elapsed().as_micros() as u64,
-            Ordering::Relaxed,
-        );
-        if job.marker_ms >= 0 {
-            log::info!(
-                "marker sent age {} ms (encode {} us)",
-                marker_age(job.marker_ms),
-                enc_us
+        msgs.clear();
+        for (i, key, mut out) in parts.drain(..) {
+            write_header(
+                &mut out,
+                key,
+                job.paintover,
+                frame_id,
+                pipe,
+                i,
+                n,
+                nparts,
+                stripes[i].0,
             );
+            msgs.push(Bytes::from(out));
         }
+        broadcast_frame(
+            &hub,
+            &msgs,
+            frame_id,
+            all_key,
+            total,
+            enc_us,
+            job.captured_at,
+            job.marker_ms,
+        );
     }
 }
 

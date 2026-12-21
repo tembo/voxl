@@ -309,7 +309,14 @@ impl Capturer {
     }
 
     /// Convert rows [y0, y1) of the current frame into `dst`.
-    pub fn convert(&self, dst: &mut crate::convert::I420, y0: usize, y1: usize, threads: usize) {
+    pub fn convert(
+        &self,
+        pool: &mut crate::convert::ConvertPool,
+        dst: &mut crate::convert::I420,
+        y0: usize,
+        y1: usize,
+        dirty: Option<crate::convert::DirtyMap<'_>>,
+    ) {
         let Some(f) = &self.current else {
             return;
         };
@@ -320,7 +327,7 @@ impl Capturer {
             {
                 return;
             }
-            crate::convert::convert_nv12_band(
+            pool.convert_nv12_band(
                 CVPixelBufferGetBaseAddressOfPlane(pb, 0),
                 CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
                 CVPixelBufferGetBaseAddressOfPlane(pb, 1),
@@ -328,7 +335,7 @@ impl Capturer {
                 dst,
                 y0,
                 y1.min(self.height as usize),
-                threads,
+                dirty,
             );
         }
     }

@@ -188,29 +188,46 @@ impl Wake {
 
 /// Blocks until one of `w` is ready or `timeout_ms` passes (negative: no timeout).
 pub fn wait_any(w: &[Waitable], timeout_ms: i32) {
+    if w.is_empty() {
+        return;
+    }
     #[cfg(unix)]
     {
         use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-        let mut p: Vec<PollFd> = w
-            .iter()
-            .map(|&fd| PollFd::new(fd, PollFlags::POLLIN))
-            .collect();
-        let _ = poll(
-            &mut p,
-            PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::NONE),
-        );
+        let timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::NONE);
+        if w.len() <= 4 {
+            let mut p: [PollFd; 4] =
+                std::array::from_fn(|i| PollFd::new(w[i.min(w.len() - 1)], PollFlags::POLLIN));
+            let _ = poll(&mut p[..w.len()], timeout);
+        } else {
+            let mut p: Vec<PollFd> = w
+                .iter()
+                .map(|&fd| PollFd::new(fd, PollFlags::POLLIN))
+                .collect();
+            let _ = poll(&mut p, timeout);
+        }
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
-        let hs: Vec<HANDLE> = w.iter().map(|h| HANDLE(h.as_raw_handle())).collect();
         let ms = if timeout_ms < 0 {
             windows::Win32::System::Threading::INFINITE
         } else {
             timeout_ms as u32
         };
-        unsafe { windows::Win32::System::Threading::WaitForMultipleObjects(&hs, false, ms) };
+        if w.len() <= 4 {
+            let mut hs = [HANDLE(w[0].as_raw_handle()); 4];
+            for (slot, h) in hs[1..w.len()].iter_mut().zip(&w[1..]) {
+                *slot = HANDLE(h.as_raw_handle());
+            }
+            unsafe {
+                windows::Win32::System::Threading::WaitForMultipleObjects(&hs[..w.len()], false, ms)
+            };
+        } else {
+            let hs: Vec<HANDLE> = w.iter().map(|h| HANDLE(h.as_raw_handle())).collect();
+            unsafe { windows::Win32::System::Threading::WaitForMultipleObjects(&hs, false, ms) };
+        }
     }
 }
 
@@ -253,6 +270,8 @@ pub struct Hub {
     pub cursor: Mutex<Option<Bytes>>,
     /// Wakes the capture thread (acks, joins, keyframe requests).
     pub waker: Wake,
+    /// True while the capture thread is blocked waiting on client acks.
+    pub flow_blocked: AtomicBool,
     pub input: Mutex<Option<std::sync::mpsc::Sender<crate::input::InputEvent>>>,
     pub last_clipboard: Mutex<Option<String>>,
     /// Desktop size a client asked for (dynamic resolution), applied by the video thread.
@@ -283,6 +302,7 @@ impl Hub {
             stripes: Mutex::new(Vec::new()),
             cursor: Mutex::new(None),
             waker: Wake::new().expect("wake"),
+            flow_blocked: AtomicBool::new(false),
             input: Mutex::new(None),
             last_clipboard: Mutex::new(None),
             resize_req: Mutex::new(None),
