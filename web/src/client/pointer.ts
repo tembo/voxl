@@ -29,7 +29,7 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 	let trackpad = false;
 
 	function toDesk(p: { clientX: number; clientY: number }): [number, number] {
-		const r = surface.getBoundingClientRect();
+		const r = zoom.rect();
 		const x = Math.round(((p.clientX - r.left) * app.desk.w) / r.width);
 		const y = Math.round(((p.clientY - r.top) * app.desk.h) / r.height);
 		return [
@@ -68,7 +68,7 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 		if (!app.desk.w) return;
 		const from = pos ?? { x: app.desk.w / 2, y: app.desk.h / 2 };
 		const at = moveDesk(from.x + dx, from.y + dy, force);
-		const r = surface.getBoundingClientRect();
+		const r = zoom.rect();
 		const cx = r.left + (at.x * r.width) / app.desk.w,
 			cy = r.top + (at.y * r.height) / app.desk.h;
 		const px = inside(cx, window.innerWidth),
@@ -95,7 +95,7 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 		});
 	}
 	/** Desktop pixels per on-screen pixel. */
-	const deskPerPx = () => app.desk.w / surface.getBoundingClientRect().width;
+	const deskPerPx = () => app.desk.w / zoom.rect().width;
 
 	const touch = createTouch(app, {
 		moveTo: (x, y) => move({ clientX: x, clientY: y }, true),
@@ -118,6 +118,7 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 			return;
 		}
 		app.kbd.focus({ preventScroll: true });
+		zoom.invalidate();
 		move(e);
 		try {
 			surface.setPointerCapture(e.pointerId);
