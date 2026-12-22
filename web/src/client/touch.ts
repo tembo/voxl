@@ -1,6 +1,7 @@
-// Touch: tap = click, drag = left-drag, long press = right click, pinch = zoom the
-// view in or out, two fingers = scroll. The content follows the fingers: two fingers
-// move a zoomed-in view, and scroll the desktop once the view reaches its edge.
+// Touch works like a phone's own browser: tap = click, swipe = scroll, long press =
+// right click, long press then move = left-drag (select text, drag things), pinch =
+// zoom the view in or out. The content follows the fingers: one or two fingers move
+// a zoomed-in view, and scroll the desktop once the view reaches its edge.
 //
 // Trackpad mode (the toolbar's trackpad button) makes the screen work like a laptop's
 // trackpad instead: one finger moves the cursor from where it is, farther the faster
@@ -24,6 +25,12 @@ const TWO_TAP_MS = 300;
  * MAX_GAIN times: slow moves are precise, fast ones cross the screen. */
 const ACCEL = 0.8;
 const MAX_GAIN = 3;
+/** Fling: a swipe keeps scrolling after the finger lifts, slowing by this factor per ms
+ * (a phone's own deceleration), until it drops below MIN_FLING CSS px per ms. A finger
+ * held still for FLING_WINDOW ms before lifting doesn't fling. */
+const FRICTION = 0.998;
+const MIN_FLING = 0.02;
+const FLING_WINDOW = 100;
 
 interface Hooks {
 	/** Move the remote pointer to a client (CSS pixel) position. */
@@ -42,9 +49,11 @@ export function createTouch(app: App, hooks: Hooks) {
 	const pts = new Map<number, { x: number; y: number }>();
 	let trackpad = false;
 	/** 'two': two fingers down, not yet moved enough to tell a scroll from a pinch.
-	 * 'move': trackpad mode, one finger moving the cursor. */
+	 * 'move': trackpad mode, one finger moving the cursor.
+	 * 'hold': held still past a long press; a move drags, lifting right clicks. */
 	let mode:
 		| 'pending'
+		| 'hold'
 		| 'drag'
 		| 'move'
 		| 'two'
@@ -58,6 +67,38 @@ export function createTouch(app: App, hooks: Hooks) {
 	let startMid: [number, number] = [0, 0];
 	let startSpread = 0;
 	let lastTap = { x: 0, y: 0, t: -Infinity };
+	/** Scroll velocity in CSS px per ms, and when it was last measured. */
+	let vel: [number, number] = [0, 0];
+	let velT = 0;
+	let fling = 0;
+	/** Scroll by (dx, dy) CSS px: move a zoomed-in view first, then the desktop. */
+	function scrollBy(dx: number, dy: number) {
+		const k = hooks.deskPerPx();
+		const [rx, ry] = hooks.zoom.pan(dx, dy);
+		hooks.queueScroll(-rx * k, -ry * k);
+	}
+	function startFling() {
+		let [vx, vy] = vel;
+		let t = performance.now();
+		const step = (now: number) => {
+			const dt = now - t;
+			t = now;
+			const f = Math.pow(FRICTION, dt);
+			vx *= f;
+			vy *= f;
+			if (Math.hypot(vx, vy) < MIN_FLING) {
+				fling = 0;
+				return;
+			}
+			scrollBy(vx * dt, vy * dt);
+			fling = requestAnimationFrame(step);
+		};
+		fling = requestAnimationFrame(step);
+	}
+	function stopFling() {
+		cancelAnimationFrame(fling);
+		fling = 0;
+	}
 	/** Trackpad mode: where the finger was, and when, at the last cursor move. */
 	let last = { x: 0, y: 0, t: 0 };
 	/** When the second finger landed. */
@@ -99,6 +140,7 @@ export function createTouch(app: App, hooks: Hooks) {
 	}
 
 	function down(e: PointerEvent) {
+		stopFling();
 		try {
 			app.surface.setPointerCapture(e.pointerId);
 		} catch {}
@@ -114,11 +156,7 @@ export function createTouch(app: App, hooks: Hooks) {
 					hooks.point();
 					send(cmd.button(1, true));
 					mode = 'drag';
-				} else {
-					hooks.moveTo(start.x, start.y);
-					click(3);
-					mode = 'done';
-				}
+				} else mode = 'hold';
 				navigator.vibrate?.(10);
 			}, LONG_PRESS);
 		} else {
@@ -140,14 +178,22 @@ export function createTouch(app: App, hooks: Hooks) {
 			clearTimeout(timer);
 			if (trackpad) mode = 'move';
 			else {
-				mode = 'drag';
+				mode = 'scroll';
+				// Wheel events go to what's under the pointer, so scroll what's under the finger.
 				hooks.moveTo(start.x, start.y);
-				send(cmd.button(1, true));
+				lastMid = [start.x, start.y];
+				vel = [0, 0];
+				velT = e.timeStamp;
 			}
+		}
+		if (mode === 'hold' && Math.hypot(p.x - start.x, p.y - start.y) > SLOP) {
+			mode = 'drag';
+			hooks.moveTo(start.x, start.y);
+			send(cmd.button(1, true));
 		}
 		if (mode === 'move' || (mode === 'drag' && trackpad)) glide(p, e.timeStamp);
 		else if (mode === 'drag') hooks.moveTo(p.x, p.y);
-		if (pts.size < 2) return;
+		if (pts.size < 2 && mode !== 'scroll') return;
 		if (mode === 'two') {
 			// A pinch changes the fingers' gap faster than it moves their centroid
 			// (twice as fast with one finger still); a scroll moves them together.
@@ -157,14 +203,22 @@ export function createTouch(app: App, hooks: Hooks) {
 			if (gap > SLOP && gap > moved) {
 				mode = 'pinch';
 				rebase();
-			} else if (moved > SLOP) mode = 'scroll';
+			} else if (moved > SLOP) {
+				mode = 'scroll';
+				if (!trackpad) hooks.moveTo(...startMid);
+			}
 		}
 		if (mode === 'pinch') hooks.zoom.pinch(...mid(), spread());
 		else if (mode === 'scroll') {
-			const m = mid(),
-				k = hooks.deskPerPx();
-			const [rx, ry] = hooks.zoom.pan(m[0] - lastMid[0], m[1] - lastMid[1]);
-			hooks.queueScroll(-rx * k, -ry * k);
+			const m = mid();
+			const dx = m[0] - lastMid[0],
+				dy = m[1] - lastMid[1],
+				dt = e.timeStamp - velT;
+			if (dt > 0) {
+				vel = [0.8 * (dx / dt) + 0.2 * vel[0], 0.8 * (dy / dt) + 0.2 * vel[1]];
+				velT = e.timeStamp;
+			}
+			scrollBy(dx, dy);
 			lastMid = m;
 		}
 	}
@@ -178,17 +232,21 @@ export function createTouch(app: App, hooks: Hooks) {
 				click(1);
 			} else {
 				const now = performance.now();
-				const at =
+				const double =
 					now - lastTap.t < MULTI_TAP_MS &&
-					Math.hypot(start.x - lastTap.x, start.y - lastTap.y) < MULTI_TAP_PX
-						? lastTap
-						: start;
+					Math.hypot(start.x - lastTap.x, start.y - lastTap.y) < MULTI_TAP_PX;
+				const at = double ? lastTap : start;
 				lastTap = { x: at.x, y: at.y, t: now };
 				hooks.moveTo(at.x, at.y);
 				click(1);
 			}
 			mode = 'done';
+		} else if (mode === 'hold') {
+			hooks.moveTo(start.x, start.y);
+			click(3);
+			mode = 'done';
 		} else if (mode === 'drag') {
+			if (!trackpad) hooks.moveTo(e.clientX, e.clientY);
 			send(cmd.button(1, false));
 			mode = 'done';
 		} else if (mode === 'move') mode = 'done';
@@ -202,6 +260,12 @@ export function createTouch(app: App, hooks: Hooks) {
 			click(3);
 			mode = 'done';
 		} else if (mode === 'two' || mode === 'scroll' || mode === 'pinch') {
+			if (
+				mode === 'scroll' &&
+				pts.size === 0 &&
+				e.timeStamp - velT < FLING_WINDOW
+			)
+				startFling();
 			if (pts.size < 2) mode = 'done';
 			else rebase();
 		}

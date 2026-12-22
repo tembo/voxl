@@ -396,9 +396,9 @@ localhost:
 | Safari 16.4+ and any browser on iPhone or iPad (sound needs Safari 26) | Yes   |
 | Firefox for Android                                                    | No    |
 
-Phones and tablets get touch input (tap to click, drag, long press to right click, pinch
-to zoom, two fingers to move around a zoomed-in view and scroll) and an on-screen
-keyboard.
+Phones and tablets get touch input (tap to click, swipe to scroll, long press to right
+click, long press then move to drag or select, pinch to zoom) and an on-screen keyboard.
+
 The toolbar's trackpad button switches to trackpad mode, which works like a laptop's
 trackpad: one finger moves a cursor from where it is (farther the faster it moves), a
 tap clicks and a two-finger tap right clicks where the cursor is, and press and hold,
