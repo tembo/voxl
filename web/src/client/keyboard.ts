@@ -280,7 +280,7 @@ export function setupKeyboard(
 	window.addEventListener('blur', releaseAll);
 	// A finger on the desktop must not raise the on-screen keyboard: only the toolbar's
 	// keyboard button does (it sets kbd.dataset.soft). Mice and pens still focus it.
-	let lastTouch = false;
+	let lastTouch = matchMedia('(pointer: coarse)').matches;
 	surface.addEventListener(
 		'pointerdown',
 		(e) => {
@@ -292,7 +292,9 @@ export function setupKeyboard(
 		if (lastTouch && !kbd.dataset.soft) return;
 		kbd.focus({ preventScroll: true });
 	});
-	if (!app.inIframe) kbd.focus({ preventScroll: true });
+	// Safari on iPhone would show its keyboard for kbd, so touch devices start on the
+	// surface, which takes hardware keys too.
+	if (!app.inIframe) (lastTouch ? surface : kbd).focus({ preventScroll: true });
 
 	return { releaseAll };
 }
