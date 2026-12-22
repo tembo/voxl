@@ -3,6 +3,7 @@
 import { Bin, cmd } from '../protocol';
 import type { App } from './app';
 import type { Clipboard } from './clipboard';
+import { textEdit } from './text-edit';
 
 const NAMED: Record<string, number> = {
 	Backspace: 0xff08,
@@ -29,6 +30,11 @@ const NAMED: Record<string, number> = {
 	' ': 0x20,
 };
 for (let i = 1; i <= 24; i++) NAMED['F' + i] = 0xffbd + i;
+/** Stands for the remote text before the caret, so Backspace always has something to
+ * delete and reports an edit. */
+const SENTINEL = ' ';
+/** Longest text to keep for the on-screen keyboard to correct. */
+const MAX_TEXT = 1000;
 const XK_BACKSPACE = 0xff08,
 	XK_RETURN = 0xff0d,
 	XK_DELETE = 0xffff;
@@ -163,6 +169,8 @@ export function setupKeyboard(
 		onInteract();
 		const ks = keysymOf(e);
 		if (!ks) return;
+		// The key goes straight to the desktop, so the kept text no longer matches it.
+		if (kbd.dataset.soft) resetText();
 		const accel = isMac ? e.metaKey : e.ctrlKey;
 		// macOS sends no keyup for a key released while Command is held, so the desktop
 		// would see it held until Command goes up and auto-repeat it (Command+V held for
@@ -259,11 +267,33 @@ export function setupKeyboard(
 		for (const ch of text)
 			tap(ch === '\n' ? XK_RETURN : charKeysym(ch.codePointAt(0)!));
 	}
+	// On-screen keyboards rewrite text they already typed: a composing word on each key,
+	// a whole word when a suggestion is tapped. They work out the edit from what they
+	// believe the field holds, so kbd keeps the text and only its changes are sent.
+	let sent = '';
+	function resetText() {
+		kbd.value = sent = kbd.dataset.soft ? SENTINEL : '';
+	}
+	function sendEdit() {
+		const { backspaces, text } = textEdit(sent, kbd.value);
+		sent = kbd.value;
+		for (let i = 0; i < backspaces; i++) tap(XK_BACKSPACE);
+		typeText(text);
+		if (
+			text.includes('\n') ||
+			!sent.startsWith(SENTINEL) ||
+			sent.length > MAX_TEXT
+		)
+			resetText();
+	}
+	kbd.addEventListener('focus', resetText);
 	kbd.addEventListener('compositionend', (e) => {
+		if (kbd.dataset.soft) return sendEdit();
 		if (e.data) typeText(e.data);
-		kbd.value = '';
+		resetText();
 	});
 	kbd.addEventListener('input', (e) => {
+		if (kbd.dataset.soft) return sendEdit();
 		const ie = e as InputEvent;
 		if (ie.isComposing) return;
 		// On-screen keyboards often deliver text and edits only as input events.
@@ -275,7 +305,7 @@ export function setupKeyboard(
 			ie.inputType === 'insertParagraph'
 		)
 			tap(XK_RETURN);
-		kbd.value = '';
+		resetText();
 	});
 	window.addEventListener('blur', releaseAll);
 	// A finger on the desktop must not raise the on-screen keyboard: only the toolbar's
@@ -285,6 +315,8 @@ export function setupKeyboard(
 		'pointerdown',
 		(e) => {
 			lastTouch = e.pointerType === 'touch';
+			// A tap can move the remote caret away from the kept text.
+			if (kbd.dataset.soft) resetText();
 		},
 		{ capture: true }
 	);
