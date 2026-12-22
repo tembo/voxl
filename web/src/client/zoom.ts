@@ -2,6 +2,7 @@
 // unchanged). The view is a CSS transform on the surface, so pointer input, which
 // maps client positions through the surface's on-screen box, follows it.
 import type { App } from './app';
+import { el } from './app';
 
 /** Zoom in until one desktop pixel covers this many CSS pixels. */
 const MAX_CSS_PX_PER_DESK_PX = 4;
@@ -17,6 +18,8 @@ function place(t: number, at: number, size: number, view: number) {
 
 export function createZoom(app: App) {
 	const { surface } = app;
+	const reset = el('reset-zoom');
+	reset.addEventListener('click', () => set(1, 0, 0));
 	let z = 1,
 		tx = 0,
 		ty = 0;
@@ -38,6 +41,7 @@ export function createZoom(app: App) {
 
 	function set(nz: number, ntx: number, nty: number) {
 		z = limit(nz);
+		reset.hidden = z === 1;
 		// Trackpad mode's cursor scales back by this to keep its size (index.html).
 		surface.style.setProperty('--zoom', String(z));
 		if (z === 1) {
@@ -67,6 +71,8 @@ export function createZoom(app: App) {
 		/** Move a zoomed-in view by (dx, dy); returns what it couldn't move (at an edge). */
 		pan(dx: number, dy: number): [number, number] {
 			if (z === 1) return [dx, dy];
+			// The keyboard may have moved the surface since the pinch.
+			measure();
 			const ox = tx,
 				oy = ty;
 			set(z, tx + dx, ty + dy);

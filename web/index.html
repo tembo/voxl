@@ -77,6 +77,15 @@
 				justify-content: center;
 				-webkit-font-smoothing: antialiased;
 			}
+			/* A long press selects on the remote desktop, not in Safari's viewer. */
+			#surface,
+			#pad,
+			#tools,
+			#touch-keys {
+				user-select: none;
+				-webkit-user-select: none;
+				-webkit-touch-callout: none;
+			}
 			#surface {
 				position: relative;
 				outline: none;
@@ -130,7 +139,12 @@
 				bottom: 0;
 				width: 1px;
 				height: 1px;
-				opacity: 0.01;
+				/* Invisible without opacity: Safari doesn't scroll to a see-through element. */
+				color: transparent;
+				caret-color: transparent;
+				background: transparent;
+				outline: none;
+				overflow: hidden;
 				border: 0;
 				padding: 0;
 				resize: none;
@@ -174,6 +188,62 @@
 					0 8px 10px -6px rgba(0, 0, 0, 0.1);
 				backdrop-filter: blur(30px);
 				-webkit-backdrop-filter: blur(30px);
+			}
+			#tools[hidden],
+			#copy-btn[hidden] {
+				display: none;
+			}
+			#touch-keys:not([hidden]) {
+				position: fixed;
+				left: 0;
+				right: 0;
+				z-index: 4;
+				display: flex;
+				gap: 3px;
+				padding: 2px;
+				background: var(--surface-raised);
+				touch-action: manipulation;
+			}
+			#touch-keys button,
+			#reset-zoom,
+			#copy-btn {
+				font: 14px var(--font);
+				color: var(--text-strong);
+				background: var(--surface-secondary);
+				border: 0;
+				border-radius: 6px;
+				padding: 0 2px;
+				min-width: 0;
+				flex: 1;
+				height: 38px;
+			}
+			#reset-zoom,
+			#copy-btn {
+				padding: 0 10px;
+			}
+			/* Safari on iPhone takes taps up to 17px above its address bar and closes the
+			   keyboard. Keep the keys clear of them. Only iOS supports touch-callout. */
+			@supports (-webkit-touch-callout: none) {
+				@media (max-width: 599px) {
+					#touch-keys:not([hidden]) {
+						padding-bottom: 20px;
+					}
+				}
+			}
+			/* A phone on its side: leave room for the field beside the keys. */
+			@media (min-width: 600px) {
+				#touch-keys:not([hidden]) {
+					right: auto;
+					border-radius: 8px;
+				}
+				#touch-keys button {
+					flex: none;
+					width: 38px;
+				}
+			}
+			#touch-keys button:active,
+			#ctrl-btn[aria-pressed='true'] {
+				background: var(--accent);
 			}
 			#tools.show,
 			#tools.menu-open {
@@ -813,7 +883,30 @@
 			spellcheck="false"
 			tabindex="-1"
 			aria-hidden="true"></textarea>
+		<div id="touch-keys" role="group" aria-label="Keyboard shortcuts" hidden>
+			<button type="button" data-key="Escape">Esc</button>
+			<button type="button" data-key="Tab">Tab</button>
+			<button
+				type="button"
+				data-key="Control"
+				id="ctrl-btn"
+				aria-pressed="false">
+				Ctrl
+			</button>
+			<button type="button" data-key="ArrowLeft" aria-label="Left">←</button>
+			<button type="button" data-key="ArrowUp" aria-label="Up">↑</button>
+			<button type="button" data-key="ArrowDown" aria-label="Down">↓</button>
+			<button type="button" data-key="ArrowRight" aria-label="Right">→</button>
+			<button type="button" data-key="Copy">Copy</button>
+			<button type="button" data-key="Hide" aria-label="Hide keyboard">
+				⌄
+			</button>
+		</div>
 		<div id="tools">
+			<button type="button" id="reset-zoom" aria-label="Reset zoom" hidden>
+				Reset
+			</button>
+			<button type="button" id="copy-btn" hidden>Copy</button>
 			<div id="display-picker" hidden>
 				<button
 					id="display-btn"

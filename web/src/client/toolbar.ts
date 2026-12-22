@@ -15,7 +15,6 @@ export function setupToolbar(
 	onTrackpad: (on: boolean) => void
 ) {
 	const { tools, kbd } = app;
-	const kbBtn = el<HTMLButtonElement>('kb-btn');
 	const tpBtn = el<HTMLButtonElement>('tp-btn');
 	const fsBtn = el<HTMLButtonElement>('fs-btn');
 	const picker = el('display-picker');
@@ -39,8 +38,7 @@ export function setupToolbar(
 		displayBtn.setAttribute('aria-expanded', 'false');
 		tools.classList.remove('menu-open');
 		// Keys go to the desktop again; touch devices skip this to keep the soft keyboard closed.
-		if (toDesktop && !tools.classList.contains('touch'))
-			kbd.focus({ preventScroll: true });
+		if (toDesktop && !app.isTouch) kbd.focus({ preventScroll: true });
 	}
 	function pick(option: HTMLElement) {
 		const id = Number(option.dataset.id);
@@ -121,8 +119,7 @@ export function setupToolbar(
 		if (ms) hideTimer = setTimeout(() => tools.classList.remove('show'), ms);
 	}
 	// Touch devices keep the toolbar visible; mice reveal it near the top edge.
-	const touch = matchMedia('(pointer: coarse)').matches;
-	if (touch) {
+	if (app.isTouch) {
 		tools.classList.add('touch');
 		show(0);
 	} else
@@ -138,16 +135,6 @@ export function setupToolbar(
 	for (const b of tools.querySelectorAll('button, [role="listbox"]'))
 		b.addEventListener('pointerdown', (e) => e.stopPropagation());
 
-	kbBtn.addEventListener('click', () => {
-		if (document.activeElement === kbd && kbd.dataset.soft) {
-			kbd.blur();
-			delete kbd.dataset.soft;
-		} else {
-			kbd.dataset.soft = '1';
-			kbd.focus({ preventScroll: true });
-		}
-	});
-
 	// Trackpad mode: only touch devices show its button, and read-only viewers send
 	// no input to move a cursor with.
 	let trackpad = false;
@@ -155,7 +142,7 @@ export function setupToolbar(
 		trackpad = localStorage.getItem(TRACKPAD_KEY) === '1';
 	} catch {}
 	function applyTrackpad() {
-		const on = trackpad && touch && !app.readOnly;
+		const on = trackpad && app.isTouch && !app.readOnly;
 		tpBtn.classList.toggle('on', on);
 		tpBtn.setAttribute('aria-pressed', String(on));
 		onTrackpad(on);

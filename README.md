@@ -396,8 +396,15 @@ localhost:
 | Safari 16.4+ and any browser on iPhone or iPad (sound needs Safari 26) | Yes   |
 | Firefox for Android                                                    | No    |
 
-Phones and tablets get touch input (tap to click, swipe to scroll, long press to right
-click, long press then move to drag or select, pinch to zoom) and an on-screen keyboard.
+Phones and tablets get touch input: tap to click, swipe to scroll, long press to right
+click, long press then move to drag or select, and pinch to zoom (Reset fits the desktop
+again).
+
+The toolbar's keyboard button opens the on-screen keyboard and keeps the spot you last
+tapped in view. The row above it has Esc, Tab, arrows, Copy and a Ctrl key for the next key;
+its last button hides both. In an iframe, Android's Back hides the keyboard and a second
+Back hides the row. After a drag or a double-tap, the toolbar offers Copy, which depends on
+the browser's clipboard permissions.
 
 The toolbar's trackpad button switches to trackpad mode, which works like a laptop's
 trackpad: one finger moves a cursor from where it is (farther the faster it moves), a

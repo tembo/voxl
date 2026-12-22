@@ -5,6 +5,43 @@ import type { App } from './app';
 export function createClipboard(app: App) {
 	let last: string | null = null;
 	let pending: string | Blob | null = null;
+	let nextCopy: ((text: string) => void) | undefined;
+
+	// Safari requires write() inside the Copy tap, before the remote shortcut
+	// can return any text. Supply the clipboard item when the update arrives.
+	async function prepareCopy() {
+		if (
+			nextCopy ||
+			typeof ClipboardItem === 'undefined' ||
+			!navigator.clipboard?.write
+		)
+			return;
+		let timer: number | undefined;
+		let received: string | undefined;
+		const item = new Promise<Blob>((resolve, reject) => {
+			nextCopy = (text) => {
+				received = text;
+				nextCopy = undefined;
+				resolve(new Blob([text], { type: 'text/plain' }));
+			};
+			timer = window.setTimeout(
+				() => reject(new Error('No clipboard update')),
+				3000
+			);
+		});
+		try {
+			await navigator.clipboard.write([
+				new ClipboardItem({ 'text/plain': item }),
+			]);
+			if (pending === received) pending = null;
+		} catch {
+			// A browser that rejects the promised item can still accept writeText.
+			if (pending === received) flush();
+		} finally {
+			clearTimeout(timer);
+			if (received === undefined) nextCopy = undefined;
+		}
+	}
 
 	function flush() {
 		if (
@@ -32,7 +69,14 @@ export function createClipboard(app: App) {
 
 	return {
 		flush,
+		prepareCopy,
 		onRemoteText(text: string) {
+			if (nextCopy) {
+				last = text;
+				pending = text;
+				nextCopy(text);
+				return;
+			}
 			if (text === last) return;
 			last = text;
 			pending = text;
