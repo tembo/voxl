@@ -335,9 +335,10 @@ export function setupKeyboard(
 		resetText();
 	});
 	kbd.addEventListener('input', (e) => {
-		if (soft) return sendEdit();
 		const ie = e as InputEvent;
+		// Composition may be canceled; don't replace selected remote text until commit.
 		if (ie.isComposing) return;
+		if (soft) return sendEdit();
 		// On-screen keyboards often deliver text and edits only as input events.
 		if (ie.inputType === 'insertText' && ie.data) typeText(ie.data);
 		else if (ie.inputType === 'deleteContentBackward') tap(XK_BACKSPACE);

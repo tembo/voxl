@@ -71,8 +71,13 @@ export function createZoom(app: App) {
 		/** Move a zoomed-in view by (dx, dy); returns what it couldn't move (at an edge). */
 		pan(dx: number, dy: number): [number, number] {
 			if (z === 1) return [dx, dy];
-			// The keyboard may have moved the surface since the pinch.
+			// The keyboard may have moved the untransformed surface since the pinch.
+			// Rebase the translation before applying finger movement, so viewport
+			// movement isn't mistaken for a swipe.
+			const previous = box;
 			measure();
+			tx += previous.x - box.x;
+			ty += previous.y - box.y;
 			const ox = tx,
 				oy = ty;
 			set(z, tx + dx, ty + dy);
