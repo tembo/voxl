@@ -33,6 +33,9 @@ pub struct Client {
     /// Has received a keyframe since (re)starting video.
     pub started: AtomicBool,
     pub delay: Mutex<DelayEst>,
+    /// The desktop size this viewer's window last asked for (dynamic resolution),
+    /// applied when this viewer owns the size (`Hub::request_size`).
+    pub want_size: Mutex<Option<(u32, u32)>>,
 }
 
 /// Send->ack delay tracking: `base` is the (slowly expiring) minimum, the excess over
@@ -257,6 +260,8 @@ pub struct Hub {
     pub last_clipboard: Mutex<Option<String>>,
     /// Desktop size a client asked for (dynamic resolution), applied by the video thread.
     pub resize_req: Mutex<Option<(u32, u32)>>,
+    /// The viewer whose window sizes the desktop (dynamic resolution); see `request_size`.
+    size_owner: Mutex<Option<u64>>,
     /// Largest desktop size (Some when dynamic resolution is on).
     pub resize_max: Mutex<Option<(u32, u32)>>,
     /// Server settings sent in every `hello` besides the geometry (audio, files, ...).
@@ -265,6 +270,15 @@ pub struct Hub {
     pub snapshots: Mutex<Vec<tokio::sync::oneshot::Sender<Arc<crate::record::Snapshot>>>>,
     /// When each part of the screen last changed (`/wait`).
     pub activity: crate::wait::Activity,
+}
+
+/// Makes viewer `id` the one that sizes the desktop, logging a change.
+fn set_owner(owner: &mut Option<u64>, id: u64) {
+    match owner.replace(id) {
+        Some(old) if old == id => {}
+        Some(old) => log::info!("viewer {id} now sizes the desktop (was viewer {old})"),
+        None => log::info!("viewer {id} now sizes the desktop"),
+    }
 }
 
 impl Hub {
@@ -286,6 +300,7 @@ impl Hub {
             input: Mutex::new(None),
             last_clipboard: Mutex::new(None),
             resize_req: Mutex::new(None),
+            size_owner: Mutex::new(None),
             resize_max: Mutex::new(None),
             hello_extra: Mutex::new(serde_json::Map::new()),
             snapshots: Mutex::new(Vec::new()),
@@ -321,13 +336,72 @@ impl Hub {
                 base_at: Instant::now(),
                 queue_ms: 0.0,
             }),
+            want_size: Mutex::new(None),
         });
         self.clients.lock().push(c.clone());
         c
     }
 
     pub fn remove_client(&self, id: u64) {
-        self.clients.lock().retain(|c| c.id != id);
+        let mut clients = self.clients.lock();
+        clients.retain(|c| c.id != id);
+        // The owner left: the next viewer that asked for a size takes it over.
+        let mut owner = self.size_owner.lock();
+        if *owner == Some(id) {
+            let next = clients
+                .iter()
+                .find_map(|c| c.want_size.lock().map(|want| (c.id, want)));
+            *owner = next.map(|(id, _)| id);
+            if let Some((next, want)) = next {
+                log::info!("viewer {next} now sizes the desktop (viewer {id} left)");
+                self.apply_size(want);
+            } else {
+                self.resize_req.lock().take();
+            }
+        }
+        self.wake();
+    }
+
+    /// Dynamic resolution with several viewers: one viewer sizes the desktop and the
+    /// others watch it scaled. Every resize restarts the stream and sends each viewer
+    /// a new `hello`, and each viewer answers a `hello` with its own size. So two
+    /// windows of different sizes resized the desktop back and forth, every round a
+    /// black frame, for as long as both were open. The first viewer to ask owns the
+    /// size; active input or a browser window resize can take it over. When the
+    /// owner leaves, the next viewer that asked takes it (`remove_client`). Returns
+    /// whether the request applies now.
+    pub fn request_size(&self, client: &Client, want: (u32, u32), active: bool) -> bool {
+        let mut owner = self.size_owner.lock();
+        *client.want_size.lock() = Some(want);
+        let applies = active || owner.is_none() || *owner == Some(client.id);
+        if applies {
+            set_owner(&mut owner, client.id);
+            self.apply_size(want);
+        }
+        applies
+    }
+
+    /// A viewer acted on the desktop (button press, scroll, key press): the desktop
+    /// fits the window of whoever is using it.
+    pub fn take_size(&self, client: &Client) {
+        let mut owner = self.size_owner.lock();
+        if *owner == Some(client.id) {
+            return;
+        }
+        set_owner(&mut owner, client.id);
+        if let Some(want) = *client.want_size.lock() {
+            self.apply_size(want);
+        }
+    }
+
+    /// Ask the video thread for `want`, or cancel a pending request when the desktop
+    /// already has that size.
+    fn apply_size(&self, want: (u32, u32)) {
+        let current = (
+            self.width.load(Ordering::Relaxed),
+            self.height.load(Ordering::Relaxed),
+        );
+        *self.resize_req.lock() = (want != current).then_some(want);
         self.wake();
     }
 
@@ -388,7 +462,10 @@ impl Hub {
             .store(self.next_id.load(Ordering::Relaxed), Ordering::Relaxed);
         // Retire their subscriptions too: an old client ignoring close must not
         // stall flow control for the replacement connections.
-        for client in self.clients.lock().drain(..) {
+        let mut clients = self.clients.lock();
+        *self.size_owner.lock() = None;
+        self.resize_req.lock().take();
+        for client in clients.drain(..) {
             client.send(Out::Text("{\"t\":\"close\"}".into()));
         }
         Some(crate::mac::DisplayRequest { id, sender, ready })
