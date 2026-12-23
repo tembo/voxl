@@ -156,6 +156,7 @@ export function setupKeyboard(
 		send(cmd.key(ks, true));
 	}
 	function shortcut(key: string) {
+		flushText();
 		resetText();
 		if (key === 'Control')
 			ctrl.setAttribute('aria-pressed', String(!latched()));
@@ -295,6 +296,7 @@ export function setupKeyboard(
 	function blurSoft() {
 		clearCtrl();
 		if (!soft) return;
+		flushText();
 		soft = false;
 		resetText();
 		kbd.blur();
@@ -329,6 +331,10 @@ export function setupKeyboard(
 		)
 			resetText();
 	}
+	/** Send a word still being composed, before a key or tap that acts after it. */
+	function flushText() {
+		if (soft && kbd.value !== sent) sendEdit();
+	}
 	kbd.addEventListener('compositionend', (e) => {
 		if (soft) return sendEdit();
 		if (e.data) typeText(e.data);
@@ -337,7 +343,8 @@ export function setupKeyboard(
 	kbd.addEventListener('input', (e) => {
 		const ie = e as InputEvent;
 		// Composition may be canceled; don't replace selected remote text until commit.
-		if (ie.isComposing) return;
+		// The Ctrl button's key is sent at once: it's a shortcut, not text.
+		if (ie.isComposing && !(soft && latched())) return;
 		if (soft) return sendEdit();
 		// On-screen keyboards often deliver text and edits only as input events.
 		if (ie.inputType === 'insertText' && ie.data) typeText(ie.data);
@@ -358,6 +365,7 @@ export function setupKeyboard(
 		'pointerdown',
 		(e) => {
 			lastTouch = e.pointerType === 'touch';
+			flushText();
 			// Android opens the keyboard for a touch while kbd has focus.
 			if (lastTouch && document.activeElement === kbd && !soft)
 				surface.focus({ preventScroll: true });
