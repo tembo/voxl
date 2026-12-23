@@ -1,7 +1,8 @@
 //! Dynamic resolution on macOS: switches the captured display to the mode that best
 //! fits the viewer's window. Displays only offer fixed modes, so the desktop takes
-//! the largest one that fits rather than the exact size. The change is made for this
-//! process only: macOS restores the user's mode when voxl exits, even on a crash.
+//! one of the largest that fit, the one closest to the window's shape, rather than the
+//! exact size. The change is made for this process only: macOS restores the user's mode
+//! when voxl exits, even on a crash.
 
 use super::ffi::*;
 use parking_lot::Mutex;
@@ -13,18 +14,34 @@ pub const MIN: (u32, u32) = (640, 480);
 /// Streamed sizes of the selectable modes, for `fit`.
 static SIZES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
-/// The size the desktop would take for a request of `w`x`h` pixels: the largest
-/// mode that fits, or the smallest mode if none does.
+/// The size the desktop would take for a request of `w`x`h` pixels (see `best_mode`).
 pub fn fit(w: u32, h: u32, max: (u32, u32)) -> (u32, u32) {
-    let sizes = SIZES.lock();
-    let area = |s: &&(u32, u32)| s.0 as u64 * s.1 as u64;
-    sizes
-        .iter()
-        .filter(|s| s.0 <= w && s.1 <= h)
-        .max_by_key(area)
-        .or_else(|| sizes.iter().min_by_key(area))
+    best_mode((w, h), &SIZES.lock()).unwrap_or(max)
+}
+
+/// Of the modes that fit `window`, the one that fills it best: the largest can have
+/// another shape and leave wide borders. Only modes with at least 3/4 of the largest
+/// one's pixels count, so that a better shape doesn't cost much desktop space. The
+/// smallest mode if none fits.
+fn best_mode(window: (u32, u32), sizes: &[(u32, u32)]) -> Option<(u32, u32)> {
+    let area = |s: &(u32, u32)| s.0 as u64 * s.1 as u64;
+    let fitting = || sizes.iter().filter(|s| s.0 <= window.0 && s.1 <= window.1);
+    let Some(largest) = fitting().map(area).max() else {
+        return sizes.iter().min_by_key(|s| area(s)).copied();
+    };
+    // The share of the window the picture fills once scaled up to its width or height.
+    let filled = |s: &(u32, u32)| {
+        let a = window.0 as f64 * s.1 as f64;
+        let b = window.1 as f64 * s.0 as f64;
+        a.min(b) / a.max(b)
+    };
+    let candidates = || fitting().filter(|s| area(s) * 4 >= largest * 3);
+    let best = candidates().map(filled).fold(0.0, f64::max);
+    // Modes within one percentage point fill it equally well: take the largest.
+    candidates()
+        .filter(|s| filled(s) >= best - 0.01)
+        .max_by_key(|s| area(s))
         .copied()
-        .unwrap_or(max)
 }
 
 struct Mode {
@@ -198,5 +215,52 @@ fn set_mode(display: u32, m: &Mode) -> Result<(), String> {
 impl Drop for Mode {
     fn drop(&mut self) {
         unsafe { CGDisplayModeRelease(self.mode) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::best_mode;
+
+    /// A display with modes of several shapes.
+    const MIXED: [(u32, u32); 5] = [
+        (2560, 1080),
+        (3024, 1898),
+        (3072, 2200),
+        (3616, 1876),
+        (4096, 1728),
+    ];
+    /// An ordinary 16:9 display, with one small 4:3 mode.
+    const WIDE: [(u32, u32); 5] = [
+        (1024, 768),
+        (1280, 720),
+        (1600, 900),
+        (1920, 1080),
+        (2560, 1440),
+    ];
+
+    #[test]
+    fn a_mode_shaped_like_the_window_beats_a_slightly_larger_one() {
+        assert_eq!(best_mode((4716, 2980), &MIXED), Some((3024, 1898)));
+        assert_eq!(best_mode((5580, 2896), &MIXED), Some((3616, 1876)));
+        assert_eq!(best_mode((4096, 1728), &MIXED), Some((4096, 1728)));
+    }
+
+    #[test]
+    fn a_better_shape_does_not_shrink_the_desktop_much() {
+        // 1024x768 would fill this window, with a third of the pixels.
+        assert_eq!(best_mode((2048, 1536), &WIDE), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn a_few_pixels_of_rounding_do_not_pick_a_smaller_mode() {
+        let sizes = [(1600, 900), (1602, 1000), (1760, 992)];
+        assert_eq!(best_mode((1920, 1080), &sizes), Some((1760, 992)));
+    }
+
+    #[test]
+    fn the_smallest_mode_when_none_fits() {
+        assert_eq!(best_mode((800, 600), &WIDE), Some((1024, 768)));
+        assert_eq!(best_mode((800, 600), &[]), None);
     }
 }
