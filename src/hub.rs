@@ -32,6 +32,8 @@ pub struct Client {
     pub needs_keyframe: AtomicBool,
     /// Has received a keyframe since (re)starting video.
     pub started: AtomicBool,
+    /// Consecutive flow-control stalls with no ack in between; reset on any ack.
+    pub stalls: AtomicU32,
     pub delay: Mutex<DelayEst>,
 }
 
@@ -55,6 +57,7 @@ impl Client {
     }
 
     pub fn on_ack(&self, id: u32) {
+        self.stalls.store(0, Ordering::Relaxed);
         let mut q = self.inflight.lock();
         let mut acked = 0;
         let mut sample = None;
@@ -316,6 +319,7 @@ impl Hub {
             }),
             needs_keyframe: AtomicBool::new(true),
             started: AtomicBool::new(false),
+            stalls: AtomicU32::new(0),
             delay: Mutex::new(DelayEst {
                 base_ms: f64::MAX,
                 base_at: Instant::now(),
@@ -335,7 +339,7 @@ impl Hub {
         self.clients
             .lock()
             .iter()
-            .filter(|c| c.video.load(Ordering::Relaxed))
+            .filter(|c| c.video.load(Ordering::Acquire))
             .cloned()
             .collect()
     }
@@ -356,6 +360,7 @@ impl Hub {
         let hello = self.hello();
         for c in self.clients.lock().iter() {
             c.inflight.lock().clear();
+            c.stalls.store(0, Ordering::Relaxed);
             c.started.store(false, Ordering::Relaxed);
             c.needs_keyframe.store(true, Ordering::Relaxed);
             c.send(Out::Text(hello.clone()));

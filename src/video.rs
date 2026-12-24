@@ -250,6 +250,9 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     })
 }
 
+/// Consecutive 4 s stalls with no ack before a client is dropped as dead or frozen.
+const MAX_STALLS: u32 = 3;
+
 fn flow_ok(hub: &Hub, interval_ms: f64) -> bool {
     for c in hub.video_clients() {
         let (n, age) = c.backlog();
@@ -264,16 +267,33 @@ fn flow_ok(hub: &Hub, interval_ms: f64) -> bool {
         let max_n = (((rtt + 40.0) / interval_ms).ceil() as usize + 2).clamp(3, 40);
         let max_age = rtt as u128 + 120;
         if age > 4000 {
-            // Stalled client (hidden tab, dead socket): stop letting it gate everyone.
-            log::warn!(
-                "client {} stalled ({} frames, {} ms); resyncing",
-                c.id,
-                n,
-                age
-            );
+            let stalls = c.stalls.fetch_add(1, Ordering::Relaxed) + 1;
             c.inflight.lock().clear();
-            c.needs_keyframe.store(true, Ordering::Relaxed);
             c.started.store(false, Ordering::Relaxed);
+            if stalls >= MAX_STALLS {
+                // Repeatedly stalled with no ack (frozen background tab, half-open socket):
+                // stop sending and ask it to close so it cannot keep gating everyone else
+                // or dragging RateCtl down to min_kbps.
+                log::warn!(
+                    "client {} stalled {} times ({} frames, {} ms); dropping",
+                    c.id,
+                    stalls,
+                    n,
+                    age
+                );
+                c.video.store(false, Ordering::Relaxed);
+                c.needs_keyframe.store(false, Ordering::Relaxed);
+                c.send(Out::Text("{\"t\":\"close\"}".into()));
+            } else {
+                // Stalled client (hidden tab, dead socket): stop letting it gate everyone.
+                log::warn!(
+                    "client {} stalled ({} frames, {} ms); resyncing",
+                    c.id,
+                    n,
+                    age
+                );
+                c.needs_keyframe.store(true, Ordering::Relaxed);
+            }
             continue;
         }
         if n >= max_n || age > max_age {
@@ -329,7 +349,7 @@ impl RateCtl {
         let mut rate = f64::MAX;
         let mut delivered = 0f64;
         for c in clients {
-            if !c.started.load(Ordering::Relaxed) {
+            if !c.started.load(Ordering::Relaxed) || c.stalls.load(Ordering::Relaxed) > 0 {
                 continue;
             }
             let q = c.delay.lock().queue_ms;
@@ -1635,5 +1655,60 @@ mod tests {
             after <= during / 2.0,
             "correction {after} after the paint-overs, {during} during the drag"
         );
+    }
+
+    #[test]
+    fn stalled_client_dropped_after_max_stalls() {
+        let hub = Hub::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.video.store(true, Ordering::Release);
+        c.started.store(true, Ordering::Relaxed);
+
+        let old = Instant::now() - Duration::from_millis(4500);
+        for attempt in 1..=MAX_STALLS {
+            c.inflight.lock().push_back(Inflight {
+                id: attempt,
+                sent: old,
+                bytes: 1000,
+            });
+            assert!(flow_ok(&hub, 16.67));
+            if attempt < MAX_STALLS {
+                assert!(c.video.load(Ordering::Relaxed));
+                assert!(c.needs_keyframe.load(Ordering::Relaxed));
+                assert!(rx.try_recv().is_err());
+            } else {
+                assert!(!c.video.load(Ordering::Relaxed));
+                assert!(!c.needs_keyframe.load(Ordering::Relaxed));
+                assert!(matches!(rx.try_recv(), Ok(Out::Text(s)) if s == "{\"t\":\"close\"}"));
+            }
+        }
+        assert!(hub.video_clients().is_empty());
+    }
+
+    #[test]
+    fn ack_resets_stall_count_and_rate_ctl_ignores_stalled() {
+        let hub = Hub::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.video.store(true, Ordering::Release);
+        c.started.store(true, Ordering::Relaxed);
+        c.stalls.store(1, Ordering::Relaxed);
+        c.inflight.lock().push_back(Inflight {
+            id: 1,
+            sent: Instant::now() - Duration::from_millis(500),
+            bytes: 1000,
+        });
+
+        let mut rc = RateCtl::new(8000.0, 500.0);
+        let before = rc.target;
+        rc.update(&hub, std::slice::from_ref(&c));
+        assert_eq!(
+            rc.target, before,
+            "stalled client must not drag RateCtl down"
+        );
+
+        c.on_ack(1);
+        assert_eq!(c.stalls.load(Ordering::Relaxed), 0);
     }
 }
