@@ -423,9 +423,7 @@ async fn serve(a: HashMap<String, String>) {
         tls::from_args(&a, names)
     };
     let scheme = if tls.is_some() { "https" } else { "http" };
-    let listener = tokio::net::TcpListener::bind((addr.as_str(), port))
-        .await
-        .expect("bind");
+    let listener = bind_listener(&addr, port).await;
     log::info!("listening on {scheme}://{addr}:{port}");
     // Where to point a browser on this machine.
     let page = match addr.as_str() {
@@ -469,4 +467,43 @@ async fn serve(a: HashMap<String, String>) {
         let _ = tcp.set_nodelay(true);
     });
     axum::serve(listener, app).await.unwrap();
+}
+
+/// Binds the server socket with larger send/receive buffers (inherited by accepted sockets) so
+/// 150-300 KiB keyframes burst out without stalling on Windows' default 64 KiB SO_SNDBUF.
+async fn bind_listener(addr: &str, port: u16) -> tokio::net::TcpListener {
+    const SEND_BUF: u32 = 512 * 1024;
+    const RECV_BUF: u32 = 256 * 1024;
+    match addr.parse::<std::net::IpAddr>() {
+        Ok(ip) => {
+            let sock = match ip {
+                std::net::IpAddr::V4(_) => tokio::net::TcpSocket::new_v4().expect("tcp v4"),
+                std::net::IpAddr::V6(_) => tokio::net::TcpSocket::new_v6().expect("tcp v6"),
+            };
+            // Match `tokio::net::TcpListener::bind`: SO_REUSEADDR on Unix only (on Windows it
+            // would allow another process to hijack an already-bound address/port).
+            #[cfg(unix)]
+            let _ = sock.set_reuseaddr(true);
+            let _ = sock.set_send_buffer_size(SEND_BUF);
+            let _ = sock.set_recv_buffer_size(RECV_BUF);
+            sock.bind(std::net::SocketAddr::new(ip, port))
+                .expect("bind");
+            sock.listen(128).expect("listen")
+        }
+        Err(_) => tokio::net::TcpListener::bind((addr, port))
+            .await
+            .expect("bind"),
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::bind_listener;
+
+    #[tokio::test]
+    async fn bind_listener_binds_loopback_ephemeral_port() {
+        let listener = bind_listener("127.0.0.1", 0).await;
+        let local = listener.local_addr().expect("local_addr");
+        assert!(local.port() > 0);
+    }
 }

@@ -241,19 +241,37 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     }
     let writer = tokio::spawn(async move {
         let dbg = std::env::var("VOXL_DEBUG_MARKER").is_ok();
-        while let Some(m) = rx.recv().await {
+        let to_msg = |m: Out| match m {
+            Out::Bin(b) => Message::Binary(b),
+            Out::Text(t) => Message::Text(t.into()),
+        };
+        'send: while let Some(first) = rx.recv().await {
             let t = Instant::now();
-            let big = matches!(&m, Out::Bin(b) if b.len() > 2000);
-            let msg = match m {
-                Out::Bin(b) => Message::Binary(b),
-                Out::Text(t) => Message::Text(t.into()),
-            };
-            if sink.send(msg).await.is_err() {
+            let mut big = matches!(&first, Out::Bin(b) if b.len() > 2000);
+            if sink.feed(to_msg(first)).await.is_err() {
+                break;
+            }
+            // Batch immediately queued frames (video stripes, audio, cursor, pings) into one
+            // flush so they share fewer TLS records and syscalls without adding wait latency.
+            let mut batched = 1usize;
+            while batched < 16 {
+                match rx.try_recv() {
+                    Ok(m) => {
+                        big |= matches!(&m, Out::Bin(b) if b.len() > 2000);
+                        if sink.feed(to_msg(m)).await.is_err() {
+                            break 'send;
+                        }
+                        batched += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if sink.flush().await.is_err() {
                 break;
             }
             if dbg && big {
                 log::info!(
-                    "ws send took {} us (queued {})",
+                    "ws send ({batched} msgs) took {} us (queued {})",
                     t.elapsed().as_micros(),
                     rx.len()
                 );
