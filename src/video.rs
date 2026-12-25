@@ -1,7 +1,7 @@
 //! Video pipeline: damage-driven capture -> I420 -> x264 -> clients, with ack-based flow control.
 
 use crate::capture::{Band, Capturer};
-use crate::convert::I420;
+use crate::convert::{ConvertPool, DirtyMap, I420};
 use crate::encoder::{Encoded, Encoder, EncoderConfig, Planes};
 use crate::hub::wait_any;
 use crate::hub::{Hub, Inflight, Out};
@@ -533,11 +533,18 @@ fn capture_loop(
     ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
+    let mb_cols = w.div_ceil(16);
+    let mb_rows = h.div_ceil(16);
+    let mut conv_pool = ConvertPool::new(cfg.convert_threads);
     let mut pool: Vec<Option<Box<I420>>> = vec![
         Some(Box::new(I420::new(w, h))),
         Some(Box::new(I420::new(w, h))),
     ];
     let mut pending: [Option<Band>; 2] = [Some(cap.full()), Some(cap.full())];
+    let mut mb_ver = vec![0u32; mb_cols * mb_rows];
+    let mut ver = 1u32;
+    let mut all_ver = 1u32;
+    let mut buf_ver = [0u32; 2];
     let mut next_idx = 0usize;
     let interval = Duration::from_secs_f64(1.0 / cfg.fps as f64);
     // Allow slight early capture so source jitter doesn't alias into dropped frames.
@@ -608,6 +615,8 @@ fn capture_loop(
             // Our shm copy may be stale: re-grab everything once.
             cap.grab(cap.full())?;
             pending = [Some(cap.full()), Some(cap.full())];
+            ver += 1;
+            all_ver = ver;
             cap.damaged = true;
             full_next = true;
         }
@@ -717,11 +726,45 @@ fn capture_loop(
             (p, None) => p,
         };
         if let Some(b) = band {
+            if ver == u32::MAX {
+                mb_ver.fill(0);
+                buf_ver = [0, 0];
+                ver = 1;
+                all_ver = 1;
+            } else {
+                ver += 1;
+            }
+            if let Some(m) = &mb_dirty {
+                let r0 = (b.y0 as usize) / 16;
+                let r1 = (b.y1 as usize).div_ceil(16).min(mb_rows);
+                let start = r0 * mb_cols;
+                let end = r1 * mb_cols;
+                for (dst, &d) in mb_ver[start..end].iter_mut().zip(&m[start..end]) {
+                    if d != 0 {
+                        *dst = ver;
+                    }
+                }
+            } else {
+                all_ver = ver;
+            }
             pending[1 - idx] = Some(union(pending[1 - idx], b));
         }
         pending[idx] = None;
         if let Some(t) = todo {
-            cap.convert(&mut buf, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
+            let held = buf_ver[idx];
+            let dirty = (all_ver <= held).then_some(DirtyMap {
+                versions: &mb_ver,
+                held,
+                cols: mb_cols,
+            });
+            cap.convert(
+                &mut conv_pool,
+                &mut buf,
+                t.y0 as usize,
+                t.y1 as usize,
+                dirty,
+            );
+            buf_ver[idx] = ver;
         }
         let t2 = Instant::now();
         hub.stats
