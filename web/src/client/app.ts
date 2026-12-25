@@ -13,6 +13,7 @@ export interface App {
 	kbd: HTMLTextAreaElement;
 	tools: HTMLElement;
 	isMac: boolean;
+	isTouch: boolean;
 	/** The desktop is a Mac (from the server's hello). */
 	remoteMac: boolean;
 	/** The server only shows the desktop (--read-only), from the server's hello. */

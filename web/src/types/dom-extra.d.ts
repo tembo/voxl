@@ -18,6 +18,15 @@ interface Navigator {
 	readonly keyboard?: Keyboard;
 }
 
+// Close requests (Chromium): Android's Back, or Esc.
+interface CloseWatcher extends EventTarget {
+	destroy(): void;
+}
+declare var CloseWatcher: {
+	prototype: CloseWatcher;
+	new (): CloseWatcher;
+};
+
 // Read by the bench tools (measure.mjs) and handy in the console.
 interface Window {
 	fps: number;
