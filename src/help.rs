@@ -65,6 +65,25 @@ Desktop (the X11 display in $DISPLAY):
   --round-windows               title:radius,... rounds windows with that title
 ";
 
+/// The experimental portal backend's flags, in a build that has it.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+const PORTAL: &str = "
+A Wayland desktop through the XDG desktop portal (experimental):
+  --backend                     x11, portal or auto (default: $VOXL_BACKEND, else
+                                auto: portal on a Wayland session, unless --display
+                                or a $DISPLAY that isn't XWayland's points at X11)
+  --display                     with portal: the monitor to stream, by connector
+                                name (DP-1) or index from the left (default: all)
+  --show-cursor                 with portal: draw the cursor into the video
+                                (default: true with --read-only, else false)
+  With portal, voxl listens on 127.0.0.1 unless --addr says otherwise and asks the
+  desktop once for permission (the grant is kept in $XDG_STATE_HOME/voxl).
+  --enable-resize adds a virtual screen (KDE Plasma); without --audio-device-name,
+  audio is the default output's; --microphone-enabled adds a 'Voxl Microphone' input.
+";
+#[cfg(not(all(target_os = "linux", feature = "portal")))]
+const PORTAL: &str = "";
+
 #[cfg(target_os = "macos")]
 const DESKTOP: &str = "
 Desktop (this Mac's screen):
@@ -158,7 +177,7 @@ pub fn print_if_asked(args: &[String]) -> bool {
                 "127.0.0.1"
             };
             print!(
-                "voxl {version}: low-latency desktop streaming for the browser.\n{}{DESKTOP}{FILES}",
+                "voxl {version}: low-latency desktop streaming for the browser.\n{}{DESKTOP}{PORTAL}{FILES}",
                 USAGE.replace("ADDR_DEFAULT", addr)
             );
             true

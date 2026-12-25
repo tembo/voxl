@@ -122,8 +122,9 @@ pub(crate) struct Handoff {
     receipts: Vec<String>,
 }
 
+/// XDND is X11's: on the portal backend there is nothing to drop into.
 fn allowed(s: &AppState, headers: &HeaderMap) -> bool {
-    !s.read_only && s.files.upload && headers.contains_key(UPLOAD_HEADER)
+    s.backend.is_x11() && !s.read_only && s.files.upload && headers.contains_key(UPLOAD_HEADER)
 }
 
 pub(crate) async fn start(
@@ -140,7 +141,7 @@ pub(crate) async fn start(
         return Err(StatusCode::BAD_REQUEST);
     }
     let batch = tokio::task::spawn_blocking(move || {
-        let target = xdnd::capture_target(s.display.as_deref(), point.x, point.y)?;
+        let target = xdnd::capture_target(s.backend.x11_display(), point.x, point.y)?;
         s.files.drops.start(target)
     })
     .await
@@ -176,7 +177,7 @@ pub(crate) async fn finish(
             .into_iter()
             .map(|file| file.verified_path(&s.files.root))
             .collect::<Option<Vec<_>>>()?;
-        xdnd::drop_files(s.display.as_deref(), &paths, target)
+        xdnd::drop_files(s.backend.x11_display(), &paths, target)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

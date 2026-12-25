@@ -140,19 +140,38 @@ fn writer(path: std::ffi::CString, queue: Arc<Mutex<Queue>>) {
 
 /// `sink` is the FIFO's path on Linux and the output device's ID on macOS and Windows.
 pub fn spawn(sink: String, hub: Arc<Hub>) -> mpsc::Sender<MicMsg> {
+    #[cfg(target_os = "linux")]
+    let run = move |queue| writer(std::ffi::CString::new(sink).unwrap(), queue);
+    #[cfg(target_os = "macos")]
+    let run = move |queue: Arc<Mutex<Queue>>| crate::mac::mic::play(&sink, queue);
+    #[cfg(windows)]
+    let run = move |queue: Arc<Mutex<Queue>>| crate::win::mic::play(&sink, queue);
+    start(run, hub)
+}
+
+/// The experimental portal backend's microphone: `fifo` if a pipe source reads it, else
+/// a pipe source of voxl's own (portal/mic.rs).
+#[cfg(all(target_os = "linux", feature = "pulseaudio", feature = "portal"))]
+pub fn spawn_desktop(fifo: String, hub: Arc<Hub>) -> mpsc::Sender<MicMsg> {
+    let run = move |queue| {
+        let fifo = crate::portal::mic::fifo(fifo);
+        writer(std::ffi::CString::new(fifo).unwrap(), queue)
+    };
+    start(run, hub)
+}
+
+/// Runs `run` (the writer) with the jitter queue on its own thread, and the decoder.
+fn start(
+    run: impl FnOnce(Arc<Mutex<Queue>>) + Send + 'static,
+    hub: Arc<Hub>,
+) -> mpsc::Sender<MicMsg> {
     let (tx, rx) = mpsc::channel::<MicMsg>();
     let queue = Arc::new(Mutex::new(Queue::default()));
     {
         let queue = queue.clone();
-        #[cfg(target_os = "linux")]
-        let run = move || writer(std::ffi::CString::new(sink).unwrap(), queue);
-        #[cfg(target_os = "macos")]
-        let run = move || crate::mac::mic::play(&sink, queue);
-        #[cfg(windows)]
-        let run = move || crate::win::mic::play(&sink, queue);
         std::thread::Builder::new()
             .name("mic-out".into())
-            .spawn(run)
+            .spawn(move || run(queue))
             .unwrap();
     }
     std::thread::Builder::new()
