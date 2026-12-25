@@ -2,7 +2,9 @@
 
 use crate::capture::{Band, Capturer};
 use crate::convert::I420;
-use crate::encoder::{Encoded, Encoder, EncoderConfig, Planes};
+#[cfg(test)]
+use crate::encoder::Planes;
+use crate::encoder::{Encoded, Encoder, EncoderChoice, EncoderConfig, StripeEncoder};
 use crate::hub::wait_any;
 use crate::hub::{Hub, Inflight, Out};
 use bytes::Bytes;
@@ -16,6 +18,7 @@ pub struct VideoConfig {
     pub display: Option<String>,
     #[cfg(target_os = "macos")]
     pub enable_resize: bool,
+    pub encoder: EncoderChoice,
     pub fps: u32,
     pub preset: String,
     pub threads: u32,
@@ -62,6 +65,7 @@ struct Pipeline {
     job_tx: mpsc::SyncSender<Job>,
     ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
     encode: std::thread::JoinHandle<()>,
+    gpu_only: bool,
 }
 
 /// Runs the pipeline. With a `Screen` (dynamic resolution), a client's size request
@@ -84,8 +88,11 @@ pub fn spawn(
                 job_tx,
                 ret_rx,
                 encode,
+                gpu_only,
             } = p;
-            if let Err(e) = capture_loop(&mut cap, cfg.clone(), hub.clone(), job_tx, ret_rx) {
+            if let Err(e) =
+                capture_loop(&mut cap, cfg.clone(), hub.clone(), job_tx, ret_rx, gpu_only)
+            {
                 #[cfg(target_os = "linux")]
                 let resized = cap.geometry_changed();
                 #[cfg(not(target_os = "linux"))]
@@ -171,53 +178,137 @@ fn switch_display(
 }
 
 fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
-    let cap = Capturer::new(cfg.display.as_deref())?;
+    #[cfg(not(windows))]
+    if cfg.encoder == EncoderChoice::Nvenc {
+        return Err("NVENC encoder is only available on Windows".into());
+    }
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cap = Capturer::new(cfg.display.as_deref())?;
     let (w, h) = (cap.width, cap.height);
     hub.width.store(w, Ordering::Relaxed);
     hub.height.store(h, Ordering::Relaxed);
     hub.activity.reset(w, h);
-    log::info!(
-        "capturing {}x{} @ {} fps, preset {} threads {}",
-        w,
-        h,
-        cfg.fps,
-        cfg.preset,
-        cfg.threads
-    );
 
     let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
     let (ret_tx, ret_rx) = mpsc::channel::<(usize, Box<I420>)>();
     let layout = stripe_layout(h, cfg.stripes);
+
     let mut stripes = Vec::new();
-    for &(y, sh) in &layout {
-        let fixed = if cfg.adaptive_threads {
-            1
-        } else {
-            (cfg.threads / layout.len() as u32).max(1)
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut gpu_only = false;
+
+    #[cfg(windows)]
+    if matches!(cfg.encoder, EncoderChoice::Auto | EncoderChoice::Nvenc) {
+        let nvenc_attempt: Result<(Vec<Stripe>, &'static str, &'static str), String> = match cap
+            .gpu_surface()
+        {
+            None => Err("capture adapter does not support shared DXGI keyed-mutex textures".into()),
+            Some(gpu) => {
+                let mut nv_stripes = Vec::with_capacity(layout.len());
+                let mut labels = ("p1", "ultra_low_latency");
+                let mut err = None;
+                for &(y, sh) in &layout {
+                    let ecfg = EncoderConfig {
+                        width: w,
+                        height: sh,
+                        fps: cfg.fps,
+                        preset: cfg.preset.clone(),
+                        threads: 1,
+                        crf: cfg.crf,
+                        max_kbps: cfg.max_kbps,
+                    };
+                    match crate::nvenc::NvencEncoder::new(gpu.clone(), &ecfg) {
+                        Ok(enc) => {
+                            labels = (enc.preset_label, enc.tuning_label);
+                            nv_stripes.push(Stripe {
+                                y: y as usize,
+                                h: sh as usize,
+                                enc: StripeEncoder::Nvenc(Box::new(enc)),
+                                cfg: ecfg,
+                                max_threads: 1,
+                                applied_kbps: 0,
+                                applied_crf: -1.0,
+                            });
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    None => Ok((nv_stripes, labels.0, labels.1)),
+                    Some(e) => {
+                        drop(nv_stripes);
+                        Err(e)
+                    }
+                }
+            }
         };
-        let ecfg = EncoderConfig {
-            width: w,
-            height: sh,
-            fps: cfg.fps,
-            preset: cfg.preset.clone(),
-            threads: fixed,
-            crf: cfg.crf,
-            max_kbps: cfg.max_kbps,
-        };
-        let max_threads = if cfg.adaptive_threads {
-            (cfg.threads / layout.len() as u32).max(1)
-        } else {
-            1
-        };
-        stripes.push(Stripe {
-            y: y as usize,
-            h: sh as usize,
-            enc: Encoder::new(&ecfg)?,
-            cfg: ecfg,
-            max_threads,
-            applied_kbps: 0,
-            applied_crf: -1.0,
-        });
+        match nvenc_attempt {
+            Ok((nv_stripes, preset_label, tuning_label)) => {
+                stripes = nv_stripes;
+                gpu_only = true;
+                cap.set_gpu_only(true);
+                log::info!(
+                    "capturing {}x{} @ {} fps, encoder nvenc (preset {}, tuning {})",
+                    w,
+                    h,
+                    cfg.fps,
+                    preset_label,
+                    tuning_label
+                );
+            }
+            Err(e) => {
+                if cfg.encoder == EncoderChoice::Nvenc {
+                    return Err(format!("nvenc init failed: {e}"));
+                }
+                log::info!("nvenc unavailable ({e}); falling back to x264");
+            }
+        }
+    }
+
+    if !gpu_only {
+        #[cfg(windows)]
+        cap.set_gpu_only(false);
+        log::info!(
+            "capturing {}x{} @ {} fps, preset {} threads {}",
+            w,
+            h,
+            cfg.fps,
+            cfg.preset,
+            cfg.threads
+        );
+        for &(y, sh) in &layout {
+            let fixed = if cfg.adaptive_threads {
+                1
+            } else {
+                (cfg.threads / layout.len() as u32).max(1)
+            };
+            let ecfg = EncoderConfig {
+                width: w,
+                height: sh,
+                fps: cfg.fps,
+                preset: cfg.preset.clone(),
+                threads: fixed,
+                crf: cfg.crf,
+                max_kbps: cfg.max_kbps,
+            };
+            let max_threads = if cfg.adaptive_threads {
+                (cfg.threads / layout.len() as u32).max(1)
+            } else {
+                1
+            };
+            stripes.push(Stripe {
+                y: y as usize,
+                h: sh as usize,
+                enc: StripeEncoder::X264(Box::new(Encoder::new(&ecfg)?)),
+                cfg: ecfg,
+                max_threads,
+                applied_kbps: 0,
+                applied_crf: -1.0,
+            });
+        }
     }
     *hub.stripes.lock() = layout;
     let hub2 = hub.clone();
@@ -247,6 +338,7 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
         job_tx,
         ret_rx,
         encode,
+        gpu_only,
     })
 }
 
@@ -531,11 +623,13 @@ fn capture_loop(
     hub: Arc<Hub>,
     job_tx: mpsc::SyncSender<Job>,
     ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
+    gpu_only: bool,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
+    let (pw, ph) = if gpu_only { (0, 0) } else { (w, h) };
     let mut pool: Vec<Option<Box<I420>>> = vec![
-        Some(Box::new(I420::new(w, h))),
-        Some(Box::new(I420::new(w, h))),
+        Some(Box::new(I420::new(pw, ph))),
+        Some(Box::new(I420::new(pw, ph))),
     ];
     let mut pending: [Option<Band>; 2] = [Some(cap.full()), Some(cap.full())];
     let mut next_idx = 0usize;
@@ -550,7 +644,11 @@ fn capture_loop(
     hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
     let mut had_clients = false;
     let mut full_next = true;
-    let mut refiner = Refiner::new(w.div_ceil(16) * h.div_ceil(16), w.div_ceil(16));
+    let mut refiner = if gpu_only {
+        Refiner::new(0, 1)
+    } else {
+        Refiner::new(w.div_ceil(16) * h.div_ceil(16), w.div_ceil(16))
+    };
     let debug_marker = std::env::var("VOXL_DEBUG_MARKER").is_ok();
 
     loop {
@@ -611,7 +709,8 @@ fn capture_loop(
             cap.damaged = true;
             full_next = true;
         }
-        let paintover_due = paintover_left > 0
+        let paintover_due = !gpu_only
+            && paintover_left > 0
             && last_motion.elapsed() >= Duration::from_millis(cfg.paintover_delay_ms);
         if !cap.damaged && !want_key && !paintover_due {
             let timeout = if paintover_left == 0 {
@@ -665,15 +764,21 @@ fn capture_loop(
             .damage_wait_us
             .fetch_add((t0 - origin).as_micros() as u64, Ordering::Relaxed);
         let mut band = None;
-        let mut mb_dirty = (!full_next).then(|| cap.take_mb_map());
-        if full_next {
-            cap.take_mb_map();
+        let mut mb_dirty = if gpu_only {
             full_next = false;
-        }
-        match &mb_dirty {
-            Some(m) => refiner.mark(m),
-            None => refiner.mark_all(),
-        }
+            None
+        } else {
+            let dirty = (!full_next).then(|| cap.take_mb_map());
+            if full_next {
+                cap.take_mb_map();
+                full_next = false;
+            }
+            match &dirty {
+                Some(m) => refiner.mark(m),
+                None => refiner.mark_all(),
+            }
+            dirty
+        };
         if cap.damaged {
             band = cap.take_damage()?;
             if let Some(b) = band {
@@ -712,14 +817,19 @@ fn capture_loop(
         };
         let idx = next_idx;
         let mut buf = pool[idx].take().unwrap();
-        let todo = match (pending[idx], band) {
-            (p, Some(b)) => Some(union(p, b)),
-            (p, None) => p,
+        let todo = if gpu_only {
+            None
+        } else {
+            let todo = match (pending[idx], band) {
+                (p, Some(b)) => Some(union(p, b)),
+                (p, None) => p,
+            };
+            if let Some(b) = band {
+                pending[1 - idx] = Some(union(pending[1 - idx], b));
+            }
+            pending[idx] = None;
+            todo
         };
-        if let Some(b) = band {
-            pending[1 - idx] = Some(union(pending[1 - idx], b));
-        }
-        pending[idx] = None;
         if let Some(t) = todo {
             cap.convert(&mut buf, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
         }
@@ -733,7 +843,9 @@ fn capture_loop(
         hub.stats.captured.fetch_add(1, Ordering::Relaxed);
 
         let mut refine = None;
-        let paintover = if is_motion {
+        let paintover = if gpu_only {
+            false
+        } else if is_motion {
             last_motion = Instant::now();
             paintover_left = cfg.paintover_burst;
             // Piggyback sharpening of blocks that have gone still on this frame.
@@ -750,8 +862,10 @@ fn capture_loop(
             for c in &clients {
                 c.needs_keyframe.store(false, Ordering::Relaxed);
             }
-            // A keyframe is squeezed into the rate cap; sharpen all of it once still.
-            refiner.mark_all();
+            if !gpu_only {
+                // A keyframe is squeezed into the rate cap; sharpen all of it once still.
+                refiner.mark_all();
+            }
         }
         let frame_paintover = paintover && refine.is_none();
         if frame_paintover && paintover_left == 0 {
@@ -823,7 +937,7 @@ fn stripe_layout(height: u32, n: u32) -> Vec<(u32, u32)> {
 struct Stripe {
     y: usize,
     h: usize,
-    enc: Encoder,
+    enc: StripeEncoder,
     cfg: EncoderConfig,
     /// Sliced threads to fan out to under sustained heavy motion (1 = never).
     max_threads: u32,
@@ -1053,13 +1167,14 @@ fn stripe_worker(
     let mut motion = MotionQuality::default();
     while let Ok(job) = rx.recv() {
         let buf = unsafe { &*job.buf.0 };
+        let is_gpu = s.enc.is_gpu();
         let is_motion = !job.force_idr && !job.paintover;
-        let crf = if is_motion {
+        let crf = if is_motion && !is_gpu {
             motion.crf(job.crf)
         } else {
             job.crf
         };
-        if job.force_idr {
+        if job.force_idr && !is_gpu {
             // A keyframe is what a new viewer sees first; don't starve it to the
             // steady-state frame budget (up to ~8 frames' worth at 4x the cap).
             let boost = job.cap.saturating_mul(4).max(16_000);
@@ -1067,41 +1182,40 @@ fn stripe_worker(
                 .set_rate_buf(job.crf, boost, boost / s.cfg.fps.max(1) * 8);
             s.applied_kbps = 0;
         } else {
+            // Hardware NVENC reconfigures flush its pipeline, so require a larger change.
+            let thresh = if is_gpu { 0.20 } else { 0.04 };
             let moved = s.applied_kbps == 0
-                || (job.cap as f64 - s.applied_kbps as f64).abs() > s.applied_kbps as f64 * 0.04;
+                || (job.cap as f64 - s.applied_kbps as f64).abs() > s.applied_kbps as f64 * thresh;
             if crf != s.applied_crf || moved {
                 s.enc.set_rate(crf, job.cap);
                 s.applied_crf = crf;
                 s.applied_kbps = job.cap;
             }
         }
-        let suv = buf.stride_uv();
-        let planes = Planes {
-            y: &buf.y[s.y * buf.width..],
-            u: &buf.u[(s.y / 2) * suv..],
-            v: &buf.v[(s.y / 2) * suv..],
-            stride_y: buf.width,
-            stride_uv: suv,
-        };
         let mut out = Vec::with_capacity(64 << 10);
         out.resize(HDR, 0);
         // x264 wants X264_MBINFO_CONSTANT (1) on unchanged macroblocks of this stripe.
-        let mut info = job.mb_dirty.as_ref().map(|d| {
-            let rows = s.h.div_ceil(16);
-            let start = (s.y / 16) * job.mb_cols;
-            d[start..start + rows * job.mb_cols]
-                .iter()
-                .map(|&x| (x == 0) as u8)
-                .collect::<Vec<u8>>()
-        });
+        let mut info = (!is_gpu)
+            .then(|| {
+                job.mb_dirty.as_ref().map(|d| {
+                    let rows = s.h.div_ceil(16);
+                    let start = (s.y / 16) * job.mb_cols;
+                    d[start..start + rows * job.mb_cols]
+                        .iter()
+                        .map(|&x| (x == 0) as u8)
+                        .collect::<Vec<u8>>()
+                })
+            })
+            .flatten();
         // Changed macroblocks in this stripe (all of them without a damage map).
         let stripe_mbs = s.h.div_ceil(16) * job.mb_cols;
         let changed = info
             .as_ref()
             .map_or(stripe_mbs, |m| m.iter().filter(|&&c| c == 0).count());
         let te = Instant::now();
-        let r = s.enc.encode(
-            &planes,
+        let r = s.enc.encode_stripe(
+            buf,
+            s.y,
             job.ts,
             job.force_idr,
             None,
@@ -1118,7 +1232,7 @@ fn stripe_worker(
                 out.len()
             );
         }
-        if s.max_threads > 1 {
+        if !is_gpu && s.max_threads > 1 {
             if let Some(t) = gov.want(
                 te.elapsed().as_secs_f64() * 1000.0,
                 changed as f64,
@@ -1135,7 +1249,7 @@ fn stripe_worker(
                         );
                         // A fresh encoder opens with an IDR on its next frame, and
                         // its rate control starts over.
-                        s.enc = e;
+                        s.enc = StripeEncoder::X264(Box::new(e));
                         motion = MotionQuality::default();
                         s.applied_kbps = 0;
                         gov.threads = t;
@@ -1237,7 +1351,7 @@ fn encode_loop(
                     crf: want_crf,
                     cap,
                     mb_dirty: job.mb_dirty.clone(),
-                    mb_cols: job.buf.width.div_ceil(16),
+                    mb_cols: (hub.width.load(Ordering::Relaxed) as usize).div_ceil(16),
                 });
                 pending += 1;
             }

@@ -20,6 +20,7 @@ include = [
 	"/Cargo.lock",
 	"/build.rs",
 	"/src",
+	"/third_party/nvEncodeAPI.h",
 	"/web",
 	"/README.md",
 	"/LICENSE",
