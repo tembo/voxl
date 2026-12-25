@@ -100,6 +100,16 @@ impl Screen {
         fit(w, h, self.max)
     }
 
+    /// Nobody sits in front of Xvfb, so unlike a Mac's or PC's display it keeps the
+    /// last viewer's size when they leave: never a mode to put back.
+    pub fn resized(&self) -> bool {
+        false
+    }
+
+    pub fn restore(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn resize(&mut self, w: u32, h: u32) -> Result<(), String> {
         let (w, h) = self.fit(w, h);
         let geometry = self

@@ -157,11 +157,17 @@ impl Screen {
         Ok(())
     }
 
+    /// Whether the display is in a mode `resize` chose rather than its own.
+    pub fn resized(&self) -> bool {
+        self.resized
+    }
+
     pub fn restore(&mut self) -> Result<(), String> {
         if self.resized {
             set_mode(self.display, &self.original)?;
             self.current = self.original.size;
             self.resized = false;
+            log::info!("display back to its own mode");
         }
         Ok(())
     }
