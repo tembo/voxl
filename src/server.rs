@@ -317,14 +317,19 @@ fn num<T: std::str::FromStr>(it: &mut std::str::Split<'_, char>) -> Option<T> {
 }
 
 fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
+    send_viewer_input(hub, client, event, false);
+}
+
+fn send_viewer_input(hub: &Hub, client: &Client, event: InputEvent, sizes_desktop: bool) {
     let input = hub.input.lock();
     #[cfg(target_os = "macos")]
     if client.id < hub.input_floor.load(Ordering::Relaxed) {
         return;
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = client;
     if let Some(tx) = input.as_ref() {
+        if sizes_desktop {
+            hub.take_size(client);
+        }
         let _ = tx.send(event);
     }
 }
@@ -342,7 +347,17 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
     if s.read_only && !READ_ONLY_COMMANDS.contains(&cmd) {
         return;
     }
-    let input = |ev| send_input(&s.hub, c, ev);
+    let input = |ev| {
+        let sizes_desktop = s.resize
+            && matches!(
+                ev,
+                InputEvent::Button { down: true, .. }
+                    | InputEvent::Scroll { .. }
+                    | InputEvent::ScrollPx { .. }
+                    | InputEvent::Key { down: true, .. }
+            );
+        send_viewer_input(&s.hub, c, ev, sizes_desktop);
+    };
     let mut it = rest.split(',');
     match cmd {
         #[cfg(target_os = "macos")]
@@ -422,8 +437,8 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                 });
             }
         }
-        // sz,w,h: the desktop size this client's window wants (dynamic resolution).
-        // The latest request wins; the video thread clamps it and applies it.
+        // sz,w,h[,1]: the desktop size this window wants. Only an active browser
+        // resize takes ownership; automatically reporting the size does not.
         "sz" if s.resize => {
             #[cfg(target_os = "macos")]
             let input = s.hub.input.lock();
@@ -437,12 +452,14 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                 *s.hub.resize_max.lock(),
             ) {
                 let want = crate::screen::fit(w, h, max);
-                let current = (
-                    s.hub.width.load(Ordering::Relaxed),
-                    s.hub.height.load(Ordering::Relaxed),
+                let applies = s.hub.request_size(c, want, it.next() == Some("1"));
+                log::debug!(
+                    "viewer {} asked for {w}x{h}: fits {}x{}, {}",
+                    c.id,
+                    want.0,
+                    want.1,
+                    if applies { "applied" } else { "not in control" }
                 );
-                *s.hub.resize_req.lock() = (want != current).then_some(want);
-                s.hub.wake();
             }
         }
         "kf" => {
@@ -556,6 +573,131 @@ mod tests {
         assert!(resized);
     }
 
+    /// A server with dynamic resolution at 1280x800, and two viewers.
+    fn two_viewers() -> (AppState, Arc<Hub>, Arc<Client>, Arc<Client>) {
+        let hub = Hub::new();
+        hub.width.store(1280, Ordering::Relaxed);
+        hub.height.store(800, Ordering::Relaxed);
+        *hub.resize_max.lock() = Some((2560, 1600));
+        let (input_tx, _input_rx) = std::sync::mpsc::channel();
+        *hub.input.lock() = Some(input_tx);
+        let s = AppState {
+            hub: hub.clone(),
+            #[cfg(target_os = "linux")]
+            display: None,
+            audio: false,
+            epoch: Instant::now(),
+            files: Arc::new(crate::files::Files {
+                #[cfg(target_os = "linux")]
+                drops: Default::default(),
+                root: std::env::temp_dir(),
+                upload: false,
+                download: false,
+                default_dir: String::new(),
+                max_upload_bytes: 0,
+            }),
+            mic: None,
+            resize: true,
+            read_only: false,
+            recorder: crate::record::Recorder::new(hub.clone(), Duration::from_secs(1)),
+            index: Bytes::new(),
+            favicon: Bytes::new(),
+            favicon_type: "image/x-icon",
+        };
+        let a = hub.add_client(mpsc::unbounded_channel().0);
+        let b = hub.add_client(mpsc::unbounded_channel().0);
+        (s, hub, a, b)
+    }
+
+    /// What the video thread does with a pending request: the desktop takes that size.
+    fn apply_resize(hub: &Hub) -> Option<(u32, u32)> {
+        let size = hub.resize_req.lock().take()?;
+        hub.width.store(size.0, Ordering::Relaxed);
+        hub.height.store(size.1, Ordering::Relaxed);
+        Some(size)
+    }
+
+    #[test]
+    fn two_viewers_of_different_sizes_settle_on_one_size() {
+        let (_, hub, a, b) = two_viewers();
+        let want = |c: &Arc<Client>| {
+            if c.id == a.id {
+                (1000, 800)
+            } else {
+                (1400, 900)
+            }
+        };
+        // Every resize sends each viewer a new hello, and each viewer answers with its
+        // own window's size (web/src/client/resize.ts). The viewer whose size the
+        // desktop already has answers first: the order that kept the desktop flipping,
+        // a black frame on every flip.
+        let (mut first, mut second) = (a.clone(), b.clone());
+        let mut resizes = Vec::new();
+        for _ in 0..6 {
+            hub.request_size(&first, want(&first), false);
+            hub.request_size(&second, want(&second), false);
+            if let Some(size) = apply_resize(&hub) {
+                resizes.push(size);
+                (first, second) = if size == (1400, 900) {
+                    (b.clone(), a.clone())
+                } else {
+                    (a.clone(), b.clone())
+                };
+            }
+        }
+        assert_eq!(
+            resizes,
+            vec![(1000, 800)],
+            "the first viewer sizes the desktop, once"
+        );
+    }
+
+    #[test]
+    fn a_second_viewer_watches_until_it_acts_on_the_desktop() {
+        let (s, hub, a, b) = two_viewers();
+        let mut rtts = Default::default();
+        hub.request_size(&a, (1000, 800), false);
+        assert_eq!(apply_resize(&hub), Some((1000, 800)));
+        hub.request_size(&b, (1400, 900), false);
+        assert_eq!(apply_resize(&hub), None, "a second viewer only watches");
+        handle_text(&s, &b, "m,invalid", &mut rtts);
+        assert_eq!(
+            apply_resize(&hub),
+            None,
+            "malformed input does not take ownership"
+        );
+        handle_text(&s, &b, "m,10,20", &mut rtts);
+        assert_eq!(apply_resize(&hub), None, "hovering does not take ownership");
+        handle_text(&s, &b, "b,1,1", &mut rtts);
+        assert_eq!(apply_resize(&hub), Some((1400, 900)));
+        // Both answer the new hello; the first viewer now only watches.
+        hub.request_size(&a, (1000, 800), false);
+        hub.request_size(&b, (1400, 900), false);
+        assert_eq!(apply_resize(&hub), None);
+    }
+
+    #[test]
+    fn a_window_resize_takes_ownership_and_passive_replies_leave_it_there() {
+        let (_, hub, a, b) = two_viewers();
+        hub.request_size(&a, (1000, 800), false);
+        assert_eq!(apply_resize(&hub), Some((1000, 800)));
+        hub.request_size(&b, (1400, 900), true);
+        hub.request_size(&a, (1000, 800), false);
+        assert_eq!(apply_resize(&hub), Some((1400, 900)));
+        hub.request_size(&b, (1300, 850), false);
+        assert_eq!(apply_resize(&hub), Some((1300, 850)));
+    }
+
+    #[test]
+    fn when_the_viewer_that_sizes_the_desktop_leaves_the_next_one_does() {
+        let (_, hub, a, b) = two_viewers();
+        hub.request_size(&a, (1000, 800), false);
+        hub.request_size(&b, (1400, 900), false);
+        assert_eq!(apply_resize(&hub), Some((1000, 800)));
+        hub.remove_client(a.id);
+        assert_eq!(apply_resize(&hub), Some((1400, 900)));
+    }
+
     #[test]
     fn favicon_uses_file_extension_for_content_type() {
         let (bytes, content_type) = favicon(None).unwrap();
@@ -582,8 +724,13 @@ mod tests {
         *hub.input.lock() = Some(sender);
         let (out, _messages) = mpsc::unbounded_channel();
         let old = hub.add_client(out);
+        hub.request_size(&old, (1000, 800), false);
         send_input(&hub, &old, InputEvent::Move { x: 1, y: 2 });
         let request = hub.pause_display_input(20, old.id).unwrap();
+        assert!(
+            hub.resize_req.lock().is_none(),
+            "old resize request was not cleared"
+        );
         assert!(
             hub.clients.lock().is_empty(),
             "old subscriptions were not retired"
