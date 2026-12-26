@@ -405,15 +405,19 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         "v" => {
             let on = rest == "1";
             if on {
-                c.inflight.lock().clear();
+                let mut q = c.inflight.lock();
+                q.clear();
                 c.stalls.store(0, Ordering::Relaxed);
+                drop(q);
                 c.started.store(false, Ordering::Relaxed);
                 c.needs_keyframe.store(true, Ordering::Relaxed);
                 c.video.store(true, Ordering::Release);
             } else {
                 c.video.store(false, Ordering::Relaxed);
-                c.inflight.lock().clear();
+                let mut q = c.inflight.lock();
+                q.clear();
                 c.stalls.store(0, Ordering::Relaxed);
+                drop(q);
                 c.started.store(false, Ordering::Relaxed);
                 c.needs_keyframe.store(false, Ordering::Relaxed);
             }

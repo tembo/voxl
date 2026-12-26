@@ -25,6 +25,11 @@ let audioPort: MessagePort | null = null;
 let audioTs = 0;
 let wantVideo = true;
 let wantAudio = false;
+const RECONNECT_MS = 1000;
+const STALL_BACKOFF_MAX_MS = 30000;
+let stallBackoff = 0;
+let closeReason: string | undefined;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 // The screen arrives as independent H.264 stripes, one decoder each. A frame is a
 // set of stripe updates sharing an id; frames are presented whole and in order.
@@ -92,7 +97,19 @@ function connect() {
 	sock.addEventListener('close', () => {
 		post({ t: 'status', s: 'closed' });
 		resetDecoder();
-		setTimeout(connect, 1000);
+		let delay = RECONNECT_MS;
+		if (closeReason === 'stalled') {
+			stallBackoff = stallBackoff
+				? Math.min(stallBackoff * 2, STALL_BACKOFF_MAX_MS)
+				: RECONNECT_MS * 2;
+			delay = stallBackoff;
+		}
+		closeReason = undefined;
+		if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+		reconnectTimer = setTimeout(() => {
+			reconnectTimer = null;
+			connect();
+		}, delay);
 	});
 	sock.addEventListener('message', (e: MessageEvent<string | ArrayBuffer>) => {
 		if (typeof e.data === 'string') return onText(e.data);
@@ -126,6 +143,7 @@ function onText(s: string) {
 		return;
 	}
 	if (m.t === 'close') {
+		closeReason = m.reason;
 		try {
 			ws?.close();
 		} catch {}
@@ -232,6 +250,7 @@ function flush() {
 		frames.delete(id);
 		if (!f) continue;
 		if (f.got.length) {
+			stallBackoff = 0;
 			if (presentToMain)
 				post(
 					{ t: 'frames', parts: f.got },
@@ -388,7 +407,16 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 		case 'video':
 			if (wantVideo !== m.on) {
 				wantVideo = m.on;
-				if (m.on) resetDecoder();
+				if (m.on) {
+					resetDecoder();
+					stallBackoff = 0;
+					if (reconnectTimer !== null) {
+						clearTimeout(reconnectTimer);
+						reconnectTimer = null;
+						connect();
+						break;
+					}
+				}
 				send(cmd.video(m.on));
 			}
 			break;

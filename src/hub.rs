@@ -57,8 +57,8 @@ impl Client {
     }
 
     pub fn on_ack(&self, id: u32) {
-        self.stalls.store(0, Ordering::Relaxed);
         let mut q = self.inflight.lock();
+        self.stalls.store(0, Ordering::Relaxed);
         let mut acked = 0;
         let mut sample = None;
         while let Some(f) = q.front() {
@@ -104,6 +104,21 @@ impl Client {
             q.len(),
             q.front().map(|f| f.sent.elapsed().as_millis()).unwrap_or(0),
         )
+    }
+
+    /// Check inflight backlog under the same lock as `on_ack`. If the oldest unacked
+    /// frame exceeds `stall_ms`, increment the consecutive stall counter, clear the
+    /// queue, and return `Err((n, age, stalls))`; otherwise return `Ok((n, age))`.
+    pub fn check_backlog(&self, stall_ms: u128) -> Result<(usize, u128), (usize, u128, u32)> {
+        let mut q = self.inflight.lock();
+        let n = q.len();
+        let age = q.front().map(|f| f.sent.elapsed().as_millis()).unwrap_or(0);
+        if n > 0 && age > stall_ms {
+            let stalls = self.stalls.fetch_add(1, Ordering::Relaxed) + 1;
+            q.clear();
+            return Err((n, age, stalls));
+        }
+        Ok((n, age))
     }
 }
 
@@ -359,8 +374,10 @@ impl Hub {
     pub fn restart_clients(&self) {
         let hello = self.hello();
         for c in self.clients.lock().iter() {
-            c.inflight.lock().clear();
+            let mut q = c.inflight.lock();
+            q.clear();
             c.stalls.store(0, Ordering::Relaxed);
+            drop(q);
             c.started.store(false, Ordering::Relaxed);
             c.needs_keyframe.store(true, Ordering::Relaxed);
             c.send(Out::Text(hello.clone()));
