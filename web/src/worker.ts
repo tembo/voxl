@@ -27,7 +27,14 @@ let wantVideo = true;
 let wantAudio = false;
 const RECONNECT_MS = 1000;
 const STALL_BACKOFF_MAX_MS = 30000;
+/** Healthy display time on one connection before the stall backoff is forgiven. */
+const HEALTHY_MS = 10000;
+/** A frame this late was stuck; a gap this long may be a stall or just an idle screen. */
+const STUCK_MS = 2000;
 let stallBackoff = 0;
+/** Time frames have kept flowing since the last decoder reset (so also per connection). */
+let healthyMs = 0;
+let lastShown = 0;
 let closeReason: string | undefined;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -162,6 +169,8 @@ function onText(s: string) {
 }
 
 function resetDecoder() {
+	healthyMs = 0;
+	lastShown = 0;
 	for (const sd of stripes)
 		if (sd.dec && sd.dec.state !== 'closed') {
 			try {
@@ -240,6 +249,17 @@ function makeDecoder(i: number, codec: string): VideoDecoder {
 	return dec;
 }
 
+/** Clear the stall backoff once frames have kept flowing for long enough. */
+function noteShown(t0: number) {
+	const now = performance.now();
+	const gap = now - lastShown;
+	if (now - t0 > STUCK_MS) healthyMs = 0;
+	// Nothing is sent while the screen is still, so a long gap neither counts nor resets.
+	else if (lastShown && gap <= STUCK_MS) healthyMs += gap;
+	lastShown = now;
+	if (healthyMs >= HEALTHY_MS) stallBackoff = 0;
+}
+
 /** Present every complete frame at the head of the queue. */
 function flush() {
 	while (order.length) {
@@ -250,7 +270,7 @@ function flush() {
 		frames.delete(id);
 		if (!f) continue;
 		if (f.got.length) {
-			stallBackoff = 0;
+			noteShown(f.t0);
 			if (presentToMain)
 				post(
 					{ t: 'frames', parts: f.got },

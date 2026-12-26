@@ -1765,8 +1765,67 @@ mod tests {
         }
     }
 
+    /// Races `on_ack` against the stall check: whichever runs first, the ack must win.
+    /// The threads start each round by spinning, as waking from a `Barrier` takes longer
+    /// than the race window, and the ack's delay sweeps across the stall check.
     #[test]
-    fn healthy_viewer_unaffected_across_stalled_client_reconnects() {
+    fn concurrent_ack_and_stall_check_leave_no_stall() {
+        use std::sync::atomic::AtomicU32;
+
+        fn wait_for(round: &AtomicU32, i: u32) {
+            let mut spins = 0u32;
+            while round.load(Ordering::Acquire) != i {
+                spins += 1;
+                if spins % 10_000 == 0 {
+                    std::thread::yield_now();
+                }
+                std::hint::spin_loop();
+            }
+        }
+
+        let hub = Hub::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.video.store(true, Ordering::Release);
+        let (go, done) = (AtomicU32::new(0), AtomicU32::new(0));
+        let n = 100_000u32;
+        let mut bad = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 1..=n {
+                    wait_for(&go, i);
+                    for _ in 0..i % 128 {
+                        std::hint::spin_loop();
+                    }
+                    c.on_ack(i);
+                    done.store(i, Ordering::Release);
+                }
+            });
+            for i in 1..=n {
+                c.stalls.store(0, Ordering::Relaxed);
+                c.inflight.lock().clear();
+                c.inflight.lock().push_back(Inflight {
+                    id: i,
+                    sent: Instant::now() - Duration::from_millis(4500),
+                    bytes: 1,
+                });
+                go.store(i, Ordering::Release);
+                flow_ok(&hub, 16.67);
+                wait_for(&done, i);
+                if c.stalls.load(Ordering::Relaxed) != 0 {
+                    bad += 1;
+                }
+            }
+        });
+        assert_eq!(bad, 0, "stall counted despite an ack, out of {n} rounds");
+    }
+
+    /// Frames are injected already expired, so this covers only the drop and the rate
+    /// target once a stall has been counted. It does not cover the up to ~4 s before each
+    /// stall expires, when the client gates other viewers and, on a new connection, still
+    /// lowers the rate target, nor the web client's reconnect backoff.
+    #[test]
+    fn stalled_client_is_dropped_on_each_reconnect_and_ignored_by_rate_ctl_once_stalled() {
         let hub = Hub::new();
         let (htx, mut hrx) = tokio::sync::mpsc::unbounded_channel();
         let healthy = hub.add_client(htx);
