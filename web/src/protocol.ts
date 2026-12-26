@@ -56,7 +56,7 @@ export type ServerMessage =
 	| { t: 'ping'; s: number }
 	| { t: 'clip'; d: string }
 	| { t: 'mic'; on: boolean }
-	| { t: 'close' };
+	| { t: 'close'; reason?: 'stalled' };
 
 /** Text commands to the server. */
 export const cmd = {

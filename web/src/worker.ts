@@ -25,6 +25,18 @@ let audioPort: MessagePort | null = null;
 let audioTs = 0;
 let wantVideo = true;
 let wantAudio = false;
+const RECONNECT_MS = 1000;
+const STALL_BACKOFF_MAX_MS = 30000;
+/** Healthy display time on one connection before the stall backoff is forgiven. */
+const HEALTHY_MS = 10000;
+/** A frame this late was stuck; a gap this long may be a stall or just an idle screen. */
+const STUCK_MS = 2000;
+let stallBackoff = 0;
+/** Time frames have kept flowing since the last decoder reset (so also per connection). */
+let healthyMs = 0;
+let lastShown = 0;
+let closeReason: string | undefined;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 // The screen arrives as independent H.264 stripes, one decoder each. A frame is a
 // set of stripe updates sharing an id; frames are presented whole and in order.
@@ -92,7 +104,19 @@ function connect() {
 	sock.addEventListener('close', () => {
 		post({ t: 'status', s: 'closed' });
 		resetDecoder();
-		setTimeout(connect, 1000);
+		let delay = RECONNECT_MS;
+		if (closeReason === 'stalled') {
+			stallBackoff = stallBackoff
+				? Math.min(stallBackoff * 2, STALL_BACKOFF_MAX_MS)
+				: RECONNECT_MS * 2;
+			delay = stallBackoff;
+		}
+		closeReason = undefined;
+		if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+		reconnectTimer = setTimeout(() => {
+			reconnectTimer = null;
+			connect();
+		}, delay);
 	});
 	sock.addEventListener('message', (e: MessageEvent<string | ArrayBuffer>) => {
 		if (typeof e.data === 'string') return onText(e.data);
@@ -126,6 +150,7 @@ function onText(s: string) {
 		return;
 	}
 	if (m.t === 'close') {
+		closeReason = m.reason;
 		try {
 			ws?.close();
 		} catch {}
@@ -144,6 +169,8 @@ function onText(s: string) {
 }
 
 function resetDecoder() {
+	healthyMs = 0;
+	lastShown = 0;
 	for (const sd of stripes)
 		if (sd.dec && sd.dec.state !== 'closed') {
 			try {
@@ -222,6 +249,17 @@ function makeDecoder(i: number, codec: string): VideoDecoder {
 	return dec;
 }
 
+/** Clear the stall backoff once frames have kept flowing for long enough. */
+function noteShown(t0: number) {
+	const now = performance.now();
+	const gap = now - lastShown;
+	if (now - t0 > STUCK_MS) healthyMs = 0;
+	// Nothing is sent while the screen is still, so a long gap neither counts nor resets.
+	else if (lastShown && gap <= STUCK_MS) healthyMs += gap;
+	lastShown = now;
+	if (healthyMs >= HEALTHY_MS) stallBackoff = 0;
+}
+
 /** Present every complete frame at the head of the queue. */
 function flush() {
 	while (order.length) {
@@ -232,6 +270,7 @@ function flush() {
 		frames.delete(id);
 		if (!f) continue;
 		if (f.got.length) {
+			noteShown(f.t0);
 			if (presentToMain)
 				post(
 					{ t: 'frames', parts: f.got },
@@ -388,7 +427,16 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 		case 'video':
 			if (wantVideo !== m.on) {
 				wantVideo = m.on;
-				if (m.on) resetDecoder();
+				if (m.on) {
+					resetDecoder();
+					stallBackoff = 0;
+					if (reconnectTimer !== null) {
+						clearTimeout(reconnectTimer);
+						reconnectTimer = null;
+						connect();
+						break;
+					}
+				}
 				send(cmd.video(m.on));
 			}
 			break;
