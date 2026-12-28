@@ -1,0 +1,38 @@
+name: macOS client
+
+on:
+  pull_request:
+    paths: ['clients/macos/**', '.github/workflows/macos-client.yml']
+  push:
+    branches: [main, tembo/voxl-desktop]
+    paths: ['clients/macos/**', '.github/workflows/macos-client.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-client-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS (tests, app)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test VoxlKit
+        run: swift test
+        working-directory: clients/macos/VoxlKit
+      - name: Build the app
+        run: clients/macos/build.sh
+
+  # The protocol code has no Apple dependencies, so other clients can share it.
+  linux:
+    name: Linux (protocol tests)
+    runs-on: ubuntu-latest
+    container: swift:6.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test VoxlProtocol
+        run: swift test
+        working-directory: clients/macos/VoxlKit

@@ -1,0 +1,253 @@
+import AppKit
+import VoxlProtocol
+
+/// A machine's desktop: draws it, and sends it the mouse and keyboard while it has focus.
+@MainActor
+final class StreamView: NSView {
+    let renderer = StreamRenderer()
+    /// Sends to the machine; nil while there's no connection.
+    var send: ((Command) -> Void)?
+    /// Whether the machine takes input. Off while a message covers the picture.
+    var acceptsInput = false { didSet { if !acceptsInput { releaseKeys() } } }
+    var onFirstFrame: (() -> Void)?
+
+    private var hello: Hello?
+    /// Held keys, by Mac key code, with the keysym each was pressed as.
+    private var held: [UInt16: UInt32] = [:]
+    private var cursor = NSCursor.arrow
+    private var cursorImage: CursorImage?
+    private var lastMove: (x: Int, y: Int)?
+    private var keyUps: Any?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        renderer.setOnFirstFrame { [weak self] in
+            Task { @MainActor in self?.onFirstFrame?() }
+        }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
+
+    override func makeBackingLayer() -> CALayer { renderer.layer }
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    // MARK: Picture
+
+    func show(_ hello: Hello) {
+        self.hello = hello
+        layoutPicture()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func layout() {
+        super.layout()
+        layoutPicture()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        layoutPicture()
+        applyCursor()
+    }
+
+    private var scale: Double { Double(window?.backingScaleFactor ?? 2) }
+
+    /// The desktop's place in this view, in backing pixels so it lands on whole ones.
+    private var fit: DesktopFit? {
+        guard let hello else { return nil }
+        return DesktopFit(
+            desktopWidth: hello.width, desktopHeight: hello.height,
+            viewWidth: (bounds.width * scale).rounded(), viewHeight: (bounds.height * scale).rounded())
+    }
+
+    private func layoutPicture() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        renderer.layer.contentsScale = scale
+        renderer.layer.drawableSize = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+        guard let hello, let fit else { return }
+        renderer.setTarget(.init(
+            desktopWidth: hello.width, desktopHeight: hello.height,
+            rect: CGRect(x: fit.x, y: fit.y, width: fit.width, height: fit.height)))
+        applyCursor()
+    }
+
+    // MARK: Cursor
+
+    func setCursor(_ image: CursorImage) {
+        cursorImage = image
+        applyCursor()
+    }
+
+    /// The remote's cursor as this Mac's own, at the size the desktop is shown but never
+    /// smaller than a normal pointer (web/src/client/cursor.ts).
+    private func applyCursor() {
+        guard let image = cursorImage else { return }
+        if image.isHidden {
+            cursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }, hotSpot: .zero)
+        } else if let cg = Self.picture(image), let fit {
+            let longer = Double(max(image.width, image.height))
+            let k = min(max(1 / (fit.desktopPerView * scale), 24 / longer), 128 / longer)
+            cursor = NSCursor(
+                image: NSImage(cgImage: cg, size: NSSize(width: Double(image.width) * k, height: Double(image.height) * k)),
+                hotSpot: NSPoint(x: Double(image.hotX) * k, y: Double(image.hotY) * k))
+        }
+        window?.invalidateCursorRects(for: self)
+    }
+
+    private static func picture(_ c: CursorImage) -> CGImage? {
+        guard let provider = CGDataProvider(data: c.rgba as CFData), let space = CGColorSpace(name: CGColorSpace.sRGB)
+        else { return nil }
+        return CGImage(
+            width: c.width, height: c.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: c.width * 4,
+            space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue), provider: provider,
+            decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
+    override func resetCursorRects() {
+        guard acceptsInput, let fit else { return }
+        let r = NSRect(x: fit.x / scale, y: fit.y / scale, width: fit.width / scale, height: fit.height / scale)
+        addCursorRect(r.intersection(bounds), cursor: cursor)
+    }
+
+    // MARK: Mouse
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+
+    private func move(_ e: NSEvent) {
+        guard acceptsInput, let fit else { return }
+        let p = convert(e.locationInWindow, from: nil)
+        let at = fit.desktopPoint(x: p.x * scale, y: p.y * scale)
+        if let last = lastMove, last == at { return }
+        lastMove = at
+        send?(.move(x: at.x, y: at.y))
+    }
+
+    private func button(_ e: NSEvent, down: Bool) {
+        guard acceptsInput else { return }
+        move(e)
+        // Mac numbers: left, right, middle, back, forward. X's: 1, 3, 2, 8, 9.
+        let numbers = [1, 3, 2, 8, 9]
+        guard numbers.indices.contains(e.buttonNumber) else { return }
+        send?(.button(numbers[e.buttonNumber], down: down))
+    }
+
+    override func mouseMoved(with e: NSEvent) { move(e) }
+    override func mouseDragged(with e: NSEvent) { move(e) }
+    override func rightMouseDragged(with e: NSEvent) { move(e) }
+    override func otherMouseDragged(with e: NSEvent) { move(e) }
+    override func mouseDown(with e: NSEvent) {
+        window?.makeFirstResponder(self)
+        button(e, down: true)
+    }
+    override func mouseUp(with e: NSEvent) { button(e, down: false) }
+    override func rightMouseDown(with e: NSEvent) { button(e, down: true) }
+    override func rightMouseUp(with e: NSEvent) { button(e, down: false) }
+    override func otherMouseDown(with e: NSEvent) { button(e, down: true) }
+    override func otherMouseUp(with e: NSEvent) { button(e, down: false) }
+
+    override func scrollWheel(with e: NSEvent) {
+        guard acceptsInput, let fit else { return }
+        move(e)
+        // AppKit's positive delta moves the content down, voxl's scrolls down. A wheel
+        // without precise deltas counts lines.
+        let k = -(e.hasPreciseScrollingDeltas ? 1 : 40) * fit.desktopPerView * scale
+        let dx = e.scrollingDeltaX * k, dy = e.scrollingDeltaY * k
+        if abs(dx) >= 0.05 || abs(dy) >= 0.05 { send?(.scroll(dx: dx, dy: dy)) }
+    }
+
+    // MARK: Keyboard
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+        if let keyUps { NSEvent.removeMonitor(keyUps) }
+        keyUps = nil
+        guard let window else { return }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(releaseKeys), name: NSWindow.didResignKeyNotification, object: window)
+        // AppKit doesn't deliver the key up of a key released while Command is held.
+        keyUps = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] e in
+            if e.modifierFlags.contains(.command) { self?.keyUp(with: e) }
+            return e
+        }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        releaseKeys()
+        return true
+    }
+
+    /// Lets go of everything on the machine, so nothing stays held when it loses focus.
+    @objc func releaseKeys() {
+        held.removeAll()
+        lastMove = nil
+        send?(.releaseAll)
+    }
+
+    /// Shortcuts that switch machines or run the app stay here; every other one goes to the
+    /// machine, before the menus see it.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        guard acceptsInput, e.type == .keyDown, window?.firstResponder === self, !Self.belongsToApp(e) else { return false }
+        keyDown(with: e)
+        return true
+    }
+
+    private static func belongsToApp(_ e: NSEvent) -> Bool {
+        let flags = e.modifierFlags.intersection([.command, .control, .option, .shift])
+        let key = e.charactersIgnoringModifiers ?? ""
+        if e.keyCode == 48 { return flags == .control || flags == [.control, .shift] }
+        if flags == [.control, .command] { return key == "f" }
+        return flags == .command && key.count == 1 && "123456789tkqhm,".contains(key)
+    }
+
+    override func keyDown(with e: NSEvent) {
+        guard acceptsInput else { return }
+        if e.isARepeat, let keysym = held[e.keyCode] {
+            send?(.key(keysym, down: true))
+            return
+        }
+        let shortcut = !e.modifierFlags.isDisjoint(with: [.command, .control])
+        let typed = e.characters(byApplyingModifiers: e.modifierFlags.intersection([.shift, .capsLock])) ?? ""
+        guard let keysym = Keysym.key(code: e.keyCode, characters: typed, shortcut: shortcut) else { return }
+        held[e.keyCode] = keysym
+        send?(.key(keysym, down: true))
+    }
+
+    override func keyUp(with e: NSEvent) {
+        if let keysym = held.removeValue(forKey: e.keyCode) { send?(.key(keysym, down: false)) }
+    }
+
+    override func flagsChanged(with e: NSEvent) {
+        guard acceptsInput, let (modifier, right) = Keysym.modifier(code: e.keyCode) else { return }
+        let keysym = Keysym.modifier(modifier, right: right, remoteOS: hello?.os)
+        if Self.isDown(modifier, right: right, e.modifierFlags) {
+            guard held.updateValue(keysym, forKey: e.keyCode) == nil else { return }
+            send?(.key(keysym, down: true))
+        } else if held.removeValue(forKey: e.keyCode) != nil {
+            send?(.key(keysym, down: false))
+        }
+    }
+
+    /// Whether this very key is down, not just its twin on the other side: the low bits of
+    /// the flags tell them apart (NX_DEVICE…KEYMASK in IOLLEvent.h).
+    private static func isDown(_ m: Keysym.Modifier, right: Bool, _ flags: NSEvent.ModifierFlags) -> Bool {
+        let (any, sides): (NSEvent.ModifierFlags, (UInt, UInt)) = switch m {
+        case .shift: (.shift, (0x2, 0x4))
+        case .control: (.control, (0x1, 0x2000))
+        case .option: (.option, (0x20, 0x40))
+        case .command: (.command, (0x8, 0x10))
+        }
+        guard flags.contains(any) else { return false }
+        // Events made by software may leave the side out.
+        let side = flags.rawValue & (sides.0 | sides.1)
+        return side == 0 || side & (right ? sides.1 : sides.0) != 0
+    }
+}
