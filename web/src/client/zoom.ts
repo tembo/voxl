@@ -53,7 +53,7 @@ export function createZoom(app: App) {
 	const reset = el('reset-zoom');
 	reset.addEventListener('click', () => {
 		changes++;
-		transient = false;
+		typing = null;
 		animateTo(fitView());
 	});
 	let z = 1,
@@ -68,8 +68,16 @@ export function createZoom(app: App) {
 	let anim = 0;
 	let saveTimer: ReturnType<typeof setTimeout> | undefined;
 	let restored = false;
-	/** The keyboard's zoom (zoomIn) is for typing, not one to remember. */
-	let transient = false;
+	/** The keyboard's zoom (zoomIn), for typing and not one to remember: the tapped
+	 * desktop point (a fraction of the desktop), where it was in the window (a fraction
+	 * of the window), and what to call after the view changes. Null otherwise. */
+	let typing: {
+		fx: number;
+		fy: number;
+		sx: number;
+		sy: number;
+		done?: () => void;
+	} | null = null;
 	const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 	function measure() {
@@ -148,21 +156,41 @@ export function createZoom(app: App) {
 		anim = requestAnimationFrame(step);
 	}
 
+	/** The desktop was laid out again (the window turned or changed size) while zoomed
+	 * in for typing: zoom to the actual size at the new fit scale, with the tapped point
+	 * where it was in the window, and let the keyboard lay out again. */
+	function retype(t: NonNullable<typeof typing>) {
+		stop();
+		const nz = limit(READABLE_CSS_PX_PER_DESK_PX / app.view.scale);
+		show(
+			clamp(
+				nz,
+				t.sx * window.innerWidth - box.x - nz * t.fx * box.w,
+				t.sy * window.innerHeight - box.y - nz * t.fy * box.h
+			)
+		);
+		t.done?.();
+	}
+
 	/** Remember the zoom as CSS pixels per desktop pixel and the desktop point at the
 	 * window's center, so it carries over to another window size or desktop size. */
 	function save() {
-		if (!app.isTouch || !restored || transient) return;
+		if (!app.isTouch || !restored || typing) return;
+		// Worked out now, not when the timer fires: by then the keyboard may have zoomed in
+		// for typing, which isn't to be remembered.
+		const value =
+			z === 1
+				? null
+				: JSON.stringify({
+						k: z * app.view.scale,
+						x: (window.innerWidth / 2 - box.x - tx) / z / box.w,
+						y: (window.innerHeight / 2 - box.y - ty) / z / box.h,
+					});
 		clearTimeout(saveTimer);
 		saveTimer = setTimeout(() => {
 			try {
-				if (z === 1) return localStorage.removeItem(ZOOM_KEY);
-				measure();
-				const fx = (window.innerWidth / 2 - box.x - tx) / z / box.w,
-					fy = (window.innerHeight / 2 - box.y - ty) / z / box.h;
-				localStorage.setItem(
-					ZOOM_KEY,
-					JSON.stringify({ k: z * app.view.scale, x: fx, y: fy })
-				);
+				if (value === null) localStorage.removeItem(ZOOM_KEY);
+				else localStorage.setItem(ZOOM_KEY, value);
 			} catch {}
 		}, SAVE_DELAY_MS);
 	}
@@ -189,7 +217,7 @@ export function createZoom(app: App) {
 		begin(x: number, y: number, spread: number) {
 			stop();
 			changes++;
-			transient = false;
+			typing = null;
 			measure();
 			from = { z, tx, ty, x, y, spread: Math.max(1, spread) };
 		},
@@ -219,7 +247,7 @@ export function createZoom(app: App) {
 		 * desktop's actual size (at least MIN_TOGGLE_ZOOM) around (x, y). */
 		toggle(x: number, y: number) {
 			changes++;
-			transient = false;
+			typing = null;
 			if (z > 1) return animateTo(fitView());
 			const nz = Math.max(
 				MIN_TOGGLE_ZOOM,
@@ -234,15 +262,21 @@ export function createZoom(app: App) {
 			if (z !== 1) return false;
 			const nz = limit(READABLE_CSS_PX_PER_DESK_PX / app.view.scale);
 			if (nz <= 1) return false;
-			transient = true;
+			measure();
+			typing = {
+				fx: (x - box.x - tx) / z / box.w,
+				fy: (y - box.y - ty) / z / box.h,
+				sx: x / window.innerWidth,
+				sy: y / window.innerHeight,
+				done,
+			};
 			animateTo(around(x, y, nz), done);
 			return true;
 		},
 		/** Zoom out to fit the desktop. */
 		fit() {
-			if (z === 1) return;
-			transient = false;
-			animateTo(fitView());
+			typing = null;
+			if (z !== 1) animateTo(fitView());
 		},
 		/** Changes to the zoom the user asked for so far. */
 		changes: () => changes,
@@ -250,6 +284,7 @@ export function createZoom(app: App) {
 		relayout() {
 			measure();
 			if (!restored) return restore();
+			if (typing) return retype(typing);
 			if (anim) return;
 			set(z, tx, ty);
 		},
