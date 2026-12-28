@@ -1,5 +1,9 @@
 # Native macOS client: a desk-side device multiplexer
 
+> **The build plan is in [voxl Desktop](voxl-desktop.md):** scope, UX, scaling to many
+> machines, architecture, server changes and tickets. This document is the research behind
+> it. Where they disagree, the build plan wins.
+
 Status: design proposal, nothing implemented. December 2026, against `main` at
 `aaa3e6d` (voxl 0.4.1) and the open pull requests named below.
 
