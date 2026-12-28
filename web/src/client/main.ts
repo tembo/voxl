@@ -96,7 +96,7 @@ function main() {
 		typeof MediaStreamTrackGenerator !== 'undefined';
 	const video = createVideo(app, canvas, useVideo, () => {
 		cursor.apply();
-		zoom.fit();
+		zoom.relayout();
 	});
 	const clipboard = createClipboard(app);
 	const audio = createAudio(app);
@@ -106,7 +106,9 @@ function main() {
 		clipboard.flush();
 	};
 	const keys = setupKeyboard(app, clipboard, onInteract);
-	const touchKeyboard = app.isTouch ? setupTouchKeyboard(app, keys) : undefined;
+	const touchKeyboard = app.isTouch
+		? setupTouchKeyboard(app, keys, zoom)
+		: undefined;
 	const pointer = setupPointer(app, zoom, onInteract, touchKeyboard);
 	const updateDisplays = setupToolbar(app, video.layout, pointer.setTrackpad);
 	const files = createFiles(app);
