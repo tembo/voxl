@@ -87,6 +87,8 @@ hyper-util = { version = "0.1", features = [
 	"http1",
 	"http2",
 ] }
+# Opt-in mDNS/Bonjour advertising (src/mdns.rs): pure Rust, no Avahi/Bonjour daemon needed.
+mdns-sd = { version = "0.23", default-features = false, features = ["logging"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["fs", "poll", "time"] }
@@ -129,6 +131,7 @@ windows = { version = "0.61", features = [
 	"Win32_System_Memory",
 	"Win32_System_Ole",
 	"Win32_System_StationsAndDesktops",
+	"Win32_System_SystemInformation",
 	"Win32_System_Threading",
 	"Win32_System_Variant",
 	"Win32_UI_HiDpi",

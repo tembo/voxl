@@ -19,6 +19,8 @@ Server:
                                 and kept (VOXL_TLS_DIR, else %LOCALAPPDATA%\\voxl or
                                 ~/.config/voxl)
   --tls-cert, --tls-key         serve HTTPS with this PEM certificate chain and key
+  --advertise                   announce voxl on the local network over
+                                mDNS/Bonjour as _voxl._tcp (default false)
 
 Login:
   --enable-basic-auth           ask for a password (default true)

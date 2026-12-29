@@ -25,6 +25,7 @@ mod input;
 mod login;
 #[cfg(target_os = "macos")]
 mod mac;
+mod mdns;
 mod mic;
 mod mp4;
 mod record;
@@ -143,6 +144,13 @@ async fn serve(a: HashMap<String, String>) {
         .cloned()
         .unwrap_or_else(|| default_addr.into());
     let port: u16 = a.get("port").and_then(|p| p.parse().ok()).unwrap_or(6901);
+    let advertise = truthy(a.get("advertise"), false);
+    if advertise {
+        if let Err(e) = mdns::check_addr_arg(&addr) {
+            log::error!("{e}");
+            std::process::exit(1);
+        }
+    }
     let ncpu = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4) as u32;
@@ -426,6 +434,27 @@ async fn serve(a: HashMap<String, String>) {
     let listener = tokio::net::TcpListener::bind((addr.as_str(), port))
         .await
         .expect("bind");
+    let bound = listener.local_addr().expect("local_addr");
+    let port = bound.port();
+    let advertiser = if advertise {
+        let only_v6 = bound.is_ipv6() && mdns::listener_only_v6(&listener);
+        let target = match mdns::select_target(bound.ip(), only_v6) {
+            Ok(t) => t,
+            Err(e) => {
+                log::error!("{e}");
+                std::process::exit(1);
+            }
+        };
+        match mdns::start(target, port, tls.as_ref().map(|t| t.fingerprint.as_str())) {
+            Ok(adv) => Some(adv),
+            Err(e) => {
+                log::warn!("mDNS advertising unavailable: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     log::info!("listening on {scheme}://{addr}:{port}");
     // Where to point a browser on this machine.
     let page = match addr.as_str() {
@@ -458,11 +487,17 @@ async fn serve(a: HashMap<String, String>) {
         if let Some(tx) = shutdown_hub.input.lock().as_ref() {
             let _ = tx.send(input::InputEvent::Shutdown);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if let Some(adv) = advertiser {
+            adv.begin_withdraw();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            adv.finish_shutdown();
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
         std::process::exit(0);
     });
-    if let Some(config) = tls {
-        return tls::serve(listener, app, config).await;
+    if let Some(tls) = tls {
+        return tls::serve(listener, app, tls.config).await;
     }
     use axum::serve::ListenerExt;
     let listener = listener.tap_io(|tcp| {
