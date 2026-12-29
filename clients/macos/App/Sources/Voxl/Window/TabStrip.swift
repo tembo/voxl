@@ -278,9 +278,9 @@ private final class AddButton: NSButton {
     init() {
         super.init(frame: .zero)
         isBordered = false
-        // The size and weight of the tabs' names.
+        // The weight of the tabs' names, a little larger.
         image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add Machine")?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
         toolTip = "Add Machine"
         addTrackingArea(NSTrackingArea(
             rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
@@ -294,6 +294,8 @@ private final class AddButton: NSButton {
     override func mouseExited(with event: NSEvent) { isHovered = false }
 
     private func updateColor() {
-        contentTintColor = !isInActiveWindow ? NSColor(white: 0.325, alpha: 1) : isHovered ? .labelColor : .secondaryLabelColor
+        // At rest, a step brighter than the secondary label colour.
+        contentTintColor = !isInActiveWindow ? NSColor(white: 0.325, alpha: 1)
+            : isHovered ? .labelColor : NSColor(white: 0.65, alpha: 1)
     }
 }
