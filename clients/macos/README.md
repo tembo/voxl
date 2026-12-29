@@ -5,7 +5,7 @@ SwiftUI, VideoToolbox and Metal; no web views and no dependencies. It needs macO
 speaks the same WebSocket protocol as the browser client, so any voxl server works.
 
 ```sh
-./build.sh                     # makes "build/voxl Desktop.app" (Xcode 16.3 or later)
+./build.sh                     # makes "build/voxl Desktop.app" (built with Xcode 27; needs Swift 6)
 open "build/voxl Desktop.app"
 cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 ```
