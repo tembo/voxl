@@ -269,34 +269,31 @@ private final class TabButton: NSView, NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool { item.action != #selector(closeOthers) || strip.hasOthers }
 }
 
-/// The + at the end of the tabs.
+/// The + at the end of the tabs: just the symbol, brighter while the pointer is over it.
 @MainActor
 private final class AddButton: NSButton {
-    var isInActiveWindow = true {
-        didSet {
-            contentTintColor = NSColor(white: isInActiveWindow ? 0.92 : 0.325, alpha: 1)
-            needsDisplay = true
-        }
-    }
+    var isInActiveWindow = true { didSet { updateColor() } }
+    private var isHovered = false { didSet { updateColor() } }
 
     init() {
         super.init(frame: .zero)
         isBordered = false
+        // The size and weight of the tabs' names.
         image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add Machine")?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
-        contentTintColor = NSColor(white: 0.92, alpha: 1)
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
         toolTip = "Add Machine"
+        addTrackingArea(NSTrackingArea(
+            rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
+        updateColor()
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
 
     override var mouseDownCanMoveWindow: Bool { false }
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
 
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor(white: isHighlighted ? 0.2 : 0.075, alpha: 1).setFill()
-        NSBezierPath(ovalIn: bounds).fill()
-        NSColor(white: isInActiveWindow ? 0.145 : 0.075, alpha: 1).setStroke()
-        NSBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5)).stroke()
-        super.draw(dirtyRect)
+    private func updateColor() {
+        contentTintColor = !isInActiveWindow ? NSColor(white: 0.325, alpha: 1) : isHovered ? .labelColor : .secondaryLabelColor
     }
 }

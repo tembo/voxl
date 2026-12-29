@@ -74,7 +74,7 @@ final class TitleBar: NSView {
         symbols.frame = lights.reduce(.null) { $0.union($1.frame) }
         let left = Self.lightsX + 3 * Self.lightsStep + 7
         centre(switcher, x: left, size: NSSize(width: min(switcher.fittingSize.width, 200), height: 24))
-        let tabsX = switcher.frame.maxX + 10
+        let tabsX = switcher.frame.maxX + MachineView.margin
         centre(tabs, x: tabsX, size: NSSize(width: max(bounds.width - MachineView.margin - tabsX, 0), height: TabStrip.height))
     }
 
