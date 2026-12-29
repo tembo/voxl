@@ -8,8 +8,8 @@
 //! Secrets (passwords, tokens, sign-in links, user names) are never advertised, and
 //! clients treat TXT records as hints rather than proof of identity.
 
-use mdns_sd::{DaemonStatus, IfKind, RunningState, ServiceDaemon, ServiceInfo};
-use std::net::IpAddr;
+use mdns_sd::{DaemonStatus, IfKind, IfPredicate, RunningState, ServiceDaemon, ServiceInfo};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 /// DNS-SD service type with mDNS `.local.` domain.
@@ -23,13 +23,17 @@ const MAX_LABEL_BYTES: usize = 63;
 pub enum Target {
     /// Listening on `0.0.0.0`: advertise all non-loopback IPv4 addresses.
     AllV4,
-    /// Listening on `::` with `IPV6_V6ONLY = 1`: advertise all non-loopback IPv6 addresses.
+    /// Listening on `::` with `IPV6_V6ONLY = 1`: advertise all non-loopback,
+    /// non-link-local IPv6 addresses.
     AllV6,
-    /// Listening on `::` dual-stack (`IPV6_V6ONLY = 0`): advertise all non-loopback IPv4
-    /// and IPv6 addresses.
+    /// Listening on `::` dual-stack (`IPV6_V6ONLY = 0`): advertise all non-loopback
+    /// IPv4 and non-link-local IPv6 addresses.
     AllV4AndV6,
     /// Listening on a specific address: advertise only that address.
-    Specific(IpAddr),
+    /// When `scope_id` is set (from a scoped IPv6 socket such as `fe80::123%lan2`),
+    /// mDNS announces only on that interface index even if another interface shares
+    /// the same address.
+    Specific { ip: IpAddr, scope_id: Option<u32> },
 }
 
 impl Target {
@@ -38,7 +42,11 @@ impl Target {
             Target::AllV4 => "non-loopback IPv4 addresses".into(),
             Target::AllV6 => "non-loopback IPv6 addresses".into(),
             Target::AllV4AndV6 => "non-loopback IPv4 and IPv6 addresses".into(),
-            Target::Specific(ip) => ip.to_string(),
+            Target::Specific {
+                ip,
+                scope_id: Some(idx),
+            } => format!("{ip} (interface index {idx})"),
+            Target::Specific { ip, scope_id: None } => ip.to_string(),
         }
     }
 }
@@ -88,34 +96,76 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
 /// fail fast with a clear message.
 pub fn check_addr_arg(addr: &str) -> Result<(), String> {
     let trimmed = addr.trim().trim_matches(|c| c == '[' || c == ']');
-    let lower = trimmed.to_ascii_lowercase();
+    let without_scope = trimmed.split_once('%').map_or(trimmed, |(ip, _)| ip);
+    let lower = without_scope.to_ascii_lowercase();
     if lower == "localhost"
         || lower.ends_with(".localhost")
-        || trimmed.parse::<IpAddr>().is_ok_and(is_loopback_ip)
+        || without_scope.parse::<IpAddr>().is_ok_and(is_loopback_ip)
     {
         return Err(loopback_refusal(addr));
     }
     Ok(())
 }
 
-/// Picks which addresses to advertise from the listener's bound IP and, for IPv6
-/// wildcard listeners, whether `IPV6_V6ONLY` is enabled on the socket.
-pub fn select_target(bound_ip: IpAddr, only_v6: bool) -> Result<Target, String> {
-    if is_loopback_ip(bound_ip) {
-        return Err(loopback_refusal(&bound_ip.to_string()));
+/// Picks which addresses to advertise from the listener's bound socket address (including
+/// any IPv6 scope ID) and, for IPv6 wildcard listeners, whether `IPV6_V6ONLY` is enabled.
+pub fn select_target(bound: SocketAddr, only_v6: bool) -> Result<Target, String> {
+    if is_loopback_ip(bound.ip()) {
+        return Err(loopback_refusal(&bound.ip().to_string()));
     }
-    match bound_ip {
-        IpAddr::V4(v4) if v4.is_unspecified() => Ok(Target::AllV4),
-        IpAddr::V6(v6) if v6.is_unspecified() => Ok(if only_v6 {
+    match bound {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => Ok(Target::AllV4),
+        SocketAddr::V4(v4) => Ok(Target::Specific {
+            ip: IpAddr::V4(*v4.ip()),
+            scope_id: None,
+        }),
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => Ok(if only_v6 {
             Target::AllV6
         } else {
             Target::AllV4AndV6
         }),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => Ok(Target::Specific(IpAddr::V4(v4))),
-            None => Ok(Target::Specific(IpAddr::V6(v6))),
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => Ok(Target::Specific {
+                ip: IpAddr::V4(v4),
+                scope_id: None,
+            }),
+            None => Ok(Target::Specific {
+                ip: IpAddr::V6(*v6.ip()),
+                scope_id: (v6.scope_id() != 0).then_some(v6.scope_id()),
+            }),
         },
-        IpAddr::V4(v4) => Ok(Target::Specific(IpAddr::V4(v4))),
+    }
+}
+
+/// Whether `v6` is an IPv6 unicast link-local address (`fe80::/10`, RFC 4291).
+/// Written explicitly because `Ipv6Addr::is_unicast_link_local` is unstable on Rust 1.86.
+fn is_ipv6_link_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// The `mdns-sd` interface selector for a specific bound address.
+/// Preserves the IPv6 interface index when present so duplicate link-local addresses on
+/// different interfaces cannot pick the wrong link.
+fn specific_if_kind(ip: IpAddr, scope_id: Option<u32>) -> IfKind {
+    match (ip, scope_id) {
+        (IpAddr::V6(_), Some(idx)) => IfKind::IndexV6(idx),
+        _ => IfKind::Addr(ip),
+    }
+}
+
+/// Which interface addresses `enable_addr_auto()` may insert for a wildcard listener.
+///
+/// `mdns-sd` stores `ServiceInfo` addresses in an unscoped `HashSet<IpAddr>` and filters
+/// per-interface announcements by subnet prefix (`fe80::/64`), which leaks one interface's
+/// link-local IPv6 address into another interface's announcements. Excluding `fe80::/10` on
+/// wildcard IPv6 listeners prevents cross-interface link-local leakage; a scoped `--addr`
+/// (`fe80::...%iface`) still advertises its link-local address on that interface only.
+fn wildcard_addr_allowed(target: &Target, ip: IpAddr) -> bool {
+    match target {
+        Target::AllV4 => ip.is_ipv4(),
+        Target::AllV6 => matches!(ip, IpAddr::V6(v6) if !is_ipv6_link_local(v6)),
+        Target::AllV4AndV6 => !matches!(ip, IpAddr::V6(v6) if is_ipv6_link_local(v6)),
+        Target::Specific { .. } => false,
     }
 }
 
@@ -211,12 +261,12 @@ fn configure_and_register(
                 .disable_interface(vec![IfKind::LoopbackV4, IfKind::LoopbackV6])
                 .map_err(|e| format!("configuring mDNS interfaces: {e}"))?;
         }
-        Target::Specific(ip) => {
+        Target::Specific { ip, scope_id } => {
             daemon
                 .disable_interface(IfKind::All)
                 .map_err(|e| format!("configuring mDNS interfaces: {e}"))?;
             daemon
-                .enable_interface(IfKind::Addr(*ip))
+                .enable_interface(specific_if_kind(*ip, *scope_id))
                 .map_err(|e| format!("enabling mDNS interface for {ip}: {e}"))?;
         }
     }
@@ -231,7 +281,7 @@ fn configure_and_register(
         return Err("mDNS daemon exited during startup".into());
     };
     check_required_sockets(target, &state)?;
-    if let Target::Specific(ip) = target {
+    if let Target::Specific { ip, .. } = target {
         if state.enabled_intfs().is_empty() {
             log::warn!(
                 "mDNS advertising: no multicast-capable interface has address {ip}; \
@@ -264,7 +314,7 @@ fn configure_and_register(
             info.set_interfaces(vec![IfKind::IPv4]);
             info
         }
-        Target::AllV6 => {
+        Target::AllV6 | Target::AllV4AndV6 => {
             let mut info = ServiceInfo::new(
                 SERVICE_TYPE,
                 &instance,
@@ -275,20 +325,13 @@ fn configure_and_register(
             )
             .map_err(|e| format!("building mDNS service info: {e}"))?
             .enable_addr_auto();
-            info.set_interfaces(vec![IfKind::IPv6]);
+            let pred_target = target.clone();
+            info.set_interfaces(vec![IfKind::Predicate(IfPredicate::new(move |intf| {
+                wildcard_addr_allowed(&pred_target, intf.ip())
+            }))]);
             info
         }
-        Target::AllV4AndV6 => ServiceInfo::new(
-            SERVICE_TYPE,
-            &instance,
-            &host_name,
-            (),
-            port,
-            prop_refs.as_slice(),
-        )
-        .map_err(|e| format!("building mDNS service info: {e}"))?
-        .enable_addr_auto(),
-        Target::Specific(ip) => ServiceInfo::new(
+        Target::Specific { ip, .. } => ServiceInfo::new(
             SERVICE_TYPE,
             &instance,
             &host_name,
@@ -313,8 +356,22 @@ fn configure_and_register(
 }
 
 fn check_required_sockets(target: &Target, state: &RunningState) -> Result<(), String> {
-    let need_v4 = matches!(target, Target::AllV4 | Target::Specific(IpAddr::V4(_)));
-    let need_v6 = matches!(target, Target::AllV6 | Target::Specific(IpAddr::V6(_)));
+    let need_v4 = matches!(
+        target,
+        Target::AllV4
+            | Target::Specific {
+                ip: IpAddr::V4(_),
+                ..
+            }
+    );
+    let need_v6 = matches!(
+        target,
+        Target::AllV6
+            | Target::Specific {
+                ip: IpAddr::V6(_),
+                ..
+            }
+    );
     if need_v4 && !state.ipv4_socket().is_bound() {
         return Err(format!(
             "IPv4 mDNS socket unavailable: {}",
@@ -336,10 +393,14 @@ fn check_required_sockets(target: &Target, state: &RunningState) -> Result<(), S
 /// labels stay within DNS's 63-byte label limit.
 pub(crate) fn format_names(raw: &str) -> (String, String) {
     let trimmed = raw.trim().trim_matches('.');
-    let without_local = if trimmed.len() > ".local".len()
-        && trimmed[trimmed.len() - ".local".len()..].eq_ignore_ascii_case(".local")
+    // Compare on raw bytes so multi-byte UTF-8 characters before the last 6 bytes can
+    // never be sliced mid-character; when the ASCII `.local` suffix matches, `len - 6`
+    // is guaranteed to be a UTF-8 char boundary.
+    let suffix = b".local";
+    let without_local = if trimmed.len() > suffix.len()
+        && trimmed.as_bytes()[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
     {
-        &trimmed[..trimmed.len() - ".local".len()]
+        &trimmed[..trimmed.len() - suffix.len()]
     } else if trimmed.eq_ignore_ascii_case("local") {
         ""
     } else {
@@ -442,7 +503,7 @@ fn system_hostname() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     #[test]
     fn txt_records_without_tls_are_minimal_and_omit_fp() {
@@ -476,27 +537,101 @@ mod tests {
     #[test]
     fn address_selection_matches_listener_reachability() {
         assert_eq!(
-            select_target(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false),
+            select_target(
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 6901)),
+                false
+            ),
             Ok(Target::AllV4)
         );
         assert_eq!(
-            select_target(IpAddr::V6(Ipv6Addr::UNSPECIFIED), false),
+            select_target(
+                SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 6901, 0, 0)),
+                false
+            ),
             Ok(Target::AllV4AndV6)
         );
         assert_eq!(
-            select_target(IpAddr::V6(Ipv6Addr::UNSPECIFIED), true),
+            select_target(
+                SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 6901, 0, 0)),
+                true
+            ),
             Ok(Target::AllV6)
         );
 
         let lan_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
-        assert_eq!(select_target(lan_v4, false), Ok(Target::Specific(lan_v4)));
+        assert_eq!(
+            select_target(SocketAddr::new(lan_v4, 6901), false),
+            Ok(Target::Specific {
+                ip: lan_v4,
+                scope_id: None
+            })
+        );
 
-        let lan_v6 = IpAddr::V6("fd00::42".parse().unwrap());
-        assert_eq!(select_target(lan_v6, true), Ok(Target::Specific(lan_v6)));
+        let lan_v6: Ipv6Addr = "fd00::42".parse().unwrap();
+        assert_eq!(
+            select_target(SocketAddr::V6(SocketAddrV6::new(lan_v6, 6901, 0, 0)), true),
+            Ok(Target::Specific {
+                ip: IpAddr::V6(lan_v6),
+                scope_id: None
+            })
+        );
 
         // IPv4-mapped IPv6 address resolves to its IPv4 equivalent for A records.
-        let mapped: IpAddr = "::ffff:192.168.1.42".parse().unwrap();
-        assert_eq!(select_target(mapped, false), Ok(Target::Specific(lan_v4)));
+        let mapped: Ipv6Addr = "::ffff:192.168.1.42".parse().unwrap();
+        assert_eq!(
+            select_target(SocketAddr::V6(SocketAddrV6::new(mapped, 6901, 0, 0)), false),
+            Ok(Target::Specific {
+                ip: lan_v4,
+                scope_id: None
+            })
+        );
+    }
+
+    #[test]
+    fn scoped_ipv6_listener_preserves_interface_index() {
+        let ll: Ipv6Addr = "fe80::123".parse().unwrap();
+        let scoped = SocketAddr::V6(SocketAddrV6::new(ll, 6901, 0, 7));
+        assert_eq!(
+            select_target(scoped, false),
+            Ok(Target::Specific {
+                ip: IpAddr::V6(ll),
+                scope_id: Some(7),
+            })
+        );
+        assert!(matches!(
+            specific_if_kind(IpAddr::V6(ll), Some(7)),
+            IfKind::IndexV6(7)
+        ));
+        assert!(matches!(
+            specific_if_kind(IpAddr::V6(ll), None),
+            IfKind::Addr(ip) if ip == IpAddr::V6(ll)
+        ));
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
+        assert!(matches!(
+            specific_if_kind(v4, None),
+            IfKind::Addr(ip) if ip == v4
+        ));
+        assert!(check_addr_arg("fe80::123%lan2").is_ok());
+    }
+
+    #[test]
+    fn wildcard_ipv6_excludes_link_local_addresses() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
+        let ula = IpAddr::V6("fd00:1::111".parse().unwrap());
+        let gua = IpAddr::V6("2001:db8::1".parse().unwrap());
+        let ll1 = IpAddr::V6("fe80::111".parse().unwrap());
+        let ll2 = IpAddr::V6("febf::222".parse().unwrap());
+
+        for target in [Target::AllV6, Target::AllV4AndV6] {
+            assert!(!wildcard_addr_allowed(&target, ll1), "{target:?}");
+            assert!(!wildcard_addr_allowed(&target, ll2), "{target:?}");
+            assert!(wildcard_addr_allowed(&target, ula), "{target:?}");
+            assert!(wildcard_addr_allowed(&target, gua), "{target:?}");
+        }
+        assert!(!wildcard_addr_allowed(&Target::AllV6, v4));
+        assert!(wildcard_addr_allowed(&Target::AllV4AndV6, v4));
+        assert!(wildcard_addr_allowed(&Target::AllV4, v4));
+        assert!(!wildcard_addr_allowed(&Target::AllV4, ula));
     }
 
     #[test]
@@ -507,6 +642,7 @@ mod tests {
             "127.255.255.254",
             "::1",
             "[::1]",
+            "::1%lo",
             "::ffff:127.0.0.1",
             "localhost",
             "LOCALHOST",
@@ -519,7 +655,14 @@ mod tests {
             );
         }
 
-        for arg in ["0.0.0.0", "::", "192.168.1.42", "10.0.2.15", "fd00::1"] {
+        for arg in [
+            "0.0.0.0",
+            "::",
+            "192.168.1.42",
+            "10.0.2.15",
+            "fd00::1",
+            "fe80::123%lan2",
+        ] {
             assert!(check_addr_arg(arg).is_ok(), "{arg}");
         }
 
@@ -529,7 +672,7 @@ mod tests {
             IpAddr::V6(Ipv6Addr::LOCALHOST),
             "::ffff:127.0.0.1".parse().unwrap(),
         ] {
-            let err = select_target(ip, false).expect_err(&ip.to_string());
+            let err = select_target(SocketAddr::new(ip, 6901), false).expect_err(&ip.to_string());
             assert!(
                 err.contains("--addr=0.0.0.0"),
                 "expected actionable flag hint for {ip}, got: {err}"
@@ -577,5 +720,32 @@ mod tests {
         let (inst, host) = format_names(&long_ascii);
         assert_eq!(inst.len(), MAX_LABEL_BYTES);
         assert_eq!(host, format!("{}.local.", "a".repeat(MAX_LABEL_BYTES)));
+    }
+
+    #[test]
+    fn format_names_handles_non_ascii_hostnames_without_panicking() {
+        // 7 UTF-8 bytes (`é` is 2 bytes), so `len - ".local".len() == 1` falls inside `é`.
+        assert_eq!(
+            format_names("éabcde"),
+            ("éabcde".to_string(), "abcde.local.".to_string())
+        );
+        // 4-byte emoji + 5 ASCII bytes: `len - 6 == 3` falls inside `🎉`.
+        assert_eq!(
+            format_names("🎉abcde"),
+            ("🎉abcde".to_string(), "abcde.local.".to_string())
+        );
+        // Non-ASCII prefix with a real `.local` suffix still strips `.local`.
+        assert_eq!(
+            format_names("café.local"),
+            ("café".to_string(), "caf.local.".to_string())
+        );
+        assert_eq!(
+            format_names("café.LOCAL."),
+            ("café".to_string(), "caf.local.".to_string())
+        );
+        assert_eq!(
+            format_names("é.local"),
+            ("é".to_string(), "voxl.local.".to_string())
+        );
     }
 }

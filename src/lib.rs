@@ -438,7 +438,7 @@ async fn serve(a: HashMap<String, String>) {
     let port = bound.port();
     let advertiser = if advertise {
         let only_v6 = bound.is_ipv6() && mdns::listener_only_v6(&listener);
-        let target = match mdns::select_target(bound.ip(), only_v6) {
+        let target = match mdns::select_target(bound, only_v6) {
             Ok(t) => t,
             Err(e) => {
                 log::error!("{e}");
