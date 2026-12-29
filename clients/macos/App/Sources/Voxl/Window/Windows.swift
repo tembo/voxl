@@ -13,6 +13,7 @@ final class Windows: NSObject, NSWindowDelegate {
     private var empty: MachineWindow?
     /// Machines whose windows closed in this turn of the run loop.
     private var closing: [UUID] = []
+    private var isQuitting = false
 
     init(model: AppModel) {
         self.model = model
@@ -84,8 +85,14 @@ final class Windows: NSObject, NSWindowDelegate {
         if window.tabGroup?.isTabBarVisible != true { window.toggleTabBar(nil) }
     }
 
-    func remember() {
-        guard !machines.isEmpty else { return }
+    /// Remembers the tabs one last time: AppKit ungroups the windows as the app goes.
+    func quit() {
+        remember()
+        isQuitting = true
+    }
+
+    private func remember() {
+        guard !isQuitting, closing.isEmpty, !machines.isEmpty else { return }
         let front = machines.first { $0.tabGroup?.selectedWindow === $0 || $0.isKeyWindow }
         model.setTabs(tabs.compactMap { $0.session?.id }, selected: front?.session?.id)
         front?.saveFrame(usingName: MachineWindow.frameName)
@@ -131,14 +138,16 @@ final class Windows: NSObject, NSWindowDelegate {
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard let window = notification.object as? MachineWindow else { return }
         window.session?.setVisible(window.occlusionState.contains(.visible))
-        if window.isKeyWindow { remember() }
     }
+
+    func windowDidBecomeKey(_ notification: Notification) { remember() }
 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? MachineWindow, let id = window.session?.id else { return }
         // Closing the whole window closes its tabs one by one, all in one go.
         if closing.isEmpty {
-            remember()
+            // The selection is changing already; the last one remembered is right.
+            model.setTabs(tabs.compactMap { $0.session?.id }, selected: model.library.selected)
             DispatchQueue.main.async { [self] in finishClosing() }
         }
         closing.append(id)
