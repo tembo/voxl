@@ -8,6 +8,9 @@ struct MachineView: View {
     let model: AppModel
     let windows: Windows
 
+    /// Black to the left, right and bottom of the area.
+    static let margin: CGFloat = 8
+
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let isLive = session?.isLive == true
@@ -38,7 +41,7 @@ struct MachineView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding([.horizontal, .bottom], 8)
+        .padding([.horizontal, .bottom], Self.margin)
         .background(.black, ignoresSafeAreaEdges: .all)
     }
 

@@ -67,6 +67,29 @@ final class MachineWindow: NSWindow, NSToolbarDelegate {
         content.addSubview(black, positioned: .below, relativeTo: nil)
     }
 
+    // MARK: Size
+
+    /// What the toolbar and the tab bar take of the window's height.
+    var barsHeight: CGFloat { frame.height - contentLayoutRect.height }
+
+    /// The window size, up to `limit`, that leaves only the thin margin around the desktop.
+    /// Goes by the width, unless the desktop would be too tall for the limit.
+    func size(width: CGFloat, limit: NSSize) -> NSSize {
+        guard let desktop = session?.desktop, desktop.width > 0, desktop.height > 0 else { return frame.size }
+        let aspect = desktop.width / desktop.height
+        let sides = 2 * MachineView.margin, rest = barsHeight + MachineView.margin
+        let width = max(min(width, limit.width), contentMinSize.width)
+        let height = ((width - sides) / aspect).rounded() + rest
+        guard height > limit.height else { return NSSize(width: width, height: height) }
+        return NSSize(
+            width: max(((limit.height - rest) * aspect).rounded() + sides, contentMinSize.width), height: limit.height)
+    }
+
+    override func toggleTabBar(_ sender: Any?) {
+        super.toggleTabBar(sender)
+        windows.fit(self)
+    }
+
     // MARK: Title, tab and switcher
 
     /// Fills in what depends on the machines, now and whenever one of them changes.
@@ -74,6 +97,7 @@ final class MachineWindow: NSWindow, NSToolbarDelegate {
         withObservationTracking {
             title = session?.machine.name ?? "voxl Desktop"
             if let session {
+                if session.isLive, session.desktop.width > 0 { windows.fit(self) }
                 let dot = NSImageView(image: session.state.dot)
                 dot.toolTip = session.state.label
                 tab.accessoryView = dot

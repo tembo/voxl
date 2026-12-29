@@ -14,6 +14,10 @@ final class Windows: NSObject, NSWindowDelegate {
     /// Machines whose windows closed in this turn of the run loop.
     private var closing: [UUID] = []
     private var isQuitting = false
+    /// The desktop and bars a window was last sized for, and the width it got.
+    private var fitted: (desktop: CGSize, bars: CGFloat, width: CGFloat)?
+    /// The width the user chose, for when a tall desktop's window had to be narrower.
+    private var chosenWidth: CGFloat = 0
 
     init(model: AppModel) {
         self.model = model
@@ -98,6 +102,48 @@ final class Windows: NSObject, NSWindowDelegate {
         front?.saveFrame(usingName: MachineWindow.frameName)
     }
 
+    // MARK: Size
+
+    /// Gives the window the shape of its desktop, so there are no bars beside it. Only when
+    /// the desktop or the bars changed: otherwise the size is the user's, or a tile's.
+    func fit(_ window: MachineWindow) {
+        // Next turn: a tab that's just been shown or added isn't laid out yet.
+        DispatchQueue.main.async { [self] in
+            guard let session = window.session, session.isLive, !window.styleMask.contains(.fullScreen),
+                  window.tabGroup?.selectedWindow ?? window === window, let screen = window.screen?.visibleFrame
+            else { return }
+            let old = window.frame, bars = window.barsHeight
+            if let fitted, fitted.desktop == session.desktop, fitted.bars == bars { return }
+            if old.width != fitted?.width { chosenWidth = old.width }
+            let size = window.size(width: chosenWidth, limit: screen.size)
+            fitted = (session.desktop, bars, size.width)
+            window.setFrame(
+                NSRect(
+                    x: max(min(old.minX, screen.maxX - size.width), screen.minX),
+                    y: max(old.maxY - size.height, screen.minY), width: size.width, height: size.height),
+                display: true)
+        }
+    }
+
+    /// Resizing keeps the desktop's shape. Dragging the top or bottom edge goes by the height.
+    func windowWillResize(_ sender: NSWindow, to size: NSSize) -> NSSize {
+        // Only by the user: AppKit also asks as it gives a tab the size of the one before it.
+        guard let window = sender as? MachineWindow, window.inLiveResize, window.session?.isLive == true,
+              let screen = window.screen?.visibleFrame.size
+        else { return size }
+        let byHeight = size.width == window.frame.width
+        return window.size(
+            width: byHeight ? screen.width : size.width,
+            limit: byHeight ? NSSize(width: screen.width, height: min(size.height, screen.height)) : screen)
+    }
+
+    /// The green button's zoom: as large as the screen allows, in the desktop's shape.
+    func windowWillUseStandardFrame(_ sender: NSWindow, defaultFrame: NSRect) -> NSRect {
+        guard let window = sender as? MachineWindow, window.session?.isLive == true else { return defaultFrame }
+        let size = window.size(width: defaultFrame.width, limit: defaultFrame.size)
+        return NSRect(x: defaultFrame.midX - size.width / 2, y: defaultFrame.maxY - size.height, width: size.width, height: size.height)
+    }
+
     // MARK: Machines
 
     func add() { edit(nil) }
@@ -142,11 +188,17 @@ final class Windows: NSObject, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         remember()
-        (notification.object as? MachineWindow)?.blackenFullScreenToolbar()
+        guard let window = notification.object as? MachineWindow else { return }
+        window.blackenFullScreenToolbar()
+        fit(window)
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
         (notification.object as? MachineWindow)?.blackenFullScreenToolbar()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        if let window = notification.object as? MachineWindow { fit(window) }
     }
 
     /// The last moment the tabs are still as the user left them.
