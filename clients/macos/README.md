@@ -25,10 +25,11 @@ to a certificate of yours to avoid that.
 
 ## Behaviour worth knowing
 
-- Every machine is its own window, and AppKit groups them as tabs. The tab bar, toolbar and
-  sheets are the system's; please don't draw replacements here. The window behind them is
-  black, and the desktop sits in it with a thin margin and a hairline edge.
-- A connected machine's window keeps the shape of its desktop, also while it's resized, so
+- The title bar is one row: the traffic lights, the switcher and the tabs, in a compact
+  `NSToolbar`. AppKit's own tabs always take a second row, so `TabStrip` draws them again with
+  the sizes and greys of the real ones. Everything else up there is the system's. The window
+  is black, and the desktop sits in it with a thin margin and a hairline edge.
+- The window keeps the shape of the selected machine's desktop, also while it's resized, so
   the margin stays thin. In full screen or tiled, a different shape leaves black beside it.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
   when they're shown. Closing a tab disconnects; the machine stays in the switcher.

@@ -1,33 +1,37 @@
 import SwiftUI
 import VoxlKit
 
-/// Everything below the toolbar: a rounded area with a thin black margin, showing the
-/// desktop or what's going on instead.
+/// Everything below the tabs: a rounded area with a thin black margin, showing the selected
+/// machine's desktop or what's going on instead.
 struct MachineView: View {
-    let session: MachineSession?
     let model: AppModel
-    let windows: Windows
+    let window: MainWindow
 
     /// Black to the left, right and bottom of the area.
     static let margin: CGFloat = 8
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        let isLive = session?.isLive == true
+        let selected = model.selected
         ZStack {
             // A message fills the area. A live desktop has its own frame, on the black.
-            if !isLive {
+            if selected?.isLive != true {
                 shape.fill(Color(white: 0.075))
                     .strokeBorder(Self.hairline, lineWidth: 1)
             }
-            if let session {
-                StreamHost(session: session)
+            // Every tab keeps its view, so a machine's last picture is there at once.
+            ForEach(model.tabs) { session in
+                let isShown = session === selected && session.isLive
+                StreamHost(session: session, isSelected: session === selected)
                     .clipShape(shape)
                     .overlay { shape.strokeBorder(Self.hairline, lineWidth: 1).allowsHitTesting(false) }
                     .aspectRatio(session.desktop, contentMode: .fit)
-                    .opacity(isLive ? 1 : 0)
-                    .accessibilityHidden(!isLive)
-                if !isLive { StateView(session: session, model: model) }
+                    .opacity(isShown ? 1 : 0)
+                    .allowsHitTesting(isShown)
+                    .accessibilityHidden(!isShown)
+            }
+            if let selected {
+                if !selected.isLive { StateView(session: selected, model: model).id(selected.id) }
             } else {
                 ContentUnavailableView {
                     Label("No Machines Open", systemImage: "display")
@@ -36,7 +40,7 @@ struct MachineView: View {
                         ? "Add a computer running voxl to see its screen here."
                         : "Choose a machine from the toolbar, or add another.")
                 } actions: {
-                    Button("Add Machine…") { windows.add() }
+                    Button("Add Machine…") { window.edit(nil) }
                 }
             }
         }
@@ -49,14 +53,16 @@ struct MachineView: View {
 }
 
 /// Puts a machine's stream view in the window, and gives it the mouse and keyboard while
-/// it's connected.
+/// it's selected and connected.
 private struct StreamHost: NSViewRepresentable {
     let session: MachineSession
+    let isSelected: Bool
 
     func makeNSView(context: Context) -> StreamView { session.view }
 
     func updateNSView(_ view: StreamView, context: Context) {
-        let takesInput = session.state == .connected
+        // Hidden tabs are still in the window, where AppKit tells them about the mouse.
+        let takesInput = isSelected && session.state == .connected
         view.acceptsInput = takesInput
         // After this update: the window isn't set on the first one.
         DispatchQueue.main.async {

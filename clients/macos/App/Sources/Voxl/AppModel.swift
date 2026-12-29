@@ -3,8 +3,7 @@ import SwiftUI
 import VoxlKit
 import VoxlProtocol
 
-/// The saved machines, and a session for each one that has a tab. The tabs themselves are
-/// windows (Windows.swift).
+/// The saved machines, the open tabs, and a session for each of those.
 @MainActor @Observable
 final class AppModel {
     private(set) var library: Library
@@ -23,23 +22,49 @@ final class AppModel {
 
     // MARK: Tabs
 
-    /// The machine's session, connecting if it has none yet.
-    func open(_ id: UUID) -> MachineSession? {
-        if let session = sessions[id] { return session }
-        guard let machine = library.machines.first(where: { $0.id == id }) else { return nil }
-        return startSession(machine)
+    var tabs: [MachineSession] { library.tabs.compactMap { sessions[$0] } }
+    var selected: MachineSession? { library.selected.flatMap { sessions[$0] } }
+
+    /// Reopens the tabs of the last launch.
+    func restore() {
+        for machine in library.tabs.compactMap({ id in library.machines.first { $0.id == id } }) { startSession(machine) }
+        if selected == nil { library.selected = library.tabs.first }
     }
 
-    /// Disconnects. The machine stays in the switcher.
+    /// Shows a machine, in a new tab if it isn't open.
+    func select(_ id: UUID) {
+        guard library.selected != id || sessions[id] == nil,
+              let machine = library.machines.first(where: { $0.id == id })
+        else { return }
+        if sessions[id] == nil {
+            startSession(machine)
+            library.tabs.append(id)
+        }
+        library.selected = id
+        save()
+    }
+
+    /// Selects the tab this many places further on, going around at the ends.
+    func selectTab(offset: Int) {
+        let tabs = library.tabs
+        guard let i = tabs.firstIndex(where: { $0 == library.selected }) else { return }
+        select(tabs[(i + offset + tabs.count) % tabs.count])
+    }
+
+    /// Closes the tab and disconnects. The machine stays in the switcher.
     func close(_ id: UUID) {
+        guard let i = library.tabs.firstIndex(of: id) else { return }
+        library.tabs.remove(at: i)
+        if library.selected == id {
+            library.selected = library.tabs.isEmpty ? nil : library.tabs[min(i, library.tabs.count - 1)]
+        }
         sessions.removeValue(forKey: id)?.stop()
+        save()
     }
 
-    /// Remembers the tabs for the next launch.
-    func setTabs(_ tabs: [UUID], selected: UUID?) {
-        guard library.tabs != tabs || library.selected != selected else { return }
-        library.tabs = tabs
-        library.selected = selected
+    func moveTab(_ id: UUID, to index: Int) {
+        guard let i = library.tabs.firstIndex(of: id), i != index, library.tabs.indices.contains(index) else { return }
+        library.tabs.insert(library.tabs.remove(at: i), at: index)
         save()
     }
 
@@ -62,7 +87,6 @@ final class AppModel {
     func remove(_ id: UUID) {
         close(id)
         library.machines.removeAll { $0.id == id }
-        library.tabs.removeAll { $0 == id }
         Secrets.setPassword("", for: id)
         save()
     }
@@ -79,7 +103,7 @@ final class AppModel {
         _ = save(machine, password: Secrets.password(for: id) ?? "")
     }
 
-    private func startSession(_ machine: Machine) -> MachineSession {
+    private func startSession(_ machine: Machine) {
         let id = machine.id
         let session = MachineSession(machine: machine)
         session.onPlatform = { [weak self] os in
@@ -95,7 +119,6 @@ final class AppModel {
             // Unless the tab was closed, or a new password was saved, in the meantime.
             if sessions[id] === session, !session.isStarted { session.connect(to: machine, password: password) }
         }
-        return session
     }
 
     private func save() {
