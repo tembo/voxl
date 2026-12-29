@@ -1,11 +1,11 @@
 import AppKit
 import VoxlKit
 
-/// The tabs, in the toolbar. AppKit only puts its own tab bar on a row below the toolbar, so
-/// this is that tab bar drawn again: the sizes, fonts and greys are measured from it.
+/// The tabs, in the title bar. AppKit only puts its own tab bar on a row below that, so this
+/// is that tab bar drawn again: the sizes, fonts and greys are measured from it.
 @MainActor
 final class TabStrip: NSView {
-    private static let height: CGFloat = 28
+    static let height: CGFloat = 28
     private static let inset: CGFloat = 2
     private static let addGap: CGFloat = 4
 
@@ -20,12 +20,6 @@ final class TabStrip: NSView {
         self.model = model
         mainWindow = window
         super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        // With no upper limit on the width, the toolbar gives it all the space there is.
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: Self.height),
-            widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
-        ])
         add.target = self
         add.action = #selector(addMachine)
         addSubview(add)
@@ -169,6 +163,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
     private let dot = NSImageView()
     private let closeButton = NSButton()
     private var isSelected = false
+    private var state = ConnectionState.disconnected
 
     var isHovered = false {
         didSet {
@@ -215,7 +210,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
         self.isSelected = isSelected
         label.stringValue = session.machine.name
         label.font = .systemFont(ofSize: 11, weight: isSelected ? .medium : .regular)
-        dot.image = session.state.dot
+        state = session.state
         toolTip = session.machine.name
         setAccessibilityLabel("\(session.machine.name), \(session.state.label)")
         setAccessibilityValue(isSelected)
@@ -226,6 +221,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
     private func redraw() {
         label.textColor = NSColor(
             white: isInActiveWindow ? (isSelected ? 0.88 : 0.59) : (isSelected ? 0.365 : 0.32), alpha: 1)
+        dot.image = isInActiveWindow ? state.dot : state.dimmedDot
         needsDisplay = true
         superview?.needsDisplay = true
     }

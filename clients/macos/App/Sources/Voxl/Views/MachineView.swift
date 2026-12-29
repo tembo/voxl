@@ -11,7 +11,7 @@ struct MachineView: View {
     static let margin: CGFloat = 8
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: MainWindow.cornerRadius, style: .continuous)
         let selected = model.selected
         ZStack {
             // A message fills the area. A live desktop has its own frame, on the black.
@@ -46,7 +46,6 @@ struct MachineView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding([.horizontal, .bottom], Self.margin)
-        .background(.black, ignoresSafeAreaEdges: .all)
     }
 
     private static let hairline = Color(nsColor: .separatorColor)

@@ -25,10 +25,12 @@ to a certificate of yours to avoid that.
 
 ## Behaviour worth knowing
 
-- The title bar is one row: the traffic lights, the switcher and the tabs, in a compact
-  `NSToolbar`. AppKit's own tabs always take a second row, so `TabStrip` draws them again with
-  the sizes and greys of the real ones. Everything else up there is the system's. The window
-  is black, and the desktop sits in it with a thin margin and a hairline edge.
+- The title bar is one row: the traffic lights, the switcher and the tabs. AppKit's own tabs
+  always take a second row, so `TabStrip` draws them again with the sizes and greys of the
+  real ones.
+- The window has the same corner radius as the desktop in it, `MainWindow.cornerRadius`. A
+  titled window can't change its radius, so this one is borderless and draws its own black
+  shape. The shadow, the edge line and the traffic lights are still the system's.
 - The window keeps the shape of the selected machine's desktop, also while it's resized, so
   the margin stays thin. In full screen or tiled, a different shape leaves black beside it.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
