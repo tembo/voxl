@@ -16,21 +16,21 @@ enum VoxlApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let model = AppModel()
-    private var window: MainWindow?
+    private lazy var windows = Windows(model: model)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.mainMenu = makeMenu()
-        let window = MainWindow(model: model)
-        self.window = window
-        window.makeKeyAndOrderFront(nil)
+        windows.restore()
         NSApp.activate()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        window?.makeKeyAndOrderFront(nil)
+        windows.current?.makeKeyAndOrderFront(nil)
         return true
     }
+
+    func applicationWillTerminate(_ notification: Notification) { windows.remember() }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
@@ -62,12 +62,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("Quit voxl Desktop", #selector(NSApplication.terminate(_:)), "q"),
         ])
         menu("Machine", [
-            item("Add Machine…", #selector(addMachine), "t"),
+            item("Add Machine…", #selector(newWindowForTab(_:)), "t"),
             item("Edit Machine…", #selector(editMachine)),
             item("Switch Machine…", #selector(showSwitcher), "k"),
             item("Reconnect", #selector(reconnect), "r"),
+            item("Remove Machine…", #selector(removeMachine)),
             .separator(),
-            item("Close Tab", #selector(closeTab), "w"),
+            item("Close Tab", #selector(NSWindow.performClose(_:)), "w"),
         ])
         // The address and password fields need these; a machine gets its own shortcuts.
         menu("Edit", [
@@ -79,13 +80,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("Paste", #selector(NSText.paste(_:)), "v"),
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
         ])
+        // AppKit adds Show Tab Bar and Show All Tabs.
+        menu("View", [
+            item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
+        ])
         menu("Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
             item("Zoom", #selector(NSWindow.performZoom(_:))),
-            item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
             .separator(),
-            item("Next Tab", #selector(nextTab), "\t", .control),
-            item("Previous Tab", #selector(previousTab), "\u{19}", [.control, .shift]),
+            item("Show Next Tab", #selector(NSWindow.selectNextTab(_:)), "\t", .control),
+            item("Show Previous Tab", #selector(NSWindow.selectPreviousTab(_:)), "\u{19}", [.control, .shift]),
             .separator(),
         ] + (1...9).map { item("Tab \($0)", #selector(selectTab(_:)), "\($0)", tag: $0) })
         return main
@@ -93,25 +97,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(editMachine), #selector(reconnect), #selector(closeTab): return model.selected != nil
-        case #selector(nextTab), #selector(previousTab): return model.tabs.count > 1
+        case #selector(editMachine), #selector(reconnect), #selector(removeMachine): return windows.current?.session != nil
         case #selector(selectTab(_:)):
-            let open = model.tabs.indices.contains(item.tag - 1)
-            item.title = open ? model.tabs[item.tag - 1].machine.name : "Tab \(item.tag)"
+            let tabs = windows.tabs
+            let open = tabs.indices.contains(item.tag - 1)
+            item.title = open ? tabs[item.tag - 1].title : "Tab \(item.tag)"
             item.isHidden = !open
             return open
         default: return true
         }
     }
 
-    @objc private func addMachine() { model.editor = .add }
-    @objc private func editMachine() { model.selectedID.map { model.editor = .edit($0) } }
-    @objc private func showSwitcher() { model.isSwitcherShown.toggle() }
-    @objc private func reconnect() { model.selected?.retry() }
-    @objc private func closeTab() {
-        if model.editor != nil { model.editor = nil } else { model.selectedID.map(model.close) }
+    /// Also what the tab bar's + button sends.
+    @objc func newWindowForTab(_ sender: Any?) { windows.add() }
+    @objc private func editMachine() { (windows.current?.session?.machine).map { windows.edit($0) } }
+    @objc private func removeMachine() { (windows.current?.session?.machine).map(windows.confirmRemoval) }
+    @objc private func showSwitcher() { windows.current?.openSwitcher() }
+    @objc private func reconnect() { windows.current?.session?.retry() }
+    @objc private func selectTab(_ sender: NSMenuItem) {
+        let tabs = windows.tabs
+        if tabs.indices.contains(sender.tag - 1) { tabs[sender.tag - 1].makeKeyAndOrderFront(nil) }
     }
-    @objc private func nextTab() { model.step(1) }
-    @objc private func previousTab() { model.step(-1) }
-    @objc private func selectTab(_ sender: NSMenuItem) { model.select(tab: sender.tag - 1) }
 }

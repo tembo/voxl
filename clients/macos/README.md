@@ -25,6 +25,9 @@ to a certificate of yours to avoid that.
 
 ## Behaviour worth knowing
 
+- Every machine is its own window, and AppKit groups them as tabs. The tab bar, toolbar,
+  sheets and materials are the system's, so they follow the Mac's design and its
+  accessibility settings. Please keep it that way rather than drawing any of it here.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
   when they're shown. Closing a tab disconnects; the machine stays in the switcher.
 - While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab

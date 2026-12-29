@@ -3,19 +3,12 @@ import SwiftUI
 import VoxlKit
 import VoxlProtocol
 
-/// What the window shows: the machines, their tabs, and which one is on screen.
+/// The saved machines, and a session for each one that has a tab. The tabs themselves are
+/// windows (Windows.swift).
 @MainActor @Observable
 final class AppModel {
     private(set) var library: Library
     private(set) var sessions: [UUID: MachineSession] = [:]
-    /// The card for adding a machine, or changing one.
-    var editor: Editor?
-    var isSwitcherShown = false
-
-    enum Editor: Equatable {
-        case add
-        case edit(UUID)
-    }
 
     @ObservationIgnored private let store: MachineStore
 
@@ -24,69 +17,36 @@ final class AppModel {
         library = store.load()
         let known = Set(library.machines.map(\.id))
         library.tabs.removeAll { !known.contains($0) }
-        for id in library.tabs { openSession(id) }
-        let selected = library.selected.flatMap { library.tabs.contains($0) ? $0 : nil } ?? library.tabs.first
-        library.selected = nil
-        select(selected)
     }
 
     var machines: [Machine] { library.machines }
-    var tabs: [MachineSession] { library.tabs.compactMap { sessions[$0] } }
-    var selectedID: UUID? { library.selected }
-    var selected: MachineSession? { library.selected.flatMap { sessions[$0] } }
 
     // MARK: Tabs
 
-    /// Shows a machine, opening a tab for it if it has none.
-    func show(_ id: UUID) {
-        if sessions[id] == nil {
-            guard library.machines.contains(where: { $0.id == id }) else { return }
-            library.tabs.append(id)
-            openSession(id)
-        }
-        select(id)
+    /// The machine's session, connecting if it has none yet.
+    func open(_ id: UUID) -> MachineSession? {
+        if let session = sessions[id] { return session }
+        guard let machine = library.machines.first(where: { $0.id == id }) else { return nil }
+        return startSession(machine)
     }
 
-    func select(_ id: UUID?) {
-        guard id != library.selected else { return }
-        // The one being left goes quiet first: no held keys, no video.
-        selected?.setVisible(false)
-        withAnimation(.snappy(duration: 0.22)) { library.selected = id }
-        selected?.setVisible(true)
-        save()
-    }
-
-    func select(tab index: Int) {
-        if library.tabs.indices.contains(index) { select(library.tabs[index]) }
-    }
-
-    /// The next or previous tab, wrapping around.
-    func step(_ by: Int) {
-        guard let id = library.selected, let i = library.tabs.firstIndex(of: id) else { return }
-        select(library.tabs[(i + by + library.tabs.count) % library.tabs.count])
-    }
-
-    /// Disconnects and removes the tab. The machine stays in the switcher.
+    /// Disconnects. The machine stays in the switcher.
     func close(_ id: UUID) {
-        guard let i = library.tabs.firstIndex(of: id) else { return }
-        if library.selected == id {
-            let rest = library.tabs.filter { $0 != id }
-            select(rest.isEmpty ? nil : rest[min(i, rest.count - 1)])
-        }
-        withAnimation(.snappy(duration: 0.22)) { library.tabs.removeAll { $0 == id } }
         sessions.removeValue(forKey: id)?.stop()
-        save()
     }
 
-    func moveTab(_ id: UUID, to index: Int) {
-        guard let from = library.tabs.firstIndex(of: id), from != index, library.tabs.indices.contains(index) else { return }
-        withAnimation(.snappy(duration: 0.22)) { library.tabs.insert(library.tabs.remove(at: from), at: index) }
+    /// Remembers the tabs for the next launch.
+    func setTabs(_ tabs: [UUID], selected: UUID?) {
+        guard library.tabs != tabs || library.selected != selected else { return }
+        library.tabs = tabs
+        library.selected = selected
+        save()
     }
 
     // MARK: Machines
 
-    /// Saves a new or changed machine and connects to it. False if the Keychain refused the
-    /// password, in which case nothing changed.
+    /// Saves a new or changed machine, reconnecting if it's open. False if the Keychain
+    /// refused the password, in which case nothing changed.
     func save(_ machine: Machine, password: String) -> Bool {
         guard Secrets.setPassword(password, for: machine.id) else { return false }
         if let i = library.machines.firstIndex(where: { $0.id == machine.id }) {
@@ -95,7 +55,6 @@ final class AppModel {
         } else {
             library.machines.append(machine)
         }
-        show(machine.id)
         save()
         return true
     }
@@ -103,6 +62,7 @@ final class AppModel {
     func remove(_ id: UUID) {
         close(id)
         library.machines.removeAll { $0.id == id }
+        library.tabs.removeAll { $0 == id }
         Secrets.setPassword("", for: id)
         save()
     }
@@ -119,8 +79,8 @@ final class AppModel {
         _ = save(machine, password: Secrets.password(for: id) ?? "")
     }
 
-    private func openSession(_ id: UUID) {
-        guard let machine = library.machines.first(where: { $0.id == id }) else { return }
+    private func startSession(_ machine: Machine) -> MachineSession {
+        let id = machine.id
         let session = MachineSession(machine: machine)
         session.onPlatform = { [weak self] os in
             guard let self, let i = library.machines.firstIndex(where: { $0.id == id }), library.machines[i].os != os
@@ -135,9 +95,10 @@ final class AppModel {
             // Unless the tab was closed, or a new password was saved, in the meantime.
             if sessions[id] === session, !session.isStarted { session.connect(to: machine, password: password) }
         }
+        return session
     }
 
-    func save() {
+    private func save() {
         do { try store.save(library) } catch { NSLog("voxl Desktop: couldn't save the machine list: %@", "\(error)") }
     }
 }
@@ -147,7 +108,7 @@ final class AppModel {
 final class MachineSession: Identifiable {
     private(set) var machine: Machine
     private(set) var state = ConnectionState.connecting
-    /// A picture has been shown, so there's something to keep behind a message.
+    /// A picture has been shown.
     private(set) var hasPicture = false
     /// The desktop's size in pixels, once known.
     private(set) var desktop = CGSize(width: 16, height: 10)
@@ -208,7 +169,7 @@ final class MachineSession: Identifiable {
     private func handle(_ event: MachineConnection.Event) {
         switch event {
         case .state(let new):
-            withAnimation(.smooth(duration: 0.25)) { state = new }
+            state = new
         case .hello(let hello):
             view.show(hello)
             desktop = CGSize(width: hello.width, height: hello.height)
