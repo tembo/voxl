@@ -10,7 +10,9 @@ open "build/voxl Desktop.app"
 cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 ```
 
-`Package.swift` also opens in Xcode.
+`Package.swift` also opens in Xcode. The default signature is ad hoc, so after a rebuild
+macOS asks before the app may read passwords an earlier build saved. Set `SIGN_IDENTITY`
+to a certificate of yours to avoid that.
 
 ## Layout
 

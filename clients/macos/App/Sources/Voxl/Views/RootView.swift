@@ -1,8 +1,8 @@
 import SwiftUI
 import VoxlKit
 
-/// The whole window: the tab strip, then the desktop in a rounded area with a thin black
-/// frame around it.
+/// The whole window: the tab strip, then the desktop in a rounded frame with a thin black
+/// margin around it.
 struct RootView: View {
     @Environment(AppModel.self) private var model
 
@@ -31,13 +31,20 @@ private struct ContentArea: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Design.contentRadius, style: .continuous)
+        let isLive = model.selected?.isLive == true
         ZStack {
-            Design.surface
+            // A message fills a panel. A live desktop has its own frame, on the window's black.
+            shape.fill(Design.surface)
+                .strokeBorder(Design.hairline, lineWidth: 1)
+                .opacity(isLive ? 0 : 1)
             // One view per open tab, so a machine's last picture is there at once when it's
             // selected, and the two crossfade.
             ForEach(model.tabs) { session in
                 let isSelected = session.id == model.selectedID
                 StreamHost(session: session, isActive: isSelected && model.editor == nil && !model.isSwitcherShown)
+                    .clipShape(shape)
+                    .overlay { shape.strokeBorder(Design.hairline, lineWidth: 1).allowsHitTesting(false) }
+                    .aspectRatio(session.desktop, contentMode: .fit)
                     .opacity(isSelected && session.hasPicture ? 1 : 0)
                     .allowsHitTesting(isSelected && session.isLive)
                     .accessibilityHidden(!isSelected)
@@ -52,7 +59,6 @@ private struct ContentArea: View {
             }
         }
         .clipShape(shape)
-        .overlay { shape.strokeBorder(Design.hairline, lineWidth: 1).allowsHitTesting(false) }
     }
 }
 

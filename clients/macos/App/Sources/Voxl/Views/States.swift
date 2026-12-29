@@ -173,6 +173,7 @@ private struct PasswordPrompt: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
                 .focused($isFocused)
+                .multilineTextAlignment(.leading)
                 .padding(.horizontal, 14)
                 .frame(width: 210, height: 32)
                 .background(Color(white: 0.12), in: .capsule)

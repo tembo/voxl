@@ -46,11 +46,13 @@ import Testing
         let sps: [UInt8] = [0x67, 100, 0, 52], pps: [UInt8] = [0x68, 0xee, 0x3c]
         let slice1: [UInt8] = [0x65, 0, 0, 3, 1, 9], slice2: [UInt8] = [0x65, 0x42]
         // Both start code lengths, as x264 writes them.
-        let stream = [0, 0, 0, 1] + sps + [0, 0, 0, 1] + pps + [0, 0, 1] + slice1 + [0, 0, 1] + slice2
+        let long: [UInt8] = [0, 0, 0, 1], short: [UInt8] = [0, 0, 1]
+        let stream: [UInt8] = Array([long, sps, long, pps, short, slice1, short, slice2].joined())
+        let avcc: [UInt8] = Array([[0, 0, 0, 6], slice1, [0, 0, 0, 2], slice2].joined())
         for data in [Data(stream), Data([7] + stream).dropFirst()] {
             let b = AnnexB(data)
             #expect(b.sps == Data(sps) && b.pps == Data(pps))
-            #expect(Array(b.avcc) == [0, 0, 0, 6] + slice1 + [0, 0, 0, 2] + slice2)
+            #expect(Array(b.avcc) == avcc)
         }
         #expect(AnnexB(Data()).avcc.isEmpty)
         #expect(AnnexB(Data([0, 0, 1])).avcc.isEmpty)

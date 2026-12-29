@@ -129,7 +129,12 @@ final class AppModel {
             save()
         }
         sessions[id] = session
-        session.connect(to: machine, password: Secrets.password(for: id) ?? "")
+        Task {
+            // Off the main thread: the Keychain may stop to ask the user first.
+            let password = await Task.detached { Secrets.password(for: id) }.value ?? ""
+            // Unless the tab was closed, or a new password was saved, in the meantime.
+            if sessions[id] === session, !session.isStarted { session.connect(to: machine, password: password) }
+        }
     }
 
     func save() {
@@ -144,6 +149,8 @@ final class MachineSession: Identifiable {
     private(set) var state = ConnectionState.connecting
     /// A picture has been shown, so there's something to keep behind a message.
     private(set) var hasPicture = false
+    /// The desktop's size in pixels, once known.
+    private(set) var desktop = CGSize(width: 16, height: 10)
 
     @ObservationIgnored let view = StreamView()
     @ObservationIgnored var onPlatform: ((String) -> Void)?
@@ -159,6 +166,7 @@ final class MachineSession: Identifiable {
         view.onFirstFrame = { [weak self] in self?.hasPicture = true }
     }
 
+    var isStarted: Bool { connection != nil }
     var isLive: Bool { state == .connected && hasPicture }
 
     func connect(to machine: Machine, password: String) {
@@ -204,6 +212,7 @@ final class MachineSession: Identifiable {
             view.acceptsInput = new == .connected
         case .hello(let hello):
             view.show(hello)
+            desktop = CGSize(width: hello.width, height: hello.height)
             if let os = hello.os { onPlatform?(os) }
         case .cursor(let image):
             view.setCursor(image)
