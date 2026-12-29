@@ -1,22 +1,30 @@
 import SwiftUI
 import VoxlKit
 
-/// Everything below the toolbar: the desktop with a thin margin, or what's going on instead.
+/// Everything below the toolbar: a rounded area with a thin black margin, showing the
+/// desktop or what's going on instead.
 struct MachineView: View {
     let session: MachineSession?
     let model: AppModel
     let windows: Windows
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let isLive = session?.isLive == true
         ZStack {
+            // A message fills the area. A live desktop has its own frame, on the black.
+            if !isLive {
+                shape.fill(Color(white: 0.075))
+                    .strokeBorder(Self.hairline, lineWidth: 1)
+            }
             if let session {
                 StreamHost(session: session)
-                    .modifier(DesktopFrame())
+                    .clipShape(shape)
+                    .overlay { shape.strokeBorder(Self.hairline, lineWidth: 1).allowsHitTesting(false) }
                     .aspectRatio(session.desktop, contentMode: .fit)
-                    .padding(8)
-                    .opacity(session.isLive ? 1 : 0)
-                    .accessibilityHidden(!session.isLive)
-                if !session.isLive { StateView(session: session, model: model) }
+                    .opacity(isLive ? 1 : 0)
+                    .accessibilityHidden(!isLive)
+                if !isLive { StateView(session: session, model: model) }
             } else {
                 ContentUnavailableView {
                     Label("No Machines Open", systemImage: "display")
@@ -30,24 +38,11 @@ struct MachineView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-/// Rounds the desktop to sit evenly inside the window's own corners, with a hairline edge.
-private struct DesktopFrame: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 26, *) {
-            frame(content, ConcentricRectangle(corners: .concentric(minimum: 8), isUniform: true))
-        } else {
-            frame(content, RoundedRectangle(cornerRadius: 6, style: .continuous))
-        }
+        .padding([.horizontal, .bottom], 8)
+        .background(.black, ignoresSafeAreaEdges: .all)
     }
 
-    private func frame(_ content: Content, _ shape: some Shape) -> some View {
-        content
-            .clipShape(shape)
-            .overlay { shape.stroke(Color(nsColor: .separatorColor)).allowsHitTesting(false) }
-    }
+    private static let hairline = Color(nsColor: .separatorColor)
 }
 
 /// Puts a machine's stream view in the window, and gives it the mouse and keyboard while

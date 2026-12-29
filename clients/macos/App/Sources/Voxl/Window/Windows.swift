@@ -140,7 +140,14 @@ final class Windows: NSObject, NSWindowDelegate {
         window.session?.setVisible(window.occlusionState.contains(.visible))
     }
 
-    func windowDidBecomeKey(_ notification: Notification) { remember() }
+    func windowDidBecomeKey(_ notification: Notification) {
+        remember()
+        (notification.object as? MachineWindow)?.blackenFullScreenToolbar()
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        (notification.object as? MachineWindow)?.blackenFullScreenToolbar()
+    }
 
     /// The last moment the tabs are still as the user left them.
     func windowShouldClose(_ sender: NSWindow) -> Bool {

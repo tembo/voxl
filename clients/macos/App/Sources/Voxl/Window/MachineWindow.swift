@@ -21,7 +21,7 @@ final class MachineWindow: NSWindow, NSToolbarDelegate {
         self.model = model
         self.windows = windows
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 760),
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 784),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         isRestorable = false
@@ -33,11 +33,15 @@ final class MachineWindow: NSWindow, NSToolbarDelegate {
         let content = NSHostingController(rootView: MachineView(session: session, model: model, windows: windows))
         content.sizingOptions = []
         contentViewController = content
-        setContentSize(NSSize(width: 1200, height: 760))
+        setContentSize(NSSize(width: 1200, height: 784))
         if !setFrameUsingName(Self.frameName) { center() }
 
         // The switcher says which machine this is, so the title would only repeat it.
         titleVisibility = .hidden
+        // Black from edge to edge: the toolbar and the tab bar show the window through them.
+        backgroundColor = .black
+        titlebarAppearsTransparent = true
+        titlebarSeparatorStyle = .none
         toolbarStyle = .unified
         let toolbar = NSToolbar(identifier: "machine")
         toolbar.delegate = self
@@ -48,6 +52,20 @@ final class MachineWindow: NSWindow, NSToolbarDelegate {
 
     /// Opens the switcher's menu, as a click would.
     func openSwitcher() { switcher.performClick(nil) }
+
+    /// In full screen macOS moves the toolbar and tabs to a window of their own, on grey.
+    /// This puts black behind them, like the rest.
+    func blackenFullScreenToolbar() {
+        guard styleMask.contains(.fullScreen), let bar = standardWindowButton(.closeButton)?.window, bar !== self,
+              let content = bar.contentView, !content.subviews.contains(where: { $0 is NSBox })
+        else { return }
+        let black = NSBox(frame: content.bounds)
+        black.boxType = .custom
+        black.borderWidth = 0
+        black.fillColor = .black
+        black.autoresizingMask = [.width, .height]
+        content.addSubview(black, positioned: .below, relativeTo: nil)
+    }
 
     // MARK: Title, tab and switcher
 
