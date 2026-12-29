@@ -142,12 +142,16 @@ final class Windows: NSObject, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) { remember() }
 
+    /// The last moment the tabs are still as the user left them.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        remember()
+        return true
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? MachineWindow, let id = window.session?.id else { return }
         // Closing the whole window closes its tabs one by one, all in one go.
         if closing.isEmpty {
-            // The selection is changing already; the last one remembered is right.
-            model.setTabs(tabs.compactMap { $0.session?.id }, selected: model.library.selected)
             DispatchQueue.main.async { [self] in finishClosing() }
         }
         closing.append(id)
