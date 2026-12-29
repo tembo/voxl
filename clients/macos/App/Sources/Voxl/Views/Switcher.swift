@@ -12,7 +12,12 @@ struct Switcher: View {
             HStack(spacing: 7) {
                 if let session = model.selected {
                     StatusDot(state: session.state)
-                    Text(session.machine.name).lineLimit(1)
+                    // As wide as the longest name, so the tabs hold still when it changes.
+                    ZStack(alignment: .leading) {
+                        ForEach(model.tabs) { Text($0.machine.name).hidden() }
+                        Text(session.machine.name)
+                    }
+                    .lineLimit(1)
                 } else {
                     Image(systemName: "display").font(.system(size: 11, weight: .medium))
                     Text("Machines")

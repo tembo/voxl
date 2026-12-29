@@ -209,7 +209,6 @@ final class MachineSession: Identifiable {
         switch event {
         case .state(let new):
             withAnimation(.smooth(duration: 0.25)) { state = new }
-            view.acceptsInput = new == .connected
         case .hello(let hello):
             view.show(hello)
             desktop = CGSize(width: hello.width, height: hello.height)

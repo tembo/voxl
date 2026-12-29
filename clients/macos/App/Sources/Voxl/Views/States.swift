@@ -72,7 +72,7 @@ struct StateOverlay: View {
             if !session.isLive {
                 if session.hasPicture {
                     Rectangle().fill(.ultraThinMaterial)
-                    Color.black.opacity(0.45)
+                    Color.black.opacity(0.62)
                 }
                 message
                     .frame(maxWidth: 400)

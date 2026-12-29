@@ -7,8 +7,14 @@ final class StreamView: NSView {
     let renderer = StreamRenderer()
     /// Sends to the machine; nil while there's no connection.
     var send: ((Command) -> Void)?
-    /// Whether the machine takes input. Off while a message covers the picture.
-    var acceptsInput = false { didSet { if !acceptsInput { releaseKeys() } } }
+    /// Whether the machine takes input: only while it's the one on screen, uncovered.
+    var acceptsInput = false {
+        didSet {
+            guard acceptsInput != oldValue else { return }
+            if !acceptsInput { releaseKeys() }
+            window?.invalidateCursorRects(for: self)
+        }
+    }
     var onFirstFrame: (() -> Void)?
 
     private var hello: Hello?
@@ -210,6 +216,7 @@ final class StreamView: NSView {
 
     override func keyDown(with e: NSEvent) {
         guard acceptsInput else { return }
+        syncModifiers(e.modifierFlags)
         if e.isARepeat, let keysym = held[e.keyCode] {
             send?(.key(keysym, down: true))
             return
@@ -233,6 +240,26 @@ final class StreamView: NSView {
             send?(.key(keysym, down: true))
         } else if held.removeValue(forKey: e.keyCode) != nil {
             send?(.key(keysym, down: false))
+        }
+        syncModifiers(e.modifierFlags)
+    }
+
+    /// Matches the machine's modifiers to what's really held: one that went down before
+    /// this view had the keyboard (Command held on from ⌘1) or came up after it lost it.
+    private func syncModifiers(_ flags: NSEvent.ModifierFlags) {
+        let all: [(Keysym.Modifier, NSEvent.ModifierFlags, left: UInt16, right: UInt16)] = [
+            (.shift, .shift, 56, 60), (.control, .control, 59, 62), (.option, .option, 58, 61), (.command, .command, 55, 54),
+        ]
+        for (modifier, flag, left, right) in all {
+            if !flags.contains(flag) {
+                for code in [left, right] {
+                    if let keysym = held.removeValue(forKey: code) { send?(.key(keysym, down: false)) }
+                }
+            } else if held[left] == nil, held[right] == nil {
+                let keysym = Keysym.modifier(modifier, right: false, remoteOS: hello?.os)
+                held[left] = keysym
+                send?(.key(keysym, down: true))
+            }
         }
     }
 

@@ -62,7 +62,8 @@ private struct ContentArea: View {
     }
 }
 
-/// Puts a machine's stream view in the window, and gives it the keyboard while it's active.
+/// Puts a machine's stream view in the window, and gives it the mouse and keyboard while
+/// it's active.
 private struct StreamHost: NSViewRepresentable {
     let session: MachineSession
     let isActive: Bool
@@ -70,11 +71,13 @@ private struct StreamHost: NSViewRepresentable {
     func makeNSView(context: Context) -> StreamView { session.view }
 
     func updateNSView(_ view: StreamView, context: Context) {
-        let takesKeys = isActive && session.state == .connected
+        // Hidden tabs are still in the window, where AppKit tells them about the mouse.
+        let takesInput = isActive && session.state == .connected
+        view.acceptsInput = takesInput
         // After this update: the window isn't set on the first one.
         DispatchQueue.main.async {
             guard let window = view.window else { return }
-            if takesKeys {
+            if takesInput {
                 if window.firstResponder !== view { window.makeFirstResponder(view) }
             } else if window.firstResponder === view {
                 window.makeFirstResponder(nil)
