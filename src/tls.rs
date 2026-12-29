@@ -11,12 +11,17 @@ use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+/// Loaded TLS server configuration and the leaf certificate's short SHA-256 fingerprint.
+pub struct Tls {
+    pub config: Arc<rustls::ServerConfig>,
+    /// First 16 lowercase hex digits of the SHA-256 of the leaf certificate voxl serves
+    /// (same bytes as `openssl x509 -fingerprint -sha256`).
+    pub fingerprint: String,
+}
+
 /// The TLS settings the flags ask for, or `None` to serve plain HTTP.
 /// `names` go into a newly made self-signed certificate.
-pub fn from_args(
-    a: &HashMap<String, String>,
-    names: Vec<String>,
-) -> Option<Arc<rustls::ServerConfig>> {
+pub fn from_args(a: &HashMap<String, String>, names: Vec<String>) -> Option<Tls> {
     let (cert, key) = match (a.get("tls-cert"), a.get("tls-key")) {
         (Some(c), Some(k)) => (PathBuf::from(c), PathBuf::from(k)),
         (Some(_), None) | (None, Some(_)) => {
@@ -29,16 +34,29 @@ pub fn from_args(
         }
         (None, None) => return None,
     };
-    let config = load(&cert, &key);
+    let tls = load(&cert, &key);
     log::info!("HTTPS with the certificate {}", cert.display());
-    Some(config)
+    Some(tls)
+}
+
+/// First 16 lowercase hex digits of the SHA-256 of a DER-encoded X.509 certificate.
+pub(crate) fn cert_fingerprint(cert: &CertificateDer<'_>) -> String {
+    let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .expect("TLS13_AES_128_GCM_SHA256");
+    let digest = suite.common.hash_provider.hash(cert.as_ref());
+    digest.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The server config for a PEM certificate chain and key (which may share a file).
-fn load(cert: &Path, key: &Path) -> Arc<rustls::ServerConfig> {
+fn load(cert: &Path, key: &Path) -> Tls {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
         .and_then(|it| it.collect())
         .unwrap_or_else(|e| panic!("reading the certificate {}: {e}", cert.display()));
+    let fingerprint = chain.first().map(cert_fingerprint);
     let key = PrivateKeyDer::from_pem_file(key)
         .unwrap_or_else(|e| panic!("reading the key {}: {e}", key.display()));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -50,7 +68,10 @@ fn load(cert: &Path, key: &Path) -> Arc<rustls::ServerConfig> {
         .unwrap_or_else(|e| panic!("the certificate and key don't work together: {e}"));
     // HTTP/1.1 only: the stream is a WebSocket, which browsers open over HTTP/1.1.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(config)
+    Tls {
+        config: Arc::new(config),
+        fingerprint: fingerprint.expect("non-empty certificate chain"),
+    }
 }
 
 /// Where voxl keeps the certificate it makes: %LOCALAPPDATA%\voxl on Windows,
@@ -186,7 +207,19 @@ mod tests {
             .collect();
         assert_eq!(left, vec![std::ffi::OsString::from("voxl-tls.pem")]);
         // A later start reuses it.
-        load(&self_signed(&dir, vec![]), &paths[0]);
+        let tls = load(&self_signed(&dir, vec![]), &paths[0]);
+        assert_eq!(tls.fingerprint.len(), 16);
+        assert!(tls
+            .fingerprint
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cert_fingerprint_is_first_16_hex_digits_of_sha256() {
+        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223...
+        let cert = CertificateDer::from(b"abc".as_slice());
+        assert_eq!(cert_fingerprint(&cert), "ba7816bf8f01cfea");
     }
 }
