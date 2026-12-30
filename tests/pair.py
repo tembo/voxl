@@ -148,8 +148,14 @@ class Remote:
                                      stdout=subprocess.PIPE, text=True)
 
     def __call__(self, *call):
+        self.begin(*call)
+        return self.answer()
+
+    def begin(self, *call):
         self.proc.stdin.write(json.dumps(call) + '\n')
         self.proc.stdin.flush()
+
+    def answer(self):
         return json.loads(self.proc.stdout.readline())
 
 
@@ -170,10 +176,16 @@ class Middle:
             conn, _ = self.listener.accept()
             with self.context.wrap_socket(conn, server_side=True) as c, \
                     ssl._create_unverified_context().wrap_socket(socket.create_connection((HERE, PORT))) as s:
+                # What arrives may only be TLS's own, such as a session ticket: nothing to wait for.
+                c.setblocking(False)
+                s.setblocking(False)
                 ends = {c: s, s: c}
                 while ends:
                     for end in select.select(list(ends), [], [])[0]:
-                        data = end.recv(65536)
+                        try:
+                            data = end.recv(65536)
+                        except ssl.SSLWantReadError:
+                            continue
                         if not data:
                             ends = {}
                             break
@@ -467,6 +479,58 @@ with tempfile.TemporaryDirectory(prefix='voxl-pair-') as tmp, ExitStack() as sta
     assert t.wait() == 1
     assert 'No paired devices' in devices()
     ok('outcomes nobody can know')
+
+    # A disk that takes its time over the last step. Only debug builds can be slowed down.
+    unconfirmed = "It's unconfirmed whether the device was paired"
+
+    def storing(ms):
+        """A voxl that's putting a key in place, its terminal and the client that waits."""
+        env['VOXL_TEST_REPLACE_MS'] = str(ms)
+        # One that voxl left when it exited.
+        (config / 'voxl-devices.tmp').unlink(missing_ok=True)
+        server = voxl('--addr=0.0.0.0', '--tls')
+        client = mac()
+        t, key = approve(client)
+        client.begin('confirm', key)
+        wait_for((config / 'voxl-devices.tmp').exists, 'the replacement')
+        return server, t, client, time.monotonic()
+
+    # Too long: nobody waits for it, and nobody claims to know.
+    server, t, slow, since = storing(9000)
+    t.expect(unconfirmed)
+    assert 4 < time.monotonic() - since < 7, time.monotonic() - since
+    assert t.wait() == 1 and slow.answer() == [500, {'error': 'internal'}]
+    t = pair()
+    t.expect('still storing the device that was paired last')
+    assert t.wait() == 1 and time.monotonic() - since < 9 and 'No paired devices' in devices()
+    wait_for(lambda: "Darren's MacBook Pro" in devices(), 'the late device', every=0.2)
+    t = pair()
+    t.expect('Ready')
+    os.write(t.fd, b'\x03')
+    assert t.wait() == 1 and 'nothing was paired' in t.seen
+    devices('remove', "Darren's MacBook Pro")
+    stop(server)
+
+    # voxl is told to exit meanwhile: it finishes first, unless that takes too long.
+    server, t, _, _ = storing(1000)
+    server.terminate()
+    t.expect('Paired\\.')
+    assert t.wait() == 0 and server.wait(5) == 0
+    devices('remove', "Darren's MacBook Pro")
+    server, t, _, _ = storing(9000)
+    asked = time.monotonic()
+    server.terminate()
+    t.expect(unconfirmed)
+    assert t.wait() == 1 and server.wait(5) == 0 and time.monotonic() - asked < 4
+    assert 'shutting down' in t.seen and 'No paired devices' in devices()
+    # Or dies.
+    server, t, _, _ = storing(9000)
+    server.kill()
+    t.expect(unconfirmed)
+    assert t.wait() == 1 and 'lost the connection' in t.seen and 'No paired devices' in devices()
+    server.wait()
+    del env['VOXL_TEST_REPLACE_MS']
+    ok('slow storage, and exiting meanwhile')
 
     # With the login off /stats says nothing about a key, which shows without one.
     server = voxl('--addr=0.0.0.0', '--tls', '--enable-basic-auth=false')
