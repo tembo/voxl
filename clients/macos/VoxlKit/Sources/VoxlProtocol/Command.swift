@@ -4,6 +4,7 @@ public enum Command: Equatable, Sendable {
     case ack(UInt32)
     case pong(String)
     case video(Bool)
+    case audio(Bool)
     case keyframe
     /// Pointer position in desktop pixels.
     case move(x: Int, y: Int)
@@ -22,6 +23,7 @@ public enum Command: Equatable, Sendable {
         case .ack(let frame): "a,\(frame)"
         case .pong(let stamp): "po,\(stamp)"
         case .video(let on): "v,\(on ? 1 : 0)"
+        case .audio(let on): "au,\(on ? 1 : 0)"
         case .keyframe: "kf"
         case .move(let x, let y): "m,\(x),\(y)"
         case .button(let n, let down): "b,\(n),\(down ? 1 : 0)"

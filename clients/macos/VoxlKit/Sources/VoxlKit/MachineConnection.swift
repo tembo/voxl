@@ -42,7 +42,7 @@ public actor MachineConnection {
         case cursor(CursorImage)
     }
 
-    /// State changes and everything but video, in order.
+    /// State changes and control messages, in order.
     public nonisolated let events: AsyncStream<Event>
     private let publish: AsyncStream<Event>.Continuation
 
@@ -57,6 +57,7 @@ public actor MachineConnection {
     private let onStream: @Sendable (VideoStream) -> Void
     private let onStreamEnd: @Sendable (_ stream: UInt64) -> Void
     private let decoder = VideoDecoder()
+    private let audio = StreamAudio()
     /// The open socket, for sending from any thread. `NWConnection` keeps sends in order.
     private nonisolated let open = Mutex<NWConnection?>(nil)
 
@@ -132,6 +133,7 @@ public actor MachineConnection {
             if on { startStream() } else { endStream() }
         }
         send(.video(on))
+        send(.audio(on))
         if on, state == .unreachable || state == .notRunning || state == .reconnecting { retryNow() }
     }
 
@@ -224,6 +226,7 @@ public actor MachineConnection {
             open.withLock { $0 = s }
             receive(s)
             send(.video(wantsVideo))
+            send(.audio(wantsVideo))
         // `.waiting` means Network.framework would try again when the network changes. This
         // actor retries on its own schedule, and says what's wrong meanwhile.
         case .waiting, .failed:
@@ -270,7 +273,9 @@ public actor MachineConnection {
             publish.yield(.cursor(image))
         case .close:
             lost()
-        case .clipboard, .clipboardImage, .audio:
+        case .audio(let packet):
+            if wantsVideo { audio.receive(packet) }
+        case .clipboard, .clipboardImage:
             break  // Not in this version yet.
         }
     }
@@ -293,6 +298,7 @@ public actor MachineConnection {
     }
 
     private func endStream() {
+        audio.stop()
         expect(nil)
         if let stream { onStreamEnd(stream) }
         stream = nil

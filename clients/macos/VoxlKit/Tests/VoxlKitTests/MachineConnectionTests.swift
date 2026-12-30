@@ -184,6 +184,18 @@ import VoxlProtocol
         await client.connection.stop()
     }
 
+    @Test(.timeLimit(.minutes(1))) func audioFollowsTabVisibility() async throws {
+        let server = try Server(hello: Self.hello)
+        let client = await Client(try await server.machine(), video: false, timeout: .seconds(10))
+        _ = try await client.nextStream()
+        await client.connection.setVideo(true)
+        await client.connection.setVideo(false)
+        try await wait("audio subscription did not follow the visible tab") {
+            server.texts.filter { $0.hasPrefix("au,") } == ["au,0", "au,1", "au,0"]
+        }
+        await client.connection.stop()
+    }
+
     @Test(.timeLimit(.minutes(1))) func aStreamEndsWhenItIsHiddenOrTheConnectionStops() async throws {
         let server = try Server(hello: Self.hello)
         let (streams, begin) = AsyncStream<UInt64>.makeStream()

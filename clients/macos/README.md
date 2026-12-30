@@ -35,6 +35,8 @@ to a certificate of yours to avoid that.
   the margin stays thin. In full screen or tiled, a different shape leaves black beside it.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
   when they're shown. Closing a tab disconnects; the machine stays in the switcher.
+- The visible tab requests desktop audio with `au,1`. The Mac decodes stereo Opus with
+  AVAudioConverter. Hiding the tab sends `au,0` and stops playback.
 - Each hello and each `v,1` starts a new `VideoStream`. The mouse and keyboard work once a
   picture of the current one is on screen. If the hello or that picture takes over 10
   seconds, the app reconnects. A hidden tab only waits for the hello.
