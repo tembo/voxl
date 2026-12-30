@@ -15,6 +15,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     static let cornerRadius: CGFloat = 11
 
     private let model: AppModel
+    private let windowRetry = WindowRetry()
     /// Pulls down: near the top of the screen, a pop-up's menu would run off it.
     private let switcher = NSPopUpButton(frame: .zero, pullsDown: true)
     private let chrome = NSViewController()
@@ -84,7 +85,9 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
     /// Only the tab on screen gets video: not in a covered or minimised window either.
     private func showVideo() {
-        for tab in model.tabs { tab.setVisible(tab === model.selected && occlusionState.contains(.visible)) }
+        let visible = occlusionState.contains(.visible)
+        let appeared = windowRetry.update(isVisible: visible) { [weak self] in self?.model.selected?.retryIfLost() }
+        for tab in model.tabs { tab.setVisible(tab === model.selected && visible, retries: !appeared) }
     }
 
     // MARK: Size
@@ -165,10 +168,12 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     func add(_ machine: NearbyMachine) { edit(nil, draft: MachineDraft(address: machine.address, name: machine.name)) }
 
     /// Shows the machine a link is for. Any web page can open one, so the link itself never
-    /// adds or contacts a machine, and a saved one keeps its password.
+    /// adds or contacts a machine, and a saved one keeps its password. Nor does the tab that
+    /// was selected try again because of it.
     func open(_ link: URL) {
-        guard let address = ServerAddress(link.absoluteString) else { return }
+        windowRetry.linkOpened()
         makeKeyAndOrderFront(nil)
+        guard let address = ServerAddress(link.absoluteString) else { return }
         model.library.open(
             address, state: { model.sessions[$0]?.state },
             add: { edit(nil, draft: MachineDraft(address: address, isLink: true)) },

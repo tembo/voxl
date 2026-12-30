@@ -53,6 +53,7 @@ to a certificate of yours to avoid that.
 - `voxl://host:port/?token=<password>` opens the add sheet filled in. It's voxl's sign-in link
   with another scheme, and pasting either into Address works too. For a saved machine, the
   password in it is ignored, and the app asks first unless its tab is the one on screen.
+  If the link brings up a hidden window, a lost connection there isn't tried again for it.
 - Passwords are in the Keychain. If it can't be read, the app says so and doesn't connect.
   The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.
