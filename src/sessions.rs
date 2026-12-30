@@ -238,10 +238,17 @@ mod tests {
     use axum::{Extension, Router};
     use base64::Engine;
     use std::net::SocketAddr;
+    use std::sync::LazyLock;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    const PASSWORD: &str = "synthetic-password";
+    /// Made up at runtime, as voxl makes one.
+    static PASSWORD: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "{:x}",
+            u128::from_le_bytes(crate::devices::random().unwrap())
+        )
+    });
 
     #[derive(Clone, Copy)]
     enum From {
@@ -274,7 +281,7 @@ mod tests {
             .route("/never", get(std::future::pending::<()>))
             .layer(axum::middleware::from_fn_with_state(
                 SignIn {
-                    login: Arc::new(Login::new(None, PASSWORD.into())),
+                    login: Arc::new(Login::new(None, PASSWORD.clone())),
                     devices: Some(devices.clone()),
                 },
                 crate::login::check,
@@ -339,9 +346,18 @@ mod tests {
         assert_eq!(status(to, &format!("/ok?token={key}"), "").await, 401);
         assert_eq!(status(to, "/ok", &key).await, 401);
         // The password keeps working every way it did.
-        assert_eq!(status(to, "/ok", &format!("Bearer {PASSWORD}")).await, 200);
-        assert_eq!(status(to, "/ok", &basic(format!(":{PASSWORD}"))).await, 200);
-        assert_eq!(status(to, &format!("/ok?token={PASSWORD}"), "").await, 200);
+        assert_eq!(
+            status(to, "/ok", &format!("Bearer {}", *PASSWORD)).await,
+            200
+        );
+        assert_eq!(
+            status(to, "/ok", &basic(format!(":{}", *PASSWORD))).await,
+            200
+        );
+        assert_eq!(
+            status(to, &format!("/ok?token={}", *PASSWORD), "").await,
+            200
+        );
         assert_eq!(status(to, "/ok", "").await, 401);
         // Nothing is left behind once the requests are over.
         assert!(devices.live.lock().is_empty());
@@ -363,7 +379,10 @@ mod tests {
             let to = serve(&devices, from).await;
             assert_eq!(status(to, "/ok", &key).await, want);
             // That's only about device keys.
-            assert_eq!(status(to, "/ok", &format!("Bearer {PASSWORD}")).await, 200);
+            assert_eq!(
+                status(to, "/ok", &format!("Bearer {}", *PASSWORD)).await,
+                200
+            );
         }
     }
 
@@ -381,7 +400,10 @@ mod tests {
         std::fs::write(store.dir().join("voxl-devices.json"), "{").unwrap();
         assert_eq!(status(to, "/ok", &key).await, 401);
         assert_eq!(status(to, "/ok", "").await, 401);
-        assert_eq!(status(to, "/ok", &format!("Bearer {PASSWORD}")).await, 200);
+        assert_eq!(
+            status(to, "/ok", &format!("Bearer {}", *PASSWORD)).await,
+            200
+        );
         devices.reload();
         assert!(read(connected).await.starts_with(b"HTTP/1.1 401"));
     }
