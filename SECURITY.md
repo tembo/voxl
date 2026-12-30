@@ -27,6 +27,12 @@ voxl runs with `--read-only`, type, click, use the clipboard and move files. So:
   machine counts as the same machine, so make sure it doesn't take plain HTTP. voxl stores
   only the keys' SHA-256. `voxl devices remove` disconnects a device. Commands reach a
   running voxl over a local socket or pipe that only the same user can open.
+- **Pairing:** only while `voxl pair` runs in a terminal, for at most 5 minutes, and only over
+  TLS, four `/pair/` endpoints answer without signing in. A device gets a key once
+  the code it shows is typed in that terminal. The code covers the certificate the device
+  sees, so it doesn't match with someone in the middle. Anyone on the network can use up
+  the few requests a `voxl pair` allows, which ends pairing but lets nobody in.
+  [docs/pairing.md](docs/pairing.md) has the details.
 - **TLS:** voxl serves plain HTTP. Away from localhost, put it behind a TLS proxy or an
   SSH tunnel, or the password and the stream cross the network unencrypted.
 - **Listen address:** on Linux voxl listens on `0.0.0.0`, since a VM's display usually

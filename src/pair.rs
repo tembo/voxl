@@ -30,6 +30,18 @@ use tokio::sync::mpsc;
 
 /// How long one `voxl pair` accepts requests.
 pub const OPEN_FOR: Duration = Duration::from_secs(300);
+fn open_for() -> Duration {
+    // tests/pair.py doesn't wait that long. Not in release builds.
+    #[cfg(debug_assertions)]
+    if let Some(s) = std::env::var("VOXL_TEST_PAIR_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Duration::from_secs(s).min(OPEN_FOR);
+    }
+    OPEN_FOR
+}
+
 /// Wrong codes before pairing closes.
 const MAX_WRONG: u32 = 3;
 /// Requests before pairing closes. Someone in the middle learns the code this voxl expects
@@ -172,11 +184,11 @@ struct Window {
 }
 
 impl Window {
-    fn new(serial: u64, cert: [u8; 32], now: Instant) -> (Self, mpsc::UnboundedReceiver<Event>) {
+    fn new(serial: u64, cert: [u8; 32], until: Instant) -> (Self, mpsc::UnboundedReceiver<Event>) {
         let (events, received) = mpsc::unbounded_channel();
         let window = Window {
             serial,
-            until: now + OPEN_FOR,
+            until,
             cert,
             requests: 0,
             wrong: 0,
@@ -448,7 +460,7 @@ impl Pairing {
             return Err("another voxl pair is already running for this voxl");
         }
         open.0 += 1;
-        let (window, events) = Window::new(open.0, cert, now);
+        let (window, events) = Window::new(open.0, cert, now + open_for());
         let serial = window.serial;
         open.1 = Some(window);
         log::info!("pairing opened for {} seconds", OPEN_FOR.as_secs());
@@ -837,7 +849,7 @@ pub(crate) mod tests {
     }
 
     fn window(now: Instant) -> (Window, mpsc::UnboundedReceiver<Event>) {
-        Window::new(1, CERT, now)
+        Window::new(1, CERT, now + OPEN_FOR)
     }
 
     /// Takes a request as far as waiting for its code: its ID, number and code.
