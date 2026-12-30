@@ -2,6 +2,8 @@
 
 const USAGE: &str = "
 Usage: voxl [--flag=value]...
+       voxl pair                          let another device sign in: it shows a
+                                          code, you type it here
        voxl devices                       list paired devices
        voxl devices remove <name or ID>   remove one and disconnect it
 
@@ -30,7 +32,7 @@ Login:
                                 made up and printed at startup)
   --basic-auth-user             the user name a browser's sign-in has to give
                                 (default: any)
-  Paired devices sign in with keys of their own, kept (hashed) where --tls keeps
+  Paired devices (voxl pair) sign in with keys of their own, kept (hashed) where --tls keeps
   its certificate. They need HTTPS, except from this machine.
 
 Video:

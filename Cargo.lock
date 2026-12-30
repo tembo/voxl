@@ -1778,6 +1778,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hyper-util",
+ "if-addrs",
  "libc",
  "log",
  "mdns-sd",

@@ -58,6 +58,16 @@ jobs:
       # Unit tests, including the Linux-only ones (dynamic resolution).
       - name: Test
         run: nix-shell --arg withRust true --run 'cargo test --locked'
+      # As another user of the machine, which takes sudo.
+      - name: Control channel refuses another user
+        run: nix-shell --arg withRust true --run "cargo test --locked --lib -- --ignored --exact control::tests::another_user_is_refused"
+      # Real voxls on Xvfb, `voxl pair` in a terminal and a client on "another machine" (a
+      # network namespace, which Ubuntu only lets root make by default).
+      - name: Pairing, end to end
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          nix-shell --arg withRust true --run 'cargo build --locked'
+          nix-shell -p xorg.xorgserver iproute2 util-linux openssl python3 --run 'python3 tests/pair.py'
       # Builds the crate from exactly the files `cargo publish` uploads, so a file
       # missing from `include` in Cargo.toml fails here rather than at release.
       - name: Package
@@ -99,6 +109,13 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --locked
+      # As another user of the Mac, which takes sudo.
+      - name: Control channel refuses another user
+        run: cargo test --locked --lib -- --ignored --exact control::tests::another_user_is_refused
+      - name: Pairing with a voxl that voxl pair starts
+        run: |
+          cargo build --locked
+          python3 tests/pair_native.py target/debug/voxl
 
   windows:
     name: Windows (rustfmt, clippy, smoke test)
@@ -140,8 +157,22 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --release --locked
+      # From a process of another, ordinary user made for this.
+      - name: Control channel refuses another user
+        shell: pwsh
+        run: |
+          $env:VOXL_TEST_OTHER_USER = 'voxl-other'
+          $env:VOXL_TEST_OTHER_PASSWORD = 'Aa1!' + [guid]::NewGuid().ToString('N')
+          $password = ConvertTo-SecureString $env:VOXL_TEST_OTHER_PASSWORD -AsPlainText -Force
+          New-LocalUser $env:VOXL_TEST_OTHER_USER -Password $password | Out-Null
+          Add-LocalGroupMember -Group Users -Member $env:VOXL_TEST_OTHER_USER
+          cargo test --release --locked --lib -- --ignored --exact control::tests::another_user_is_refused
       - name: Build
         run: cargo build --release --locked
+      - name: Pairing with a voxl that voxl pair starts
+        run: |
+          pip install pywinpty==3.1.2
+          python tests/pair_native.py target\release\voxl.exe
       # The runner has a desktop session: stream it, type into Notepad through voxl
       # and check what comes back.
       - name: Smoke test

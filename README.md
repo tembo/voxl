@@ -214,8 +214,39 @@ people in itself, `--enable-basic-auth=false` turns voxl's login off.
 ### Paired devices
 
 A paired device signs in with a key of its own instead of the password, so you can remove
-one without changing the password for everyone. Nothing can pair a device yet: that comes
-with `voxl pair`. These commands work whether or not voxl is running:
+one without changing the password for everyone. To pair one, run `voxl pair` on the machine
+voxl runs on, and type the code the device shows:
+
+```
+$ voxl pair
+Ready to pair "framework" for 5 minutes.
+In voxl on your Mac, click Pair next to "framework".
+If it isn't listed, use its address: 192.168.1.20:6901
+
+"Darren's MacBook Pro" wants to pair.
+Enter the code shown on it: 482 913
+
+Paired.
+```
+
+Click Done on the device only once the terminal says `Paired.`: another machine could
+pretend to be yours, but it can't write to your terminal. Apart from this command pairing is
+off; Ctrl-C, success or the 5 minutes end it. While it runs, voxl is announced on the local
+network, even without `--advertise`. Pressing Enter without a code refuses a request.
+
+If you cancel on the device after the terminal said `Paired.`, it stays in `voxl devices`,
+unused, until you remove it. If the terminal says the outcome is unconfirmed, look there too
+([how to settle it](docs/pairing.md#lost-connections)).
+Someone else on your network can use up the 10 requests that one `voxl pair` takes. That ends
+pairing early but lets nobody in; run it again.
+
+Pairing needs voxl to run with `--tls` and to be reachable from the network
+(`--addr=0.0.0.0`). If it isn't running, `voxl pair` offers to start it that way in the
+background, with a log in `voxl.log` beside the certificate. If it runs without them, it prints the
+command to start it with. The Mac app can't pair yet; [docs/pairing.md](docs/pairing.md)
+describes the protocol for clients.
+
+These commands work whether or not voxl is running:
 
 ```sh
 voxl devices                     # names, IDs, when each was paired and last used

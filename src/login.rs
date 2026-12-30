@@ -132,7 +132,7 @@ pub fn same(a: &str, b: &str) -> bool {
 }
 
 /// 128 random bits as 32 hex digits.
-fn random_password() -> String {
+pub(crate) fn random_password() -> String {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("random password");
     bytes.iter().map(|b| format!("{b:02x}")).collect()

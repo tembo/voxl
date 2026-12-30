@@ -290,8 +290,7 @@ fn configure_and_register(
         }
     }
 
-    let raw_host = system_hostname().unwrap_or_default();
-    let (instance, host_name) = format_names(&raw_host);
+    let (instance, host_name) = format_names(&system_hostname().unwrap_or_default());
     let props = txt_properties(
         std::env::consts::OS,
         env!("CARGO_PKG_VERSION"),
@@ -385,6 +384,27 @@ fn check_required_sockets(target: &Target, state: &RunningState) -> Result<(), S
         ));
     }
     Ok(())
+}
+
+/// The name this machine is announced under.
+pub fn machine_name() -> String {
+    format_names(&system_hostname().unwrap_or_default()).0
+}
+
+/// This machine's addresses that `target` covers, IPv4 first.
+pub fn addresses(target: &Target) -> Vec<IpAddr> {
+    if let Target::Specific { ip, .. } = target {
+        return vec![*ip];
+    }
+    let mut ips: Vec<IpAddr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i.ip())
+        .filter(|&ip| !is_loopback_ip(ip) && wildcard_addr_allowed(target, ip))
+        .collect();
+    ips.sort_by_key(|ip| ip.is_ipv6());
+    ips.dedup();
+    ips
 }
 
 /// Derives the DNS-SD instance name and `.local.` host name from the OS host name.

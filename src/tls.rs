@@ -17,6 +17,8 @@ pub struct Tls {
     /// First 16 lowercase hex digits of the SHA-256 of the leaf certificate voxl serves
     /// (same bytes as `openssl x509 -fingerprint -sha256`).
     pub fingerprint: String,
+    /// The whole SHA-256 of that certificate.
+    pub sha256: [u8; 32],
 }
 
 /// The TLS settings the flags ask for, or `None` to serve plain HTTP.
@@ -61,7 +63,8 @@ fn load(cert: &Path, key: &Path) -> Tls {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
         .and_then(|it| it.collect())
         .unwrap_or_else(|e| panic!("reading the certificate {}: {e}", cert.display()));
-    let fingerprint = chain.first().map(cert_fingerprint);
+    let leaf = chain.first().expect("non-empty certificate chain");
+    let (fingerprint, sha256) = (cert_fingerprint(leaf), sha256(leaf));
     let key = PrivateKeyDer::from_pem_file(key)
         .unwrap_or_else(|e| panic!("reading the key {}: {e}", key.display()));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -75,7 +78,8 @@ fn load(cert: &Path, key: &Path) -> Tls {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Tls {
         config: Arc::new(config),
-        fingerprint: fingerprint.expect("non-empty certificate chain"),
+        fingerprint,
+        sha256,
     }
 }
 
@@ -133,13 +137,18 @@ fn self_signed(dir: &Path, names: Vec<String>) -> PathBuf {
 /// Writes a new file only its owner can read (on Unix; on Windows the file inherits the
 /// per-user %LOCALAPPDATA% permissions) and flushes it to disk.
 pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = create_private(path)?;
+    std::io::Write::write_all(&mut file, data)?;
+    file.sync_all()
+}
+
+/// Makes the new file for [`write_private`].
+pub(crate) fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    std::io::Write::write_all(&mut file, data)?;
-    file.sync_all()
+    options.open(path)
 }
 
 /// Serves `app` over TLS on `listener` until the process ends.
@@ -150,8 +159,8 @@ pub async fn serve(
 ) {
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
     loop {
-        let tcp = match listener.accept().await {
-            Ok((tcp, _)) => tcp,
+        let (tcp, peer) = match listener.accept().await {
+            Ok(conn) => conn,
             Err(e) => {
                 log::warn!("accept: {e}");
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -169,6 +178,8 @@ pub async fn serve(
                     Ok(Err(e)) => return log::debug!("TLS handshake: {e}"),
                     Err(_) => return,
                 };
+            // The peer's address, which pairing limits requests by.
+            let app = app.layer(axum::Extension(axum::extract::ConnectInfo(peer)));
             let service = hyper_util::service::TowerToHyperService::new(app);
             let _ =
                 hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())

@@ -52,6 +52,11 @@ pub fn key_hash(key: &str) -> Option<KeyHash> {
     is_hex(digits, 64).then(|| sha256(key.as_bytes()))
 }
 
+/// A new device key.
+pub fn new_key() -> Result<String, String> {
+    Ok(KEY_PREFIX.to_string() + &hex(&random::<32>()?))
+}
+
 fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -115,6 +120,8 @@ pub fn clean_name(name: &str) -> String {
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
+    #[cfg(test)]
+    hook: Option<tests::Hook>,
 }
 
 /// Why the devices couldn't be read or changed.
@@ -165,7 +172,11 @@ impl Store {
                 dir.display()
             ));
         }
-        Ok(Store { dir })
+        Ok(Store {
+            dir,
+            #[cfg(test)]
+            hook: None,
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -254,8 +265,20 @@ impl Store {
     /// returns `Some`. An error, from the file or from `change`, leaves the file alone.
     fn update<T>(
         &self,
+        lock: Lock,
+        change: impl FnOnce(&mut Vec<Device>) -> Result<Option<T>, String>,
+    ) -> Result<Option<T>, String> {
+        self.update_if(lock, change, || true)
+    }
+
+    /// Like [`Self::update`], but once everything is ready asks `commit` whether to go
+    /// through with it. Up to then nothing has changed, whatever goes wrong; an error after
+    /// `commit` said yes can also mean that it has.
+    fn update_if<T>(
+        &self,
         _lock: Lock,
         change: impl FnOnce(&mut Vec<Device>) -> Result<Option<T>, String>,
+        commit: impl FnOnce() -> bool,
     ) -> Result<Option<T>, String> {
         let mut devices = self.load_locked()?;
         let Some(result) = change(&mut devices)? else {
@@ -266,25 +289,44 @@ impl Store {
             devices,
         };
         let text = serde_json::to_vec_pretty(&contents).map_err(|e| e.to_string())?;
-        self.replace(&text)
+        let replaced = self
+            .replace(&text, commit)
             .map_err(|e| format!("writing {}: {e}", self.path().display()))?;
-        Ok(Some(result))
+        Ok(replaced.then_some(result))
     }
 
     /// Replaces the file. Only under the lock, which also makes the temporary file's name
-    /// safe to reuse.
-    fn replace(&self, text: &[u8]) -> std::io::Result<()> {
+    /// safe to reuse. Returns whether `commit` agreed.
+    fn replace(&self, text: &[u8], commit: impl FnOnce() -> bool) -> std::io::Result<bool> {
         let tmp = self.dir.join("voxl-devices.tmp");
         match std::fs::remove_file(&tmp) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
+        #[cfg(test)]
+        self.reach(tests::Step::Writing)?;
         write_private(&tmp, text)?;
+        if !commit() {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(false);
+        }
+        #[cfg(test)]
+        self.reach(tests::Step::Replacing)?;
+        // tests/pair.py has no slow disk. Not in release builds.
+        #[cfg(debug_assertions)]
+        if let Some(ms) = std::env::var("VOXL_TEST_REPLACE_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
         retry_shared(|| std::fs::rename(&tmp, self.path()))?;
+        #[cfg(test)]
+        self.reach(tests::Step::Syncing)?;
         // The new name has to last too, or a power cut could bring a removed device back.
         #[cfg(unix)]
         File::open(&self.dir)?.sync_all()?;
-        Ok(())
+        Ok(true)
     }
 
     /// The lock, or `None` while another process has it.
@@ -339,14 +381,18 @@ impl Store {
         Ok(true)
     }
 
-    /// Adds a device and returns it with its key, which isn't kept anywhere. Only tests
-    /// make keys so far: `voxl pair` will be what calls this.
-    #[cfg(test)]
-    pub fn add(&self, name: &str) -> Result<(Device, String), Error> {
+    /// Adds a device with this key ([`new_key`]), which isn't kept anywhere. Returns `None`
+    /// without adding it if `commit` says no; see [`Self::update_if`].
+    pub fn add(
+        &self,
+        name: &str,
+        key: &str,
+        commit: impl FnOnce() -> bool,
+    ) -> Result<Option<Device>, Error> {
         const MAX_DEVICES: usize = 256;
         make_private_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        let key = KEY_PREFIX.to_string() + &hex(&random::<32>()?);
-        let added = self.update(self.lock()?, |devices| {
+        let hash = key_hash(key).ok_or("that isn't a device key".to_string())?;
+        let add = |devices: &mut Vec<Device>| {
             if devices.len() >= MAX_DEVICES {
                 return Err("too many paired devices".into());
             }
@@ -359,14 +405,14 @@ impl Store {
             let device = Device {
                 id,
                 name: clean_name(name),
-                sha256: hex(&sha256(key.as_bytes())),
+                sha256: hex(&hash),
                 created: now(),
                 last_used: None,
             };
             devices.push(device.clone());
             Ok(Some(device))
-        })?;
-        Ok((added.expect("added"), key))
+        };
+        Ok(self.update_if(self.lock()?, add, commit)?)
     }
 }
 
@@ -447,8 +493,7 @@ fn check_owner(_dir: &Path, file: &File) -> Result<(), String> {
 }
 
 /// Makes `dir` if it's missing, and makes sure no other user can write to it.
-#[cfg(test)]
-fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn make_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -586,6 +631,36 @@ pub fn command(args: &[String]) -> Result<(), String> {
 pub(crate) mod tests {
     use super::*;
 
+    /// What changing the file is about to do.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Step {
+        /// Write the new file.
+        Writing,
+        /// Put it in place, having been told to go through with it.
+        Replacing,
+        /// Make that last. The new file is in place.
+        Syncing,
+    }
+
+    /// Runs before each step: can fail it, delay it or panic, as a broken disk or a bug would.
+    pub(crate) type Hook = std::sync::Arc<dyn Fn(Step) -> std::io::Result<()> + Send + Sync>;
+
+    impl Store {
+        pub(super) fn reach(&self, step: Step) -> std::io::Result<()> {
+            self.hook.as_ref().map_or(Ok(()), |hook| hook(step))
+        }
+
+        pub(crate) fn hooked(
+            &self,
+            hook: impl Fn(Step) -> std::io::Result<()> + Send + Sync + 'static,
+        ) -> Store {
+            Store {
+                hook: Some(std::sync::Arc::new(hook)),
+                ..self.clone()
+            }
+        }
+    }
+
     /// A store in a directory of its own, removed at the end of the test.
     pub(crate) struct Temp(pub Store);
 
@@ -594,7 +669,22 @@ pub(crate) mod tests {
             let dir = format!("voxl-{}", hex(&random::<4>().unwrap()));
             Temp(Store {
                 dir: std::env::temp_dir().join(dir),
+                hook: None,
             })
+        }
+
+        /// Keeps the file from being changed until dropped.
+        pub(crate) fn locked(&self) -> impl Drop {
+            struct Held(#[allow(dead_code)] Lock);
+            impl Drop for Held {
+                fn drop(&mut self) {}
+            }
+            Held(self.0.lock().unwrap())
+        }
+
+        /// Adds a device with a new key, and returns both.
+        pub(crate) fn add(&self, name: &str) -> Result<(Device, String), Error> {
+            add(&self.0, name)
         }
 
         /// Holds the lock, as a process changing the file does.
@@ -614,6 +704,11 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0.dir);
         }
+    }
+
+    fn add(store: &Store, name: &str) -> Result<(Device, String), Error> {
+        let key = new_key()?;
+        Ok((store.add(name, &key, || true)?.expect("added"), key))
     }
 
     fn ids(store: &Store) -> Vec<String> {
@@ -835,7 +930,10 @@ pub(crate) mod tests {
         let Some(dir) = std::env::var_os("VOXL_TEST_DEVICES_WORKER") else {
             return;
         };
-        let store = Store { dir: dir.into() };
+        let store = Store {
+            dir: dir.into(),
+            hook: None,
+        };
         let me = std::process::id();
         // Until it gets the lock, or this would hardly ever do anything.
         let touch = |id: &str| {
@@ -845,7 +943,7 @@ pub(crate) mod tests {
             })
         };
         for i in 0..10 {
-            let (d, _) = patiently(|| store.add(&format!("{me} {i}")));
+            let (d, _) = patiently(|| add(&store, &format!("{me} {i}")));
             touch(&d.id);
             if i % 2 == 0 {
                 patiently(|| store.remove(&d.id));
@@ -909,14 +1007,14 @@ pub(crate) mod tests {
         assert!(!table(&[d]).contains(|c: char| c.is_control() && c != '\n'));
     }
 
-    /// How tests/device_keys.py gets a key: voxl itself has no way to make one yet.
+    /// How tests/device_keys.py gets a key without going through pairing.
     /// Pairs a device in the config directory and writes its ID and key to a file.
     #[test]
     #[ignore = "a helper for tests/device_keys.py"]
     fn make_key_for_e2e() {
         let out = std::env::var_os("VOXL_TEST_KEY_FILE").unwrap();
         let name = std::env::var("VOXL_TEST_DEVICE_NAME").unwrap();
-        let (device, key) = Store::open().unwrap().add(&name).unwrap();
+        let (device, key) = add(&Store::open().unwrap(), &name).unwrap();
         write_private(Path::new(&out), format!("{} {key}", device.id).as_bytes()).unwrap();
     }
 }
