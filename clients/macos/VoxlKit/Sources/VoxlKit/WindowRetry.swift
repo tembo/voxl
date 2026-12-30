@@ -6,7 +6,12 @@
     private var isLink = false
     private var pending: Task<Void, Never>?
 
-    public init(delay: Duration = .milliseconds(300)) { self.delay = delay }
+    private let linkTime: Duration
+
+    public init(delay: Duration = .milliseconds(300), linkTime: Duration = .seconds(2)) {
+        self.delay = delay
+        self.linkTime = linkTime
+    }
 
     /// Takes in whether the window is visible now, and returns whether it just came into view.
     /// If no link is known to have done that, `retry` is called after a moment: macOS may show
@@ -27,9 +32,16 @@
         return true
     }
 
-    /// A link arrived, and is about to bring the window up or just did.
-    public func linkOpened() {
+    /// A link arrived, and is about to bring the window up or just did. Without `comesForward`,
+    /// it's for another window. macOS may still bring this one up with it, but after `linkTime`
+    /// it's the user who does.
+    public func linkOpened(comesForward: Bool = true) {
         isLink = !isVisible
         pending?.cancel()
+        guard isLink, !comesForward else { return }
+        pending = Task { [linkTime] in
+            try? await Task.sleep(for: linkTime)
+            if !Task.isCancelled { isLink = false }
+        }
     }
 }

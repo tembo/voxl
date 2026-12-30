@@ -17,6 +17,13 @@ final class StreamView: NSView {
             window?.invalidateCursorRects(for: self)
         }
     }
+    /// Whether this window has the keyboard. While another app does there's no such window, and
+    /// scrolling works as it does everywhere.
+    private var isInUse: Bool { acceptsInput && (NSApp.keyWindow == nil || window?.isKeyWindow == true) }
+    /// How far the title bar reaches down over the window. The pointer is the bar's there.
+    var covered: CGFloat = 0 {
+        didSet { if covered != oldValue { window?.invalidateCursorRects(for: self) } }
+    }
     /// The first picture of a stream is on screen.
     var onPresented: ((_ stream: UInt64) -> Void)?
 
@@ -115,7 +122,17 @@ final class StreamView: NSView {
     override func resetCursorRects() {
         guard acceptsInput, let fit else { return }
         let r = NSRect(x: fit.x / scale, y: fit.y / scale, width: fit.width / scale, height: fit.height / scale)
-        addCursorRect(r.intersection(bounds), cursor: cursor)
+        var visible = r.intersection(bounds)
+        let top = min(max(visible.minY, uncoveredY), visible.maxY)
+        visible.size.height = visible.maxY - top
+        visible.origin.y = top
+        addCursorRect(visible, cursor: cursor)
+    }
+
+    /// Where this view comes out from under the title bar.
+    private var uncoveredY: CGFloat {
+        guard covered > 0, let window else { return 0 }
+        return convert(NSPoint(x: 0, y: window.frame.height - covered), from: nil).y
     }
 
     // MARK: Mouse
@@ -136,15 +153,18 @@ final class StreamView: NSView {
     }
 
     private func button(_ e: NSEvent, down: Bool) {
-        guard acceptsInput else { return }
-        move(e)
+        // The right button also reaches a window behind the one in use.
+        guard down ? isInUse : acceptsInput else { return }
         // Mac numbers: left, right, middle, back, forward. X's: 1, 3, 2, 8, 9.
         let numbers = [1, 3, 2, 8, 9]
-        guard numbers.indices.contains(e.buttonNumber) else { return }
-        send(held.button(numbers[e.buttonNumber], down: down))
+        guard numbers.indices.contains(e.buttonNumber), let command = held.button(numbers[e.buttonNumber], down: down) else { return }
+        move(e)
+        send(command)
     }
 
-    override func mouseMoved(with e: NSEvent) { move(e) }
+    override func mouseMoved(with e: NSEvent) {
+        if covered == 0 || convert(e.locationInWindow, from: nil).y >= uncoveredY { move(e) }
+    }
     override func mouseDragged(with e: NSEvent) { move(e) }
     override func rightMouseDragged(with e: NSEvent) { move(e) }
     override func otherMouseDragged(with e: NSEvent) { move(e) }
@@ -159,7 +179,7 @@ final class StreamView: NSView {
     override func otherMouseUp(with e: NSEvent) { button(e, down: false) }
 
     override func scrollWheel(with e: NSEvent) {
-        guard acceptsInput, let fit else { return }
+        guard isInUse, let fit else { return }
         move(e)
         // AppKit's positive delta moves the content down, voxl's scrolls down. A wheel
         // without precise deltas counts lines.
@@ -172,6 +192,7 @@ final class StreamView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        releaseKeys()
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         if let keyUps { NSEvent.removeMonitor(keyUps) }
         keyUps = nil
@@ -203,7 +224,7 @@ final class StreamView: NSView {
     /// Shortcuts that switch machines or run the app stay here; every other one goes to the
     /// machine, before the menus see it.
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
-        guard acceptsInput, e.type == .keyDown, window?.firstResponder === self, !Self.belongsToApp(e) else { return false }
+        guard isInUse, e.type == .keyDown, window?.firstResponder === self, !Self.belongsToApp(e) else { return false }
         keyDown(with: e)
         return true
     }

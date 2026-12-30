@@ -32,7 +32,9 @@ final class AppModel {
 
     // MARK: Tabs
 
-    var tabs: [MachineSession] { library.tabs.compactMap { sessions[$0] } }
+    var tabs: [MachineSession] { library.shown.compactMap { sessions[$0] } }
+    /// The machines with a window of their own.
+    var expanded: [MachineSession] { library.expanded.compactMap { sessions[$0] } }
     var selected: MachineSession? { library.selected.flatMap { sessions[$0] } }
 
     /// Reopens the tabs of the last launch. Without `connects`, for when a link launched the
@@ -44,10 +46,11 @@ final class AppModel {
         if selected == nil { library.selected = library.tabs.first }
     }
 
-    /// Shows a machine, in a new tab if it isn't open.
+    /// Shows a machine, in a new tab if it isn't open. One that never connected does so now,
+    /// also in a window of its own.
     func select(_ id: UUID) {
         if let session = sessions[id], session.state == .disconnected { session.retry() }
-        guard library.selected != id || sessions[id] == nil,
+        guard library.selected != id || sessions[id] == nil, !library.expanded.contains(id),
               let machine = library.machines.first(where: { $0.id == id })
         else { return }
         if sessions[id] == nil {
@@ -60,25 +63,32 @@ final class AppModel {
 
     /// Selects the tab this many places further on, going around at the ends.
     func selectTab(offset: Int) {
-        let tabs = library.tabs
+        let tabs = library.shown
         guard let i = tabs.firstIndex(where: { $0 == library.selected }) else { return }
         select(tabs[(i + offset + tabs.count) % tabs.count])
     }
 
     /// Closes the tab and disconnects. The machine stays in the switcher.
     func close(_ id: UUID) {
-        guard let i = library.tabs.firstIndex(of: id) else { return }
-        library.tabs.remove(at: i)
-        if library.selected == id {
-            library.selected = library.tabs.isEmpty ? nil : library.tabs[min(i, library.tabs.count - 1)]
-        }
+        guard library.tabs.contains(id) else { return }
+        library.close(id)
         sessions.removeValue(forKey: id)?.stop()
         save()
     }
 
     func moveTab(_ id: UUID, to index: Int) {
-        guard let i = library.tabs.firstIndex(of: id), i != index, library.tabs.indices.contains(index) else { return }
-        library.tabs.insert(library.tabs.remove(at: i), at: index)
+        library.moveTab(id, to: index)
+        save()
+    }
+
+    /// Moves a machine to a window of its own, or back. Its session goes on as it is.
+    func expand(_ id: UUID) {
+        library.expand(id)
+        save()
+    }
+
+    func putBack(_ id: UUID) {
+        library.putBack(id)
         save()
     }
 

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import VoxlKit
 
 @main
 @MainActor
@@ -16,7 +17,14 @@ enum VoxlApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let model: AppModel
-    private lazy var window = MainWindow(model: model)
+    private lazy var window = MainWindow(model: model) { [unowned self] in show($0) }
+    /// The windows of the machines that have one of their own.
+    private var machineWindows: [UUID: MainWindow] = [:]
+    /// The one in front, also while it has a sheet.
+    private var front: MainWindow {
+        let key = NSApp.keyWindow
+        return (key?.sheetParent ?? key) as? MainWindow ?? NSApp.mainWindow as? MainWindow ?? window
+    }
     /// A link that launched the app arrives before `applicationDidFinishLaunching`. Empty if
     /// it wasn't a valid URL.
     private var isLaunched = false
@@ -31,20 +39,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         model.restore(connects: launchLinks == nil)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        updateWindows()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(settleWindows), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(settleWindows), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         model.lookForMachines()
         isLaunched = true
-        if let link = launchLinks?.first { window.open(link) }
+        if let link = launchLinks?.first { open(link) }
         launchLinks = nil
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard isLaunched else { return launchLinks = urls }
-        if let url = urls.first { window.open(url) }
+        if let url = urls.first { open(url) }
+    }
+
+    /// Handles a link in a window the user can see: the one in front, or another in this
+    /// space. If there's none, the main window comes forward, unless it's closed.
+    private func open(_ link: URL) {
+        let all = [window] + machineWindows.values
+        let target = ([front] + all).first { $0.isVisible && $0.isOnActiveSpace }
+            ?? all.first { $0.isVisible || $0.isMiniaturized } ?? window
+        // macOS may bring up the others too.
+        for window in all { window.linkOpened(comesForward: window === target) }
+        target.open(link)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        window.makeKeyAndOrderFront(nil)
+        if !window.isVisible { window.makeKeyAndOrderFront(nil) }
         return true
+    }
+
+    /// Opens and closes machines' own windows, now and whenever one is expanded or put back.
+    private func updateWindows() {
+        let expanded = withObservationTracking {
+            model.expanded.map(\.id)
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.updateWindows() }
+        }
+        for (id, old) in machineWindows where !expanded.contains(id) {
+            machineWindows[id] = nil
+            old.close()
+            // The content holds on to its window.
+            old.contentViewController = nil
+        }
+        holdWindows()
+        for id in expanded where machineWindows[id] == nil {
+            let new = MainWindow(model: model, machine: id) { [unowned self] in show($0) }
+            machineWindows[id] = new
+            new.setFrame(new.constrainFrameRect(window.frameForMachine, to: window.screen), display: false)
+            new.makeKeyAndOrderFront(nil)
+            // From a full screen window, macOS opens the new one like that by itself.
+            if !new.styleMask.contains(.fullScreen) { new.toggleFullScreen(nil) }
+        }
+    }
+
+    /// Going to and from a full screen space hides and shows the Dock. AppKit then lays the
+    /// other windows out again, where and as large as they first were, unless they can't be
+    /// moved. The title bar can still drag them. After the last machine is put back, this ends
+    /// once the main window's space is in front again.
+    private func holdWindows() {
+        let hold = !model.expanded.isEmpty || !window.isOnActiveSpace
+        for window in [window] + machineWindows.values { window.isMovable = !hold }
+    }
+
+    /// Another space is in front, the Dock came or went, or a display did.
+    @objc private func settleWindows() {
+        holdWindows()
+        for window in [window] + machineWindows.values where window.isVisible {
+            if window.screen == nil { window.center() }
+            window.fit()
+        }
+    }
+
+    /// Brings a machine to the front: its own window, or its tab in the main one.
+    private func show(_ id: UUID) {
+        model.select(id)
+        if let own = machineWindows[id], model.library.expanded.contains(id) { return own.makeKeyAndOrderFront(nil) }
+        window.makeKeyAndOrderFront(nil)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -111,8 +184,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(editMachine), #selector(reconnect), #selector(removeMachine): return model.selected != nil
-        case #selector(showNextTab), #selector(showPreviousTab): return model.tabs.count > 1
+        case #selector(editMachine), #selector(reconnect), #selector(removeMachine): return front.session != nil
+        case #selector(closeTab):
+            item.title = front.machine == nil ? "Close Tab" : "Close Window"
+            return true
+        // A machine's own window has neither tabs nor the switcher.
+        case #selector(showSwitcher): return front.machine == nil
+        case #selector(showNextTab), #selector(showPreviousTab): return front.machine == nil && model.tabs.count > 1
         case #selector(selectTab(_:)):
             let tabs = model.tabs
             let open = tabs.indices.contains(item.tag - 1)
@@ -123,15 +201,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
-    @objc private func addMachine() { window.edit(nil) }
-    @objc private func editMachine() { (model.selected?.machine).map { window.edit($0) } }
-    @objc private func removeMachine() { (model.selected?.machine).map(window.confirmRemoval) }
+    @objc private func addMachine() { front.edit(nil) }
+    @objc private func editMachine() { (front.session?.machine).map { front.edit($0) } }
+    @objc private func removeMachine() { (front.session?.machine).map(front.confirmRemoval) }
     @objc private func showSwitcher() { window.openSwitcher() }
-    @objc private func reconnect() { model.selected?.retry() }
+    @objc private func reconnect() { front.session?.retry() }
     @objc private func showNextTab() { model.selectTab(offset: 1) }
     @objc private func showPreviousTab() { model.selectTab(offset: -1) }
     @objc private func selectTab(_ sender: NSMenuItem) {
-        if model.tabs.indices.contains(sender.tag - 1) { model.select(model.tabs[sender.tag - 1].id) }
+        if model.tabs.indices.contains(sender.tag - 1) { show(model.tabs[sender.tag - 1].id) }
     }
 
     @objc private func closeTab() {
