@@ -2,11 +2,20 @@ import SwiftUI
 import VoxlKit
 import VoxlProtocol
 
+/// What the add sheet starts with, from a nearby machine or a link.
+struct MachineDraft {
+    var address: ServerAddress
+    var name = ""
+    /// Any web page can open a link, so the sheet says to check it.
+    var isLink = false
+}
+
 /// The sheet for adding or changing a machine.
 struct MachineEditor: View {
     let model: AppModel
     /// The machine to change; nil adds one.
     let existing: Machine?
+    var draft: MachineDraft?
     /// Called with the machine that was saved, or nil if it was cancelled.
     let onClose: (UUID?) -> Void
 
@@ -43,6 +52,18 @@ struct MachineEditor: View {
 
     @ViewBuilder private var form: some View {
         Form {
+            if existing == nil, draft == nil, !model.nearby.isEmpty {
+                Section("On This Network") {
+                    ForEach(model.nearby) { machine in
+                        Button { choose(machine) } label: {
+                            LabeledContent(machine.name, value: machine.address.text)
+                                .lineLimit(1)
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
             Section {
                 TextField("Address", text: $address, prompt: Text("Host name or IP address"))
                     .focused($focus, equals: .address)
@@ -58,11 +79,14 @@ struct MachineEditor: View {
                     Label(problem, systemImage: "exclamationmark.triangle.fill")
                         .symbolRenderingMode(.multicolor)
                         .fixedSize(horizontal: false, vertical: true)
+                } else if draft?.isLink == true {
+                    Text("A link filled this in. Add it only if you know this machine.")
                 }
             }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .frame(maxHeight: 480)
         .autocorrectionDisabled()
         .onSubmit(submit)
         buttons {
@@ -123,15 +147,26 @@ struct MachineEditor: View {
             address = existing.url.absoluteString
             name = existing.name
             password = Secrets.password(for: existing.id) ?? ""
+        } else if let draft {
+            address = draft.address.text
+            password = draft.address.password ?? ""
+            name = draft.name
         }
-        focus = .address
+        focus = draft == nil ? .address : .password
+    }
+
+    private func choose(_ machine: NearbyMachine) {
+        address = machine.address.text
+        name = machine.name
+        problem = nil
+        focus = .password
     }
 
     /// A pasted sign-in link brings its password along. It belongs in its own field.
     private func splitLink() {
-        guard let parsed = ServerAddress(address), let secret = parsed.password, let url = parsed.candidates.first else { return }
+        guard let parsed = ServerAddress(address), let secret = parsed.password else { return }
         password = secret
-        address = url.absoluteString
+        address = parsed.text
     }
 
     private func submit() {

@@ -17,6 +17,9 @@ enum VoxlApp {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let model = AppModel()
     private lazy var window = MainWindow(model: model)
+    /// A link that launched the app arrives before the window is there.
+    private var isLaunched = false
+    private var link: URL?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -25,6 +28,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         model.restore()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        model.lookForMachines()
+        isLaunched = true
+        if let link { window.open(link) }
+        link = nil
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first else { return }
+        if isLaunched { window.open(url) } else { link = url }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {

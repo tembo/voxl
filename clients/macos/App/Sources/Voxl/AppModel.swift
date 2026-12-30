@@ -9,6 +9,7 @@ final class AppModel {
     private(set) var library: Library
     private(set) var sessions: [UUID: MachineSession] = [:]
 
+    private let network = NearbyMachines()
     @ObservationIgnored private let store: MachineStore
 
     init(store: MachineStore = .standard) {
@@ -19,6 +20,13 @@ final class AppModel {
     }
 
     var machines: [Machine] { library.machines }
+
+    /// Machines announcing themselves on this network that aren't saved yet.
+    var nearby: [NearbyMachine] { network.machines.filter { machine(at: $0.address) == nil } }
+
+    func machine(at address: ServerAddress) -> Machine? { library.machines.first { address.matches($0.url) } }
+
+    func lookForMachines() { network.start() }
 
     // MARK: Tabs
 

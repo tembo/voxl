@@ -38,6 +38,13 @@ to a certificate of yours to avoid that.
 - While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab
   and ⌃⌘F. Everything else goes to the machine, including ⌘W. On Linux and Windows
   machines the left ⌘ is Control and the right ⌘ is Super.
+- Machines started with `voxl --advertise` show up under "On This Network" in the switcher
+  and the add sheet, and as buttons when no tab is open. Anyone on the network can announce
+  a machine, so choosing one only fills in its address. That's an IP address, because voxl
+  doesn't answer to its `.local` name; if it changes, the machine is listed as new.
+- `voxl://host:port/?token=<password>` opens the add sheet filled in. It's voxl's sign-in link
+  with another scheme, and pasting either into Address works too. For a saved machine, the
+  link opens its tab and the password in it is ignored.
 - Passwords are in the Keychain. The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.
 - A self-signed certificate (`--tls`) is shown once, then pinned. If it changes, the app

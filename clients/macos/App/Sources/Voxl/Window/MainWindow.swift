@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import VoxlKit
+import VoxlProtocol
 
 /// The window: one row with the traffic lights, the machine switcher and the tabs, and the
 /// selected machine's desktop below it.
@@ -151,14 +152,28 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     // MARK: Machines
 
     /// Shows the sheet for a machine, or for a new one.
-    func edit(_ machine: Machine?) {
+    func edit(_ machine: Machine?, draft: MachineDraft? = nil) {
         guard attachedSheet == nil, let host = contentViewController else { return }
         let sheet = NSHostingController(rootView: AnyView(EmptyView()))
-        sheet.rootView = AnyView(MachineEditor(model: model, existing: machine) { [weak self, weak sheet] saved in
+        sheet.rootView = AnyView(MachineEditor(model: model, existing: machine, draft: draft) { [weak self, weak sheet] saved in
             if let sheet { host.dismiss(sheet) }
             if let saved { self?.model.select(saved) }
         })
         host.presentAsSheet(sheet)
+    }
+
+    func add(_ machine: NearbyMachine) { edit(nil, draft: MachineDraft(address: machine.address, name: machine.name)) }
+
+    /// Shows the machine a link is for. A new one is only filled in, never added or
+    /// contacted by the link itself, and a saved one keeps its password.
+    func open(_ link: URL) {
+        guard let address = ServerAddress(link.absoluteString) else { return }
+        makeKeyAndOrderFront(nil)
+        if let machine = model.machine(at: address) {
+            model.select(machine.id)
+        } else {
+            edit(nil, draft: MachineDraft(address: address, isLink: true))
+        }
     }
 
     func confirmRemoval(of machine: Machine) {
@@ -192,7 +207,16 @@ final class MainWindow: NSWindow, NSWindowDelegate {
             item.state = machine.id == selected?.id ? .on : .off
             menu.addItem(item)
         }
-        if !model.machines.isEmpty { menu.addItem(.separator()) }
+        let nearby = model.nearby
+        if !nearby.isEmpty { menu.addItem(.sectionHeader(title: "On This Network")) }
+        for machine in nearby {
+            let item = NSMenuItem(title: machine.name, action: #selector(addNearby(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = machine
+            item.subtitle = machine.address.text
+            menu.addItem(item)
+        }
+        if !model.machines.isEmpty || !nearby.isEmpty { menu.addItem(.separator()) }
         let add = NSMenuItem(title: "Add Machine…", action: #selector(addMachine), keyEquivalent: "")
         add.target = self
         menu.addItem(add)
@@ -202,6 +226,10 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
     @objc private func choose(_ item: NSMenuItem) {
         if let id = item.representedObject as? UUID { model.select(id) }
+    }
+
+    @objc private func addNearby(_ item: NSMenuItem) {
+        if let machine = item.representedObject as? NearbyMachine { add(machine) }
     }
 
     @objc private func addMachine() { edit(nil) }
