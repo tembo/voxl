@@ -6,6 +6,10 @@ import VoxlProtocol
 struct PairingView: View {
     let pairing: Pairing
 
+    /// With keyboard navigation on, Space presses the focused button.
+    private enum Field { case cancel, done }
+    @FocusState private var focus: Field?
+
     var body: some View {
         Form {
             Section {
@@ -37,6 +41,10 @@ struct PairingView: View {
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .onAppear(perform: pairing.start)
+        // The focus only gets to Done if the user moves it there: not when the sheet opens, and
+        // not when Done becomes enabled.
+        .defaultFocus($focus, .cancel)
+        .onChange(of: pairing.step) { if [.contacting, .askUser].contains(pairing.step) { focus = .cancel } }
         HStack { buttons }
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding([.horizontal, .bottom], 20)
@@ -47,9 +55,13 @@ struct PairingView: View {
         case .contacting, .code, .askUser:
             if pairing.step != .askUser { ProgressView().controlSize(.small) }
             Button("Cancel", role: .cancel, action: pairing.cancel).keyboardShortcut(.cancelAction)
+                .focused($focus, equals: .cancel)
             // Never the default button. It's there from the start, so that it doesn't turn up
             // under the pointer of someone about to click Cancel.
             Button("Done", action: pairing.done).disabled(pairing.step != .askUser)
+                .focused($focus, equals: .done)
+                // Return and Enter are easily pressed by habit. Space and VoiceOver press it.
+                .onKeyPress(keys: [.return, "\u{3}"]) { _ in .handled }
         case .failed:
             Button("Cancel", role: .cancel, action: pairing.cancel).keyboardShortcut(.cancelAction)
             Button("Try Again", action: pairing.start).keyboardShortcut(.defaultAction)
@@ -85,7 +97,8 @@ struct PairingView: View {
             case .tooManyRequests: "Too Many Requests"
             case .certificateChanged: "Certificate Changed"
             case .machineFailed: "“\(machine)” Couldn’t Finish"
-            case .connectionLost, .unknownOutcome: "Connection Lost"
+            case .connectionLost: "Connection Lost"
+            case .unknownOutcome: "Pairing Didn’t Finish"
             case .unexpected: "Pairing Failed"
             }
         }

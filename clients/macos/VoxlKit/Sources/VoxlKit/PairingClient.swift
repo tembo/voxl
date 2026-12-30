@@ -197,7 +197,10 @@ extension PairingClient {
             switch answer {
             case .ok(let fields) where fields.status == "paired": return
             // Pairing closes with the first `confirm` that works, so this may be the second.
-            case .closed, .error("unknown_pairing"): break
+            case .closed: break
+            // Another `voxl pair` is open by now. This attempt is over, but a `confirm` whose
+            // answer got lost may have been stored before.
+            case .error("unknown_pairing"): throw PairingFailure.unknownOutcome
             default: throw failure(answer)
             }
         } catch PairingFailure.connectionLost, PairingFailure.busy, PairingFailure.tooManyRequests {

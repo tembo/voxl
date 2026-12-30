@@ -60,10 +60,16 @@ public struct ServerAddress: Hashable, Sendable {
     public func at(ip: String) -> ServerAddress { ServerAddress(self, host: ip) }
 
     /// Whether a machine saved with this URL is the one meant here.
-    public func matches(_ url: URL) -> Bool {
-        func place(_ u: URL) -> String { "\(u.host()?.lowercased() ?? ""):\(u.port ?? (u.scheme == "http" ? 80 : 443))" }
-        return candidates.contains { place($0) == place(url) }
+    public func matches(_ url: URL) -> Bool { candidates.contains { Self.place($0) == Self.place(url) } }
+
+    /// Whether a machine saved with this URL is the one that answered at `endpoint`, by the
+    /// host typed here. The other ports that were tried don't count.
+    public func names(_ url: URL, at endpoint: URL) -> Bool {
+        candidates.contains { Self.place($0) == Self.place(url) } && Self.port(url) == Self.port(endpoint)
     }
+
+    private static func port(_ u: URL) -> Int { u.port ?? (u.scheme == "http" ? 80 : 443) }
+    private static func place(_ u: URL) -> String { "\(u.host()?.lowercased() ?? ""):\(port(u))" }
 
     /// A short name for the machine: a host name's first label, or the whole IP address.
     public var suggestedName: String {

@@ -95,10 +95,10 @@ private final class FakeMachine: Sendable {
     private let address = ServerAddress("192.0.2.1:6901")!
     private let url = URL(string: "https://192.0.2.1:6901")!
 
-    private func pairing(existing: UUID? = nil, locate: (@Sendable (ServerAddress) async throws -> URL)? = nil) -> Pairing {
+    private func pairing(existing: UUID? = nil, typed: String? = nil, locate: (@Sendable (ServerAddress) async throws -> URL)? = nil) -> Pairing {
         let url = url
         return Pairing(
-            .init(address: address, name: "frame\u{202e}work", existing: existing), device: "Büro 💻",
+            .init(address: typed.flatMap(ServerAddress.init) ?? address, name: "frame\u{202e}work", existing: existing), device: "Büro 💻",
             locate: locate ?? { _ in url }, client: machine.client,
             save: { [log, secrets] in try log.library.pair($0, in: secrets).id }, onClose: { [log] in log.closed.append($0) })
     }
@@ -325,6 +325,24 @@ private final class FakeMachine: Sendable {
         #expect(p.step == .failed(.connectionLost) && !p.mayBeListed && nothingStored)
     }
 
+    /// Someone ran `voxl pair` again after a `confirm` was stored and its answer got lost. A 410
+    /// ends the attempt: what `/stats` says doesn't matter anymore, whether or not it needs a login.
+    @Test(arguments: [true, false], [true, false])
+    func anUnknownPairingNeverLeadsToDone(hasLogin: Bool, isStored: Bool) async throws {
+        machine.set {
+            $0.typed = true
+            $0.hasLogin = hasLogin
+            $0.trouble["confirm"] = [isStored ? .lostAfterwards : .lost, .reply(410, #"{"error":"unknown_pairing"}"#)]
+        }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no failure") { $0 == .askUser || hasFailed($0) }
+        #expect(p.step == .failed(.unknownOutcome) && p.mayBeListed)
+        #expect(machine.steps.last == "confirm", "the key isn't tried")
+        p.done()
+        #expect(nothingStored && log.closed.isEmpty)
+    }
+
     @Test func notKnowingWhetherItWasStoredIsSaid() async throws {
         machine.set {
             $0.typed = true
@@ -382,20 +400,17 @@ private final class FakeMachine: Sendable {
 
     // MARK: Saved machines
 
-    private func pairAndFinish(existing: UUID? = nil) async throws {
+    private func pairAndFinish(existing: UUID? = nil, typed: String? = nil) async throws {
         machine.set { $0.typed = true }
-        let p = pairing(existing: existing)
+        let p = pairing(existing: existing, typed: typed)
         p.start()
         try await reach(p, "no answer") { $0 == .askUser }
         p.done()
     }
 
-    @Test(arguments: ["https://192.0.2.1:6901", "https://192.0.2.77:6901"])
-    func pairingASavedMachineUpdatesIt(savedAt: String) async throws {
-        // Found by its address, or by the certificate if its address has changed.
-        let moved = savedAt.contains("77")
+    @Test func pairingASavedMachineUpdatesIt() async throws {
         let certificate = Array(repeating: "07", count: 32).joined(separator: ":")
-        let saved = Machine(name: "Mine", url: URL(string: savedAt)!, certificate: moved ? certificate : "OLD", os: "linux")
+        let saved = Machine(name: "Mine", url: url, certificate: "OLD", os: "linux")
         try log.library.save(saved, credential: .password("old"), in: secrets)
         try await pairAndFinish()
         #expect(log.library.machines == [Machine(id: saved.id, name: "Mine", url: url, certificate: certificate, os: "linux")])
@@ -404,6 +419,48 @@ private final class FakeMachine: Sendable {
 
         try log.library.remove(saved.id, in: secrets)
         #expect(secrets.state.withLock { $0.credentials.isEmpty }, "its key goes with it")
+    }
+
+    /// The machine the user chose is updated, wherever it answers now.
+    @Test func theMachineChosenToPairAgainWins() async throws {
+        let chosen = Machine(name: "Chosen", url: URL(string: "https://192.0.2.77:6901")!)
+        let atTheAddress = Machine(name: "There", url: url)
+        for m in [atTheAddress, chosen] { try log.library.save(m, credential: .password(m.name), in: secrets) }
+        try await pairAndFinish(existing: chosen.id)
+        #expect(log.library.machines.map(\.id) == [atTheAddress.id, chosen.id] && log.library.machines[1].url == url)
+        #expect(try secrets.credential(for: atTheAddress.id) == .password("There"))
+        guard case .deviceKey = try secrets.credential(for: chosen.id) else { return #expect(Bool(false), "still the password") }
+    }
+
+    /// Without a port, several are tried. Only the one that paired is the machine's.
+    @Test(arguments: ["framework", "192.0.2.1"]) func onlyTheEndpointThatPairedIsUpdated(typed: String) async throws {
+        let other = Machine(name: "Tailscale", url: URL(string: "https://\(typed):6443")!, certificate: "OTHER")
+        try log.library.save(other, credential: .password("other"), in: secrets)
+        try await pairAndFinish(typed: typed)
+        #expect(log.library.machines.count == 2 && log.library.machines[0] == other)
+        #expect(try secrets.credential(for: other.id) == .password("other"))
+        let paired = try #require(log.library.machines.last)
+        guard case .deviceKey = try secrets.credential(for: paired.id) else { return #expect(Bool(false), "no key") }
+        #expect(paired.url == url)
+    }
+
+    /// A machine saved by its name is the same one, though pairing goes to its IP address.
+    @Test func aMachineSavedByTheTypedNameIsUpdated() async throws {
+        let saved = Machine(name: "Mine", url: URL(string: "https://framework:6901")!)
+        try log.library.save(saved, credential: .password("old"), in: secrets)
+        try await pairAndFinish(typed: "Framework")
+        #expect(log.library.machines.map(\.id) == [saved.id] && log.library.machines[0].url == url)
+    }
+
+    /// Two machines made from one disk image have the same certificate.
+    @Test func aCloneIsNotTakenForTheMachineItWasMadeFrom() async throws {
+        let certificate = Array(repeating: "07", count: 32).joined(separator: ":")
+        let original = Machine(name: "Original", url: URL(string: "https://192.0.2.77:6901")!, certificate: certificate)
+        let key = Credential.deviceKey(try #require(DeviceKey("voxl_" + String(repeating: "11", count: 32), certificate: certificate)))
+        try log.library.save(original, credential: key, in: secrets)
+        try await pairAndFinish()
+        #expect(log.library.machines.count == 2 && log.library.machines[0] == original)
+        #expect(try secrets.credential(for: original.id) == key && secrets.state.withLock { $0.credentials.count } == 2)
     }
 
     @Test func anotherMachineIsNotTakenForASavedOne() async throws {

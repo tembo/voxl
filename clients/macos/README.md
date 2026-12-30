@@ -61,13 +61,18 @@ macOS asks before the app may read passwords and keys an earlier build saved. Se
   and finding out would mean contacting machines nobody chose. Clicking it does that, and says
   what to do if the machine isn't ready.
 - Until the user clicks Done, the key and the certificate are only in memory (`Pairing`).
-  A fake machine can claim to have paired, so Done says to look at the terminal, and no key
-  or timer presses it.
+  A fake machine can claim to have paired, so Done says to look at the terminal. Return, Enter
+  and timers don't press it, and it never gets the keyboard focus by itself. Someone who uses
+  keyboard navigation can Tab to it and press Space.
 - A device key is stored in the Keychain in one item with the SHA-256 of the machine's
   certificate, and takes the place of the password. `PinnedRequest` and `MachineConnection`
   send it only over TLS and only to that certificate, whatever the system or the user trusts
   otherwise. If the certificate changes, the app offers to pair again, not to trust the new one.
-- Pairing uses the machine's IP address and saves that, also if a host name was typed.
+- Pairing uses the machine's IP address and saves that, also if a host name was typed. It
+  updates the machine it was started from, or the one saved at the address and port that
+  paired. A machine whose address has changed is added as new, because the same certificate
+  isn't proof that it's the same one: copies of a disk image share it. To keep the saved one,
+  change its address with Edit Machine and pair from there.
 - Passwords are in the Keychain too. If it can't be read, the app says so and doesn't connect.
   The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.

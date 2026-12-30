@@ -46,13 +46,13 @@ public struct Library: Codable, Equatable, Sendable {
 
     /// Saves a machine this Mac was paired with, after Done. Its key replaces the password or
     /// key it had. That's the machine the user asked to pair, if it was a saved one. Otherwise
-    /// it's the one at this address, or one with the same certificate and port, whose address
-    /// has changed. Changes nothing if the key can't be saved.
+    /// it's the one saved at the address and port that paired. One with the same certificate
+    /// elsewhere may be another machine, made from the same disk image, so it's left alone.
+    /// Changes nothing if the key can't be saved.
     public mutating func pair(_ paired: Pairing.Result, in secrets: any SecretStore) throws -> Machine {
         let (target, url, key) = (paired.target, paired.url, paired.key)
         let saved = machines.first { $0.id == target.existing }
-            ?? machines.first { target.address.matches($0.url) || ServerAddress(url.absoluteString)?.matches($0.url) == true }
-            ?? machines.first { $0.certificate == key.certificate && $0.url.port == url.port }
+            ?? machines.first { target.address.names($0.url, at: url) || ServerAddress(url.absoluteString)?.matches($0.url) == true }
         var machine = saved ?? Machine(name: target.name, url: url)
         machine.url = url
         machine.certificate = key.certificate
