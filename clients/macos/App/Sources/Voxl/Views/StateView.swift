@@ -29,8 +29,12 @@ struct StateView: View {
         switch session.state {
         case .connected where session.wasLive, .reconnecting:
             waiting("Reconnecting to “\(name)”…")
-        case .connected, .connecting, .disconnected:
+        case .connected, .connecting:
             waiting("Connecting to “\(name)”…")
+        case .disconnected:
+            message("Not Connected", "network.slash", "A link opened voxl, so “\(name)” is waiting for you.") {
+                Button("Connect") { session.retry() }
+            }
         case .unreachable:
             message("“\(name)” Isn’t Responding", "wifi.exclamationmark",
                     "It may be asleep, turned off or on another network.") {

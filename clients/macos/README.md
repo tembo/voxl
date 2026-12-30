@@ -7,6 +7,7 @@ speaks the same WebSocket protocol as the browser client, so any voxl server wor
 ```sh
 ./build.sh                     # makes "build/voxl.app" (built with Xcode 27; needs Swift 6)
 open "build/voxl.app"
+swift test                     # the app: launching it with and without a link
 cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 VOXL_BINARY=/path/to/voxl swift test --filter PairingEndToEnd   # pairs with a real voxl
 ```
@@ -55,7 +56,9 @@ macOS asks before the app may read passwords and keys an earlier build saved. Se
 - `voxl://host:port/?token=<password>` opens the add sheet filled in. It's voxl's sign-in link
   with another scheme, and pasting either into Address works too. For a saved machine, the
   password in it is ignored, and the app asks first unless its tab is the one on screen.
-  If the link brings up a hidden window, a lost connection there isn't tried again for it.
+  If a link launches the app, the saved tabs stay disconnected until you choose one. If it
+  brings up a hidden window, the app avoids trying a lost connection there again, as far as
+  it can tell in time that a link did it.
 - **Pair** gets this Mac a key of its own from `voxl pair`, instead of the password. The app
   shows a code to type on the machine; the protocol is in `docs/pairing.md`. Every machine that
   isn't saved yet has the button, because being announced doesn't say whether pairing is open,
