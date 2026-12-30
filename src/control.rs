@@ -866,8 +866,8 @@ mod tests {
         fn run(exe: &Path, var: &str, value: &str) -> Self {
             use std::os::windows::io::{FromRawHandle, OwnedHandle};
             use windows::Win32::System::Threading::{
-                CreateProcessWithLogonW, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-                LOGON_WITH_PROFILE, PROCESS_INFORMATION, STARTUPINFOW,
+                CreateProcessWithLogonW, CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS,
+                CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
             };
             use windows_core::{HSTRING, PWSTR};
             let get = |name| std::env::var(name).unwrap();
@@ -890,7 +890,8 @@ mod tests {
                     &HSTRING::from(get("VOXL_TEST_OTHER_USER")),
                     &HSTRING::from("."),
                     &HSTRING::from(get("VOXL_TEST_OTHER_PASSWORD")),
-                    LOGON_WITH_PROFILE,
+                    // Without a profile, which takes long to make.
+                    CREATE_PROCESS_LOGON_FLAGS(0),
                     &HSTRING::from(exe),
                     Some(PWSTR(command.as_mut_ptr())),
                     CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
