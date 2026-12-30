@@ -67,6 +67,7 @@ final class TabStrip: NSView {
     @objc private func updateActive() {
         for tab in tabs { tab.isInActiveWindow = mainWindow.isMainWindow }
         add.isInActiveWindow = mainWindow.isMainWindow
+        updateHover()
     }
 
     // MARK: Layout
@@ -99,10 +100,15 @@ final class TabStrip: NSView {
                 if animated, tab.frame.width > 0 { tab.animator().frame = frame(at: i) } else { tab.frame = frame(at: i) }
             }
         }
-        // The pointer may be over another tab now, without having moved.
+        updateHover()
+    }
+
+    /// The pointer may be over another tab now, without having moved, or over a window that
+    /// just opened above this one.
+    private func updateHover() {
         guard let window, drag == nil else { return }
         let mouse = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        for (i, tab) in tabs.enumerated() { tab.isHovered = frame(at: i).contains(mouse) }
+        for (i, tab) in tabs.enumerated() { tab.isHovered = window.isMainWindow && frame(at: i).contains(mouse) }
     }
 
     // MARK: Drawing
@@ -189,7 +195,13 @@ private final class TabButton: NSView, NSMenuItemValidation {
             redraw()
         }
     }
-    var isInActiveWindow = true { didSet { if isInActiveWindow != oldValue { redraw() } } }
+    var isInActiveWindow = true {
+        didSet {
+            guard isInActiveWindow != oldValue else { return }
+            redraw()
+            updateToolTip()
+        }
+    }
     /// Drawn as a shape of its own, with no separator beside it.
     var isFilled: Bool { isSelected || isHovered }
 
@@ -236,12 +248,15 @@ private final class TabButton: NSView, NSMenuItemValidation {
         label.stringValue = session.machine.name
         label.font = .systemFont(ofSize: 11, weight: isSelected ? .medium : .regular)
         state = session.state
-        toolTip = session.machine.name
+        updateToolTip()
         setAccessibilityLabel("\(session.machine.name), \(session.state.label)")
         setAccessibilityValue(isSelected)
         needsLayout = true
         redraw()
     }
+
+    /// None behind another window: it would come up over the one a tab was just expanded into.
+    private func updateToolTip() { toolTip = isInActiveWindow ? label.stringValue : nil }
 
     private func redraw() {
         label.textColor = NSColor(

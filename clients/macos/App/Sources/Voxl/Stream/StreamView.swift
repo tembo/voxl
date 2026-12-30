@@ -155,11 +155,11 @@ final class StreamView: NSView {
     private func button(_ e: NSEvent, down: Bool) {
         // The right button also reaches a window behind the one in use.
         guard down ? isInUse : acceptsInput else { return }
-        move(e)
         // Mac numbers: left, right, middle, back, forward. X's: 1, 3, 2, 8, 9.
         let numbers = [1, 3, 2, 8, 9]
-        guard numbers.indices.contains(e.buttonNumber) else { return }
-        send(held.button(numbers[e.buttonNumber], down: down))
+        guard numbers.indices.contains(e.buttonNumber), let command = held.button(numbers[e.buttonNumber], down: down) else { return }
+        move(e)
+        send(command)
     }
 
     override func mouseMoved(with e: NSEvent) {

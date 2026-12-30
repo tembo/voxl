@@ -64,7 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             machineWindows[id] = new
             new.setFrame(new.constrainFrameRect(window.frameForMachine, to: window.screen), display: false)
             new.makeKeyAndOrderFront(nil)
-            new.toggleFullScreen(nil)
+            // From a full screen window, macOS opens the new one like that by itself.
+            if !new.styleMask.contains(.fullScreen) { new.toggleFullScreen(nil) }
         }
     }
 

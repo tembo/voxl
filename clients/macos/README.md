@@ -43,7 +43,8 @@ to a certificate of yours to avoid that.
   macOS can only hold the menu bar back together with the Dock, so the Dock stays away too
   until the bar shows.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
-  when they're shown. So does a machine whose window is covered, minimised or in another space. Closing a tab disconnects; the machine stays in the switcher.
+  when they're shown. So does a machine whose window is covered, minimised or in another
+  space. Closing a tab disconnects; the machine stays in the switcher.
 - Each hello and each `v,1` starts a new `VideoStream`. The mouse and keyboard work once a
   picture of the current one is on screen. If the hello or that picture takes over 10
   seconds, the app reconnects. A hidden tab only waits for the hello.
