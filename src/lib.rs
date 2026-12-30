@@ -337,6 +337,8 @@ async fn serve(a: HashMap<String, String>) {
     {
         let mut extra = hub.hello_extra.lock();
         extra.insert("os".into(), std::env::consts::OS.into());
+        #[cfg(target_os = "linux")]
+        extra.insert("relativePointer".into(), true.into());
         extra.insert("audio".into(), audio_on.into());
         extra.insert("mic".into(), mic.is_some().into());
         if read_only {

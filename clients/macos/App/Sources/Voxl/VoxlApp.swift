@@ -81,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
         ])
         menu("View", [
+            item("Capture Mouse", #selector(StreamView.toggleMouseCapture(_:)), "g", [.command, .control]),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
         ])
         menu("Window", [

@@ -16,6 +16,10 @@ pub enum InputEvent {
         x: i32,
         y: i32,
     },
+    Relative {
+        dx: i16,
+        dy: i16,
+    },
     Button {
         button: u8,
         down: bool,
@@ -175,6 +179,7 @@ struct Injector {
     px_per_notch: f64,
     shift_kc: u8,
     scratch_path: std::path::PathBuf,
+    relative_atom: xproto::Atom,
 }
 
 impl Injector {
@@ -183,7 +188,14 @@ impl Injector {
         let root = conn.setup().roots[n].root;
         let min_kc = conn.setup().min_keycode;
         let max_kc = conn.setup().max_keycode;
+        let relative_atom = conn
+            .intern_atom(false, b"_VOXL_RELATIVE_MOTION")
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?
+            .atom;
         let mut me = Injector {
+            relative_atom,
             conn,
             root,
             min_kc,
@@ -347,10 +359,40 @@ impl Injector {
         let _ = std::fs::remove_file(&self.scratch_path);
     }
 
+    /// Nested displays can consume deltas directly, without moving the host pointer
+    /// against a window edge. Other applications get ordinary relative XTEST input.
+    fn forward_relative(&self, dx: i16, dy: i16) -> Option<()> {
+        let target = self.conn.get_input_focus().ok()?.reply().ok()?.focus;
+        if target <= 1 || target == self.root {
+            return None;
+        }
+        let atom = self.relative_atom;
+        let prop = self
+            .conn
+            .get_property(false, target, atom, xproto::AtomEnum::CARDINAL, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        if prop.value32()?.next()? != 1 {
+            return None;
+        }
+        let data = [dx as u32, dy as u32, 0, 0, 0];
+        let event = xproto::ClientMessageEvent::new(32, target, atom, data);
+        self.conn
+            .send_event(false, target, xproto::EventMask::NO_EVENT, event)
+            .ok()?;
+        Some(())
+    }
+
     fn handle(&mut self, ev: InputEvent) {
         match ev {
             InputEvent::Move { x, y } => {
                 self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x as i16, y as i16)
+            }
+            InputEvent::Relative { dx, dy } => {
+                if self.forward_relative(dx, dy).is_none() {
+                    self.fake(xproto::MOTION_NOTIFY_EVENT, 1, dx, dy);
+                }
             }
             InputEvent::Button { button, down } => {
                 if (button as usize) < self.buttons.len() {

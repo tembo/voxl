@@ -7,6 +7,7 @@ public enum Command: Equatable, Sendable {
     case keyframe
     /// Pointer position in desktop pixels.
     case move(x: Int, y: Int)
+    case relative(dx: Int16, dy: Int16)
     /// X button numbers: 1 left, 2 middle, 3 right, 8 back, 9 forward.
     case button(Int, down: Bool)
     /// Desktop pixels; positive `dy` scrolls down.
@@ -24,6 +25,7 @@ public enum Command: Equatable, Sendable {
         case .video(let on): "v,\(on ? 1 : 0)"
         case .keyframe: "kf"
         case .move(let x, let y): "m,\(x),\(y)"
+        case .relative(let dx, let dy): "mr,\(dx),\(dy)"
         case .button(let n, let down): "b,\(n),\(down ? 1 : 0)"
         case .scroll(let dx, let dy): "sp,\(Self.tenths(dx)),\(Self.tenths(dy))"
         case .key(let keysym, let down): "k,\(keysym),\(down ? 1 : 0)"
