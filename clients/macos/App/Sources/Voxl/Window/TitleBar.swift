@@ -75,7 +75,9 @@ final class TitleBar: NSView {
         let left = Self.lightsX + 3 * Self.lightsStep + 7
         centre(switcher, x: left, size: NSSize(width: min(switcher.fittingSize.width, 200), height: 24))
         let tabsX = switcher.frame.maxX + MachineView.margin
-        centre(tabs, x: tabsX, size: NSSize(width: max(bounds.width - MachineView.margin - tabsX, 0), height: TabStrip.height))
+        // Leave room to drag the window even when every tab can be reordered.
+        let dragSpace: CGFloat = 80
+        centre(tabs, x: tabsX, size: NSSize(width: max(bounds.width - dragSpace - tabsX, 0), height: TabStrip.height))
     }
 
     /// The system greys out what's in a window's title bar while another one is in front.

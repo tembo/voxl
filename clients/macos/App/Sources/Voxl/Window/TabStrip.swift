@@ -127,6 +127,11 @@ final class TabStrip: NSView {
     fileprivate var hasOthers: Bool { tabs.count > 1 }
 
     fileprivate func press(_ tab: TabButton, _ event: NSEvent) {
+        // A lone tab has nowhere to move. Let the title bar handle dragging and double-clicks.
+        guard hasOthers else {
+            superview?.mouseDown(with: event)
+            return
+        }
         model.select(tab.id)
         drag = (tab, tab.frame.minX, event.locationInWindow.x, false)
     }
@@ -246,7 +251,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
 
     // MARK: Mouse
 
-    /// Dragging a tab moves the tab, not the window.
+    /// The strip decides whether a drag reorders tabs or moves the window.
     override var mouseDownCanMoveWindow: Bool { false }
     /// The whole tab is one target, except for the close button.
     override func hitTest(_ point: NSPoint) -> NSView? {
