@@ -20,6 +20,7 @@ private final class FakeMachine: Sendable {
         var nonces: [String] = []
         var stored = false
         var isOpen = true
+        var hasLogin = true
     }
     static let key = "voxl_" + String(repeating: "5a", count: 32)
     static let serverNonce = Data(repeating: 9, count: 32)
@@ -59,9 +60,10 @@ private final class FakeMachine: Sendable {
         let fields = (try? JSONDecoder().decode([String: String].self, from: request.body)) ?? [:]
         return state.withLock { s in
             if step == "stats" {
+                if !s.hasLogin { return (200, "{}") }
                 return s.stored && request.headers == ["Authorization: Bearer \(Self.key)"] ? (200, "{}") : (401, "")
             }
-            guard s.isOpen else { return (401, "") }
+            guard s.isOpen else { return (s.hasLogin ? 401 : 404, "") }
             switch step {
             case "start":
                 s.commitments.append(fields["commitment"]!)
@@ -213,7 +215,8 @@ private final class FakeMachine: Sendable {
         let p = pairing()
         p.start()
         try await reach(p, "no failure", hasFailed)
-        #expect(p.step == .failed(failure) && !p.mayBeListed)
+        // Storing the key may have failed at the last moment, when it was already there.
+        #expect(p.step == .failed(failure) && p.mayBeListed == (step == "confirm" && error == "internal"))
         p.done()
         #expect(nothingStored && log.closed.isEmpty)
     }
@@ -293,7 +296,22 @@ private final class FakeMachine: Sendable {
         let p = pairing()
         p.start()
         try await reach(p, "no answer") { $0 == .askUser }
-        #expect(machine.steps.suffix(5) == ["confirm", "confirm", "confirm", "confirm", "stats"] && nothingStored)
+        #expect(machine.steps.suffix(6) == ["confirm", "confirm", "confirm", "confirm", "stats", "stats"] && nothingStored)
+        #expect(machine.state.withLock { $0.requests.suffix(2).map(\.headers.isEmpty) } == [true, false])
+    }
+
+    /// Any key works there, so only the terminal can tell, and the user is asked.
+    @Test func withoutALoginTheKeyIsNotTried() async throws {
+        machine.set {
+            $0.typed = true
+            $0.hasLogin = false
+            $0.trouble["confirm"] = [.lostAfterwards]
+        }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no answer") { $0 == .askUser }
+        #expect(machine.steps.suffix(3) == ["confirm", "confirm", "stats"] && p.mayBeListed && nothingStored)
+        #expect(machine.state.withLock { $0.requests.last?.headers.isEmpty } == true)
     }
 
     @Test func aConfirmationThatNeverArrivedPairsNothing() async throws {

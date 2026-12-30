@@ -123,6 +123,7 @@ struct PairingView: View {
                     + (pairing.mayBeListed ? " If the terminal said “Paired.”, run this command there:" : "")
             case .machineFailed:
                 "voxl couldn’t store this Mac’s key. The terminal on “\(machine)” says why."
+                    + (pairing.mayBeListed ? " If “voxl devices” there lists this Mac, run this command:" : "")
             case .connectionLost:
                 "This Mac wasn’t paired. Check the network, run “voxl pair” on “\(machine)” again if it has ended, then try again."
             case .unknownOutcome:

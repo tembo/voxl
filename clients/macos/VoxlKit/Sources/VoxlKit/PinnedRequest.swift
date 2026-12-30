@@ -58,6 +58,11 @@ struct PinnedRequest: Sendable {
             headers: ["Authorization: Bearer \(key.secret)"], body: Data())
     }
 
+    /// The same page without signing in, which tells whether the machine asks for that.
+    static func stats(_ machine: URL, pin: Pin) -> PinnedRequest {
+        PinnedRequest(url: machine.appending(path: "stats"), pin: pin, method: "GET", headers: [], body: Data())
+    }
+
     private init(url: URL, pin: Pin, method: String, headers: [String], body: Data) {
         self.url = url
         self.pin = pin

@@ -105,7 +105,7 @@ public final class Pairing {
                 guard !Task.isCancelled else { return }
                 let failure = error as? PairingFailure ?? .unexpected
                 // The others say for certain that no key was stored.
-                if ![.unknownOutcome, .certificateChanged].contains(failure) { mayBeListed = false }
+                if ![.unknownOutcome, .certificateChanged, .machineFailed].contains(failure) { mayBeListed = false }
                 step = .failed(failure)
             }
         }

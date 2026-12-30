@@ -18,7 +18,8 @@ public enum PairingFailure: Error, Equatable, Sendable {
     case tooManyRequests
     /// Another certificate than at the start: someone may be in the middle.
     case certificateChanged
-    /// voxl couldn't make or store the key.
+    /// voxl couldn't make or store the key, and its terminal says why. After `confirm` the key
+    /// may work even so.
     case machineFailed
     /// Nothing was paired.
     case connectionLost
@@ -184,11 +185,12 @@ struct PairingClient: Sendable {
 
 // MARK: - Confirming
 
-// The part of docs/pairing.md that may still change: what `internal` means here, and finding
-// out how it went when the answer is lost. `Pairing.cancel` is the third.
+// The part of docs/pairing.md that may still change: how `confirm` can end. What the user is
+// told about a cancelled or unfinished pairing is `Pairing.mayBeListed`.
 extension PairingClient {
     /// Shows the machine that the key arrived, which makes the machine store it. Returning
-    /// means the machine says it's paired, which is no proof that it's the right machine.
+    /// means it's time to ask the user: the machine says it's paired, or only its terminal can
+    /// tell. Neither is proof of anything.
     func confirm(_ key: DeviceKey, _ attempt: Attempt) async throws {
         do {
             let answer = try await insist("confirm", ["key": key.secret], attempt)
@@ -201,19 +203,29 @@ extension PairingClient {
         } catch PairingFailure.connectionLost, PairingFailure.busy, PairingFailure.tooManyRequests {
             // It may have arrived.
         }
-        // A key that was stored works.
+        guard let needsLogin = try await status(of: .stats(machine, pin: .only(attempt.certificate))).map({ $0 == 401 }) else {
+            throw PairingFailure.unknownOutcome
+        }
+        // Without a login every key works, so trying this one says nothing.
+        guard needsLogin else { return }
+        switch try await status(of: .stats(machine, key: key)) {
+        case 200: return
+        case 401: throw PairingFailure.connectionLost
+        default: throw PairingFailure.unknownOutcome
+        }
+    }
+
+    /// 200 or 401, or nil if there's no such answer.
+    private func status(of request: PinnedRequest) async throws -> Int? {
         for i in 0..<3 {
             if i > 0 { try await pause() }
             do {
-                switch try await send(.stats(machine, key: key)).status {
-                case 200: return
-                case 401: throw PairingFailure.connectionLost
-                default: break
-                }
+                let status = try await send(request).status
+                if [200, 401].contains(status) { return status }
             } catch PinnedRequest.Failure.wrongCertificate {
                 throw PairingFailure.certificateChanged
             } catch is PinnedRequest.Failure {}
         }
-        throw PairingFailure.unknownOutcome
+        return nil
     }
 }
