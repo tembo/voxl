@@ -8,6 +8,7 @@ import VoxlProtocol
 /// voxl's side of docs/pairing.md, as far as the Mac can see it.
 private final class FakeMachine: Sendable {
     enum Trouble { case lost, lostAfterwards, certificate, reply(Int, String) }
+    static let busy = Trouble.reply(409, #"{"error":"busy"}"#)
     struct State {
         var certificate = Data(repeating: 7, count: 32)
         /// What goes wrong with a step, once each, in order.
@@ -15,7 +16,13 @@ private final class FakeMachine: Sendable {
         var typed = false
         /// Steps whose answer waits until the test lets it go.
         var held: Set<String> = []
+        /// How long the answers to a step take, one each. voxl does what was asked all the same.
+        var delays: [String: [Duration]] = [:]
+        /// Passes only by waiting for answers and between requests.
+        var now = ContinuousClock.now
+        var wasCancelled = false
         var requests: [PinnedRequest] = []
+        var timeouts: [Duration] = []
         var commitments: [String] = []
         var nonces: [String] = []
         var stored = false
@@ -31,18 +38,37 @@ private final class FakeMachine: Sendable {
     func set(_ change: (inout State) -> Void) { state.withLock { change(&$0) } }
 
     func client(_ url: URL, _ name: String) -> PairingClient {
-        PairingClient(machine: url, name: name, send: send, pause: { try await Task.sleep(for: .milliseconds(1)) })
+        PairingClient(
+            machine: url, name: name, send: send,
+            pause: { [self] in
+                set { $0.now += .seconds(1) }
+                try await Task.sleep(for: .milliseconds(1))
+            },
+            now: { [self] in state.withLock { $0.now } })
     }
 
-    @Sendable func send(_ request: PinnedRequest) async throws -> PinnedRequest.Reply {
+    @Sendable func send(_ request: PinnedRequest, timeout: Duration) async throws -> PinnedRequest.Reply {
         let step = request.url.lastPathComponent
         let trouble: Trouble? = state.withLock { s in
             s.requests.append(request)
+            s.timeouts.append(timeout)
             guard var list = s.trouble[step], !list.isEmpty else { return nil }
             defer { s.trouble[step] = list }
             return list.removeFirst()
         }
-        while state.withLock({ $0.held.contains(step) }) { try await Task.sleep(for: .milliseconds(1)) }
+        do {
+            while state.withLock({ $0.held.contains(step) }) { try await Task.sleep(for: .milliseconds(1)) }
+        } catch {
+            set { $0.wasCancelled = true }
+            throw error
+        }
+        let isLate = state.withLock { s in
+            guard var list = s.delays[step], !list.isEmpty else { return false }
+            let delay = list.removeFirst()
+            s.delays[step] = list
+            s.now += min(delay, timeout)
+            return delay > timeout
+        }
         var status = 0, body = ""
         switch trouble {
         case .lost: throw PinnedRequest.Failure.noAnswer
@@ -53,6 +79,7 @@ private final class FakeMachine: Sendable {
             throw PinnedRequest.Failure.noAnswer
         case nil: (status, body) = handle(step, request)
         }
+        if isLate { throw PinnedRequest.Failure.noAnswer }
         return .init(status: status, body: Data(body.utf8), certificate: state.withLock { $0.certificate })
     }
 
@@ -343,6 +370,76 @@ private final class FakeMachine: Sendable {
         #expect(nothingStored && log.closed.isEmpty)
     }
 
+    // MARK: A slow confirmation
+
+    /// Pairs up to where `confirm` ended, and returns how long that took and the time each
+    /// request from there on was given.
+    private func confirm(_ p: Pairing) async throws -> (took: Duration, timeouts: [Duration]) {
+        machine.set { $0.typed = true }
+        let start = machine.state.withLock { $0.now }
+        p.start()
+        try await reach(p, "no end") { $0 == .askUser || hasFailed($0) }
+        #expect(nothingStored)
+        return machine.state.withLock { s in
+            (s.now - start, Array(s.timeouts[s.requests.firstIndex { $0.url.lastPathComponent == "confirm" }!...]))
+        }
+    }
+
+    @Test func aConfirmationMayTakeTenSeconds() async throws {
+        machine.set { $0.delays["confirm"] = [.seconds(10)] }
+        let p = pairing()
+        let (took, timeouts) = try await confirm(p)
+        #expect(p.step == .askUser && machine.steps == ["start", "reveal", "result", "confirm"])
+        #expect(took == .seconds(10) && timeouts == [.seconds(15)])
+        #expect(machine.state.withLock { $0.timeouts.dropLast() } == [.seconds(5), .seconds(5), .seconds(5)])
+    }
+
+    /// One wait, then `/stats`. If the key doesn't work by then, it may still be on its way.
+    @Test(arguments: [true, false]) func aConfirmationThatIsNeverAnsweredIsWaitedForOnce(isStored: Bool) async throws {
+        machine.set {
+            $0.delays["confirm"] = [.seconds(3600)]
+            if !isStored { $0.trouble["confirm"] = [.reply(200, "")] }
+        }
+        let p = pairing()
+        let (took, timeouts) = try await confirm(p)
+        #expect(p.step == (isStored ? .askUser : .failed(.unknownOutcome)) && p.mayBeListed)
+        #expect(machine.steps.suffix(4) == ["result", "confirm", "stats", "stats"])
+        #expect(took == .seconds(15) && timeouts == [.seconds(15), .seconds(5), .seconds(5)])
+    }
+
+    /// Storing the key took voxl too long. It may turn up later, so that isn't asked about.
+    @Test func aConfirmationThatFailsAfterAWhileEndsTheAttempt() async throws {
+        machine.set {
+            $0.delays["confirm"] = [.seconds(6)]
+            $0.trouble["confirm"] = [.reply(500, #"{"error":"internal"}"#)]
+        }
+        let p = pairing()
+        _ = try await confirm(p)
+        #expect(p.step == .failed(.machineFailed) && p.mayBeListed && machine.steps.last == "confirm")
+        p.done()
+        #expect(nothingStored && log.closed.isEmpty)
+    }
+
+    /// Repeats share the 15 seconds, whether voxl asks for them or the connection fails.
+    @Test(arguments: [FakeMachine.busy, .lost]) private func repeatedConfirmationsHaveOneLimit(trouble: FakeMachine.Trouble) async throws {
+        machine.set { $0.trouble["confirm"] = Array(repeating: trouble, count: 100) }
+        let p = pairing()
+        let (took, timeouts) = try await confirm(p)
+        #expect(p.step == .failed(.unknownOutcome) && p.mayBeListed)
+        #expect(took == .seconds(15) && timeouts == (1...15).reversed().map { .seconds($0) } + [.seconds(5), .seconds(5)])
+    }
+
+    @Test func aSlowConfirmationAfterARepeatOnlyGetsWhatIsLeft() async throws {
+        machine.set {
+            $0.trouble["confirm"] = [FakeMachine.busy, .lost]
+            $0.delays["confirm"] = [.zero, .zero, .seconds(3600)]
+        }
+        let p = pairing()
+        let (took, timeouts) = try await confirm(p)
+        #expect(p.step == .askUser && took == .seconds(15))
+        #expect(timeouts == [15, 14, 13, 5, 5].map { .seconds($0) })
+    }
+
     @Test func notKnowingWhetherItWasStoredIsSaid() async throws {
         machine.set {
             $0.typed = true
@@ -385,13 +482,17 @@ private final class FakeMachine: Sendable {
         p.start()
         if isWaiting {
             for _ in 0..<1000 where machine.steps.last != "confirm" { try await Task.sleep(for: .milliseconds(2)) }
+            #expect(p.step == .confirming)
         } else {
             try await reach(p, "no answer") { $0 == .askUser }
         }
         p.cancel()
-        #expect(p.step == .cancelled && log.closed.isEmpty)
+        #expect(p.step == .cancelled && p.mayBeListed && log.closed.isEmpty)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(machine.state.withLock { $0.wasCancelled } == isWaiting, "the request is dropped, not waited for")
         machine.set { $0.held = [] }
         try await Task.sleep(for: .milliseconds(50))
+        #expect(machine.steps.last == "confirm", "it went on")
         p.done()
         #expect(p.step == .cancelled && nothingStored, "the key is forgotten")
         p.cancel()

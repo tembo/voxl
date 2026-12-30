@@ -75,7 +75,7 @@ import VoxlProtocol
         let server = try TLSServer(first) { _ in (200, start) }
         let (url, elsewhere) = (try await server.url(), try await other.url())
         // The network sends every request but the first to someone else.
-        let client = PairingClient(machine: url, name: "Mac", send: { request in
+        let client = PairingClient(machine: url, name: "Mac", send: { request, _ in
             guard !request.url.path().hasSuffix("start") else { return try await request.send() }
             return try await PinnedRequest.pairing(elsewhere, json: request.body, pin: request.pin).send()
         }, pause: {})

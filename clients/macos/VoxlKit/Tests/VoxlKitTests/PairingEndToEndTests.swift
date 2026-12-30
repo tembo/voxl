@@ -238,10 +238,13 @@ struct PairingEndToEndTests {
         // Pairing again updates it. This time the answer to `confirm` gets lost.
         let terminal2 = try Terminal(voxl)
         _ = try await terminal2.expect("Ready to pair")
+        let wasLost = Mutex(false)
         let q = try mac.pairing(address) { url, name in
-            PairingClient(machine: url, name: name, send: { request in
-                let reply = try await request.send()
-                if request.url.path().hasSuffix("confirm") { throw PinnedRequest.Failure.noAnswer }
+            PairingClient(machine: url, name: name, send: { request, timeout in
+                let reply = try await request.send(timeout: timeout)
+                if request.url.path().hasSuffix("confirm"), !wasLost.withLock({ let was = $0; $0 = true; return was }) {
+                    throw PinnedRequest.Failure.noAnswer
+                }
                 return reply
             })
         }

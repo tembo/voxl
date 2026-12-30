@@ -63,8 +63,16 @@ struct PairingClient: Sendable {
     let machine: URL
     /// What the machine is to call this Mac.
     let name: String
-    var send: @Sendable (PinnedRequest) async throws -> PinnedRequest.Reply = { try await $0.send(timeout: .seconds(5)) }
+    /// How long one request may take.
+    static let patience = Duration.seconds(5)
+    /// How long `confirm` may take, with all its repeats. voxl may need 10 seconds to store the
+    /// key, and drops one that isn't confirmed within 30.
+    static let confirmWithin = Duration.seconds(15)
+
+    /// Sends a request, and gives up on it after the time it's given.
+    var send: @Sendable (PinnedRequest, Duration) async throws -> PinnedRequest.Reply = { try await $0.send(timeout: $1) }
     var pause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(1)) }
+    var now: @Sendable () -> ContinuousClock.Instant = { .now }
 
     /// One `/pair/start` and what follows from it.
     struct Attempt: Sendable {
@@ -127,11 +135,13 @@ struct PairingClient: Sendable {
     }
 
     /// Sends one step once.
-    private func ask(_ step: String, _ body: [String: String], pin: PinnedRequest.Pin) async throws -> (Answer, Data) {
+    private func ask(
+        _ step: String, _ body: [String: String], pin: PinnedRequest.Pin, timeout: Duration = patience
+    ) async throws -> (Answer, Data) {
         let json = try JSONEncoder().encode(body)
         let reply: PinnedRequest.Reply
         do {
-            reply = try await send(.pairing(machine.appending(path: "pair/\(step)"), json: json, pin: pin))
+            reply = try await send(.pairing(machine.appending(path: "pair/\(step)"), json: json, pin: pin), timeout)
         } catch PinnedRequest.Failure.wrongCertificate {
             throw PairingFailure.certificateChanged
         } catch PinnedRequest.Failure.notEncrypted {
@@ -149,14 +159,21 @@ struct PairingClient: Sendable {
     }
 
     /// Sends a later step again while its answer gets lost or voxl asks for patience. The same
-    /// request twice does no harm in any of them.
-    private func insist(_ step: String, _ body: [String: String], _ attempt: Attempt) async throws -> Answer {
+    /// request twice does no harm in any of them. Tries four times, or with a limit for as long
+    /// as that allows, where one slow request can take up all of it.
+    private func insist(
+        _ step: String, _ body: [String: String], _ attempt: Attempt, within limit: Duration? = nil
+    ) async throws -> Answer {
         let body = body.merging(["pairing": attempt.id]) { $1 }
         var last = PairingFailure.connectionLost
-        for i in 0..<4 {
+        let end = limit.map { now() + $0 }
+        for i in 0..<(limit == nil ? 4 : .max) {
+            if let end, now() >= end { break }
             if i > 0 { try await pause() }
+            let timeout = end.map { $0 - now() } ?? Self.patience
+            guard timeout > .zero else { break }
             do {
-                let (answer, _) = try await ask(step, body, pin: .only(attempt.certificate))
+                let (answer, _) = try await ask(step, body, pin: .only(attempt.certificate), timeout: timeout)
                 guard case .error(let error) = answer, ["busy", "slow_down", "too_slow"].contains(error) else { return answer }
                 last = failure(answer)
             } catch PairingFailure.connectionLost {
@@ -192,12 +209,14 @@ extension PairingClient {
     /// means it's time to ask the user: the machine says it's paired, or only its terminal can
     /// tell. Neither is proof of anything.
     func confirm(_ key: DeviceKey, _ attempt: Attempt) async throws {
+        // Whether voxl is through with it. If not, it may still be storing the key.
+        var isOver = false
         do {
-            let answer = try await insist("confirm", ["key": key.secret], attempt)
+            let answer = try await insist("confirm", ["key": key.secret], attempt, within: Self.confirmWithin)
             switch answer {
             case .ok(let fields) where fields.status == "paired": return
             // Pairing closes with the first `confirm` that works, so this may be the second.
-            case .closed: break
+            case .closed: isOver = true
             // Another `voxl pair` is open by now. This attempt is over, but a `confirm` whose
             // answer got lost may have been stored before.
             case .error("unknown_pairing"): throw PairingFailure.unknownOutcome
@@ -213,7 +232,7 @@ extension PairingClient {
         guard needsLogin else { return }
         switch try await status(of: .stats(machine, key: key)) {
         case 200: return
-        case 401: throw PairingFailure.connectionLost
+        case 401: throw isOver ? PairingFailure.connectionLost : .unknownOutcome
         default: throw PairingFailure.unknownOutcome
         }
     }
@@ -223,7 +242,7 @@ extension PairingClient {
         for i in 0..<3 {
             if i > 0 { try await pause() }
             do {
-                let status = try await send(request).status
+                let status = try await send(request, Self.patience).status
                 if [200, 401].contains(status) { return status }
             } catch PinnedRequest.Failure.wrongCertificate {
                 throw PairingFailure.certificateChanged

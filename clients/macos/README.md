@@ -64,6 +64,9 @@ macOS asks before the app may read passwords and keys an earlier build saved. Se
   A fake machine can claim to have paired, so Done says to look at the terminal. Return, Enter
   and timers don't press it, and it never gets the keyboard focus by itself. Someone who uses
   keyboard navigation can Tab to it and press Space.
+- Storing the key can take voxl 10 seconds, so `confirm` gets 15, with all its repeats. After
+  that, or when it's cancelled, the machine may list this Mac even a little later, and the app
+  says how to check.
 - A device key is stored in the Keychain in one item with the SHA-256 of the machine's
   certificate, and takes the place of the password. `PinnedRequest` and `MachineConnection`
   send it only over TLS and only to that certificate, whatever the system or the user trusts

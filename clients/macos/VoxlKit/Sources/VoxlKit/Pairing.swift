@@ -11,6 +11,8 @@ public final class Pairing {
         case contacting
         /// To be typed on the other machine.
         case code(String)
+        /// The machine is storing this Mac's key, which can take a while.
+        case confirming
         /// The machine answered as if it's paired. Anything on the network can do that, so only
         /// the user, who sees the other machine, can say whether it is.
         case askUser
@@ -97,6 +99,7 @@ public final class Pairing {
                 let key = try await client.waitForKey(attempt)
                 try Task.checkCancellation()
                 mayBeListed = true
+                step = .confirming
                 try await client.confirm(key, attempt)
                 try Task.checkCancellation()
                 result = Result(target: target, url: url, key: key)

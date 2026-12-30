@@ -52,7 +52,7 @@ struct PairingView: View {
 
     @ViewBuilder private var buttons: some View {
         switch pairing.step {
-        case .contacting, .code, .askUser:
+        case .contacting, .code, .confirming, .askUser:
             if pairing.step != .askUser { ProgressView().controlSize(.small) }
             Button("Cancel", role: .cancel, action: pairing.cancel).keyboardShortcut(.cancelAction)
                 .focused($focus, equals: .cancel)
@@ -83,6 +83,7 @@ struct PairingView: View {
         return switch pairing.step {
         case .contacting: "Contacting “\(machine)”…"
         case .code: "Type This Code on “\(machine)”"
+        case .confirming: "Waiting for “\(machine)”…"
         case .askUser: "Does “\(machine)” Say “Paired.”?"
         case .cancelled: "Pairing Cancelled"
         case .failed(let why):
@@ -104,15 +105,22 @@ struct PairingView: View {
         }
     }
 
+    /// What to do when the machine may have stored the key, or may still be storing it. It
+    /// doesn't let `voxl pair` start before that's over.
+    private var settling: String {
+        "“\(pairing.machine)” may still list it, so run “voxl devices” there. If this Mac isn’t listed, it can still turn up until “voxl pair” starts again. Once it’s listed, run this command:"
+    }
+
     private var explanation: String {
         let machine = pairing.machine
         return switch pairing.step {
         case .contacting: "This Mac asks it for a pairing code. No password is sent."
         case .code: "Enter it in the terminal where “voxl pair” is running."
+        case .confirming: "This normally takes a moment, but can take longer if “\(machine)” is slow to answer."
         case .askUser:
             "Look at the terminal where you typed the code. Click Done only if it says “Paired.” If it doesn’t, click Cancel: another machine could be posing as “\(machine)”."
         case .cancelled:
-            "Nothing was saved on this Mac. If the terminal said “Paired.”, “\(machine)” still lists this Mac. Run this command there:"
+            "Nothing was saved on this Mac. \(settling)"
         case .failed(let why):
             switch why {
             case .notFound:
@@ -133,14 +141,14 @@ struct PairingView: View {
                 "“\(machine)” is getting too many requests. Wait a few seconds, then try again."
             case .certificateChanged:
                 "“\(machine)” showed a different certificate than a moment ago, so pairing stopped. Something on the network may be interfering."
-                    + (pairing.mayBeListed ? " If the terminal said “Paired.”, run this command there:" : "")
+                    + (pairing.mayBeListed ? " \(settling)" : "")
             case .machineFailed:
-                "voxl couldn’t store this Mac’s key. The terminal on “\(machine)” says why."
-                    + (pairing.mayBeListed ? " If “voxl devices” there lists this Mac, run this command:" : "")
+                "voxl had trouble with this Mac’s key. The terminal on “\(machine)” says more."
+                    + (pairing.mayBeListed ? " \(settling)" : "")
             case .connectionLost:
                 "This Mac wasn’t paired. Check the network, run “voxl pair” on “\(machine)” again if it has ended, then try again."
             case .unknownOutcome:
-                "This Mac wasn’t paired. If the terminal said “Paired.”, “\(machine)” still lists it. Run this command there, then pair again:"
+                "This Mac wasn’t paired. \(settling)"
             case .unexpected:
                 "“\(machine)” gave an answer this Mac doesn’t understand. Update voxl on both, then try again."
             }
