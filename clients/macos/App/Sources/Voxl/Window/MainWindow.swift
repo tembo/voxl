@@ -49,7 +49,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         chrome.addChild(host)
         let titleBar = TitleBar(switcher: switcher, tabs: TabStrip(model: model, window: self))
         self.titleBar = titleBar
-        chrome.view = ChromeView(titleBar: titleBar, content: host.view)
+        chrome.view = ChromeView(model: model, titleBar: titleBar, content: host.view)
         contentViewController = chrome
         setContentSize(size)
         // A window without the system's frame isn't moved back onto a screen by AppKit.
@@ -62,7 +62,10 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     override var canBecomeMain: Bool { true }
 
     /// Opens the switcher's menu, as a click would.
-    func openSwitcher() { switcher.performClick(nil) }
+    func openSwitcher() {
+        (chrome.view as? ChromeView)?.showBar()
+        switcher.performClick(nil)
+    }
 
     /// Closing the last tab closes the window, and the next launch reopens it.
     func closeTab(_ id: UUID) {
@@ -75,6 +78,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
             title = model.selected?.machine.name ?? "voxl"
             fillSwitcher()
             showVideo()
+            titleBar?.showExpand(isLive: model.selected?.isLive == true, isFullScreen: model.isFullScreen)
             fit()
         } onChange: { [weak self] in
             Task { @MainActor in self?.refresh() }
@@ -141,6 +145,9 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     func windowDidChangeOcclusionState(_ notification: Notification) { showVideo() }
     func windowDidBecomeMain(_ notification: Notification) { titleBar?.setActive(true) }
     func windowDidResignMain(_ notification: Notification) { titleBar?.setActive(false) }
+    func window(
+        _ window: NSWindow, willUseFullScreenPresentationOptions options: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions { ChromeView.presentation(showsBar: false) }
     func windowWillEnterFullScreen(_ notification: Notification) { windowedFrame = frame }
     func windowDidExitFullScreen(_ notification: Notification) {
         // AppKit goes back to the size before fit(), if the user never resized since.

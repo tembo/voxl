@@ -8,6 +8,10 @@ import VoxlProtocol
 final class AppModel {
     private(set) var library: Library
     private(set) var sessions: [UUID: MachineSession] = [:]
+    /// The desktop fills the screen, with the title bar hidden above it.
+    var isFullScreen = false
+    /// How far that bar reaches down over the desktop while it shows.
+    var covered: CGFloat = 0
 
     @ObservationIgnored private let store: MachineStore
     @ObservationIgnored let secrets: any SecretStore

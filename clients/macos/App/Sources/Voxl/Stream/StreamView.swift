@@ -17,6 +17,10 @@ final class StreamView: NSView {
             window?.invalidateCursorRects(for: self)
         }
     }
+    /// How far the title bar reaches down over the window. The pointer is the bar's there.
+    var covered: CGFloat = 0 {
+        didSet { if covered != oldValue { window?.invalidateCursorRects(for: self) } }
+    }
     /// The first picture of a stream is on screen.
     var onPresented: ((_ stream: UInt64) -> Void)?
 
@@ -115,7 +119,17 @@ final class StreamView: NSView {
     override func resetCursorRects() {
         guard acceptsInput, let fit else { return }
         let r = NSRect(x: fit.x / scale, y: fit.y / scale, width: fit.width / scale, height: fit.height / scale)
-        addCursorRect(r.intersection(bounds), cursor: cursor)
+        var visible = r.intersection(bounds)
+        let top = min(max(visible.minY, uncoveredY), visible.maxY)
+        visible.size.height = visible.maxY - top
+        visible.origin.y = top
+        addCursorRect(visible, cursor: cursor)
+    }
+
+    /// Where this view comes out from under the title bar.
+    private var uncoveredY: CGFloat {
+        guard covered > 0, let window else { return 0 }
+        return convert(NSPoint(x: 0, y: window.frame.height - covered), from: nil).y
     }
 
     // MARK: Mouse
@@ -144,7 +158,9 @@ final class StreamView: NSView {
         send(held.button(numbers[e.buttonNumber], down: down))
     }
 
-    override func mouseMoved(with e: NSEvent) { move(e) }
+    override func mouseMoved(with e: NSEvent) {
+        if covered == 0 || convert(e.locationInWindow, from: nil).y >= uncoveredY { move(e) }
+    }
     override func mouseDragged(with e: NSEvent) { move(e) }
     override func rightMouseDragged(with e: NSEvent) { move(e) }
     override func otherMouseDragged(with e: NSEvent) { move(e) }

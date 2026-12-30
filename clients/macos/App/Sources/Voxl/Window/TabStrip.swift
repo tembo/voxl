@@ -12,7 +12,7 @@ final class TabStrip: NSView {
     private let model: AppModel
     private unowned let mainWindow: MainWindow
     private var tabs: [TabButton] = []
-    private let add = AddButton()
+    private let add = BarButton("plus", "Add Machine")
     /// The tab that follows the pointer, and where it was when the drag began.
     private var drag: (tab: TabButton, startX: CGFloat, mouseX: CGFloat, moved: Bool)?
 
@@ -282,25 +282,34 @@ private final class TabButton: NSView, NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool { item.action != #selector(closeOthers) || strip.hasOthers }
 }
 
-/// The + at the end of the tabs: just the symbol, brighter while the pointer is over it.
+/// The + at the end of the tabs, and the one for full screen: just the symbol, brighter
+/// while the pointer is over it.
 @MainActor
-private final class AddButton: NSButton {
+final class BarButton: NSButton {
     var isInActiveWindow = true { didSet { updateColor() } }
     private var isHovered = false { didSet { updateColor() } }
 
-    init() {
+    init(_ symbol: String, _ label: String) {
         super.init(frame: .zero)
         isBordered = false
-        // The weight of the tabs' names, a little larger.
-        image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add Machine")?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
-        toolTip = "Add Machine"
+        show(symbol, label)
         addTrackingArea(NSTrackingArea(
             rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
         updateColor()
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
+
+    func show(_ symbol: String, _ label: String) {
+        guard toolTip != label else { return }
+        // The window changed around it, and AppKit may not say that the pointer isn't here now.
+        isHovered = false
+        // The weight of the tabs' names, a little larger.
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+        toolTip = label
+        setAccessibilityLabel(label)
+    }
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func mouseEntered(with event: NSEvent) { isHovered = true }
