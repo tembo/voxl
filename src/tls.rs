@@ -39,13 +39,18 @@ pub fn from_args(a: &HashMap<String, String>, names: Vec<String>) -> Option<Tls>
     Some(tls)
 }
 
-/// First 16 lowercase hex digits of the SHA-256 of a DER-encoded X.509 certificate.
-pub(crate) fn cert_fingerprint(cert: &CertificateDer<'_>) -> String {
+/// SHA-256, from the provider voxl already has for TLS.
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
         .tls13()
         .expect("TLS13_AES_128_GCM_SHA256");
-    let digest = suite.common.hash_provider.hash(cert.as_ref());
-    digest.as_ref()[..8]
+    let digest = suite.common.hash_provider.hash(data);
+    digest.as_ref().try_into().expect("32 bytes")
+}
+
+/// First 16 lowercase hex digits of the SHA-256 of a DER-encoded X.509 certificate.
+pub(crate) fn cert_fingerprint(cert: &CertificateDer<'_>) -> String {
+    sha256(cert.as_ref())[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -74,9 +79,9 @@ fn load(cert: &Path, key: &Path) -> Tls {
     }
 }
 
-/// Where voxl keeps the certificate it makes: %LOCALAPPDATA%\voxl on Windows,
+/// Where voxl keeps the certificate it makes and its paired devices: %LOCALAPPDATA%\voxl on Windows,
 /// $XDG_CONFIG_HOME/voxl or ~/.config/voxl elsewhere, or VOXL_TLS_DIR.
-fn tls_dir() -> PathBuf {
+pub(crate) fn tls_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("VOXL_TLS_DIR") {
         return d.into();
     }
@@ -127,7 +132,7 @@ fn self_signed(dir: &Path, names: Vec<String>) -> PathBuf {
 
 /// Writes a new file only its owner can read (on Unix; on Windows the file inherits the
 /// per-user %LOCALAPPDATA% permissions) and flushes it to disk.
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

@@ -12,9 +12,11 @@
 
 use crate::hub::{Client, Hub, Out};
 use crate::mp4;
+use crate::sessions::{self, Session};
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +39,8 @@ pub struct Recorder {
 struct Active {
     stop: oneshot::Sender<()>,
     done: tokio::task::JoinHandle<Result<Vec<u8>, String>>,
+    /// The paired device that started it, if one did; keeps its session open.
+    _session: Option<Arc<Session>>,
 }
 
 impl Recorder {
@@ -235,28 +239,42 @@ pub async fn record(
     }
 }
 
-pub async fn start(State(r): State<Arc<Recorder>>) -> Response {
+pub async fn start(
+    State(r): State<Arc<Recorder>>,
+    session: Option<Extension<Arc<Session>>>,
+) -> Response {
     let (stop_tx, stop) = oneshot::channel();
     let done = match begin(&r, stop, r.max) {
         Ok(d) => d,
         Err(e) => return e,
     };
     let id = r.next.fetch_add(1, Ordering::Relaxed);
+    let removed = session.as_ref().map(|s| s.signal());
     r.active.lock().insert(
         id,
         Active {
             stop: stop_tx,
             done,
+            _session: session.map(|e| e.0),
         },
     );
     log::info!("recording {id} started");
     // Nobody may ever stop it: once it has ended on its own, drop it after a grace period
-    // instead of holding the clip in memory forever.
+    // instead of holding the clip in memory forever. A removed device's ends right away.
     let rec = r.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(rec.max + UNCLAIMED).await;
-        if rec.active.lock().remove(&id).is_some() {
-            log::info!("recording {id} was never stopped; discarded");
+        let why = tokio::select! {
+            _ = tokio::time::sleep(rec.max + UNCLAIMED) => "it was never stopped",
+            _ = async {
+                match removed {
+                    Some(signal) => sessions::ended(signal).await,
+                    None => std::future::pending().await,
+                }
+            } => "its device was removed",
+        };
+        let unclaimed = rec.active.lock().remove(&id);
+        if unclaimed.is_some() {
+            log::info!("recording {id} discarded: {why}");
         }
     });
     (

@@ -9,11 +9,13 @@ mod access;
 mod audio;
 #[cfg(target_os = "linux")]
 mod capture;
+mod control;
 mod convert;
 #[cfg(target_os = "linux")]
 mod corners;
 #[cfg(target_os = "linux")]
 mod desktop;
+mod devices;
 mod encoder;
 #[cfg(target_os = "linux")]
 mod file_drop;
@@ -32,6 +34,7 @@ mod record;
 #[cfg(target_os = "linux")]
 mod screen;
 mod server;
+mod sessions;
 mod tls;
 mod video;
 mod wait;
@@ -89,6 +92,14 @@ pub fn run(args: impl IntoIterator<Item = String>) {
     let args: Vec<String> = args.into_iter().collect();
     // --help and --version print and return instead of starting the server.
     if help::print_if_asked(&args) {
+        return;
+    }
+    // voxl devices ...: does its job and returns, too.
+    if args.first().is_some_and(|a| a == "devices") {
+        if let Err(e) = devices::command(&args[1..]) {
+            eprintln!("voxl: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     let a = parse_args(args);
@@ -392,12 +403,33 @@ async fn serve(a: HashMap<String, String>) {
     // --enable-basic-auth=false.
     let login =
         login::Login::from_args(&a).map(|(l, generated)| (std::sync::Arc::new(l), generated));
+    // Paired devices' keys (see devices.rs) and the local socket or pipe `voxl devices`
+    // reaches this voxl by (see control.rs). voxl streams without either.
+    let (devices, control) = match devices::Store::open() {
+        Ok(store) => {
+            let dir = store.dir().to_path_buf();
+            let devices = sessions::Devices::new(store);
+            tokio::spawn(devices.clone().watch());
+            let control = control::start(&dir, devices.clone())
+                .await
+                .map_err(|e| {
+                    log::warn!("commands can't reach this voxl: no local control channel: {e}")
+                })
+                .ok();
+            (Some(devices), control)
+        }
+        Err(e) => {
+            log::warn!("no paired devices: {e}");
+            (None, None)
+        }
+    };
     let mut app = server::router(state);
     if let Some((l, _)) = &login {
-        app = app.layer(axum::middleware::from_fn_with_state(
-            l.clone(),
-            login::check,
-        ));
+        let sign_in = login::SignIn {
+            login: l.clone(),
+            devices,
+        };
+        app = app.layer(axum::middleware::from_fn_with_state(sign_in, login::check));
     }
     // Added last, so it runs first: a request for the wrong host or from another site's
     // page is turned away before the login is asked for.
@@ -484,6 +516,7 @@ async fn serve(a: HashMap<String, String>) {
         #[cfg(windows)]
         let _ = tokio::signal::ctrl_c().await;
         log::info!("shutting down");
+        drop(control);
         if let Some(tx) = shutdown_hub.input.lock().as_ref() {
             let _ = tx.send(input::InputEvent::Shutdown);
         }
@@ -497,11 +530,14 @@ async fn serve(a: HashMap<String, String>) {
         std::process::exit(0);
     });
     if let Some(tls) = tls {
+        let app = app.layer(axum::Extension(login::OverTls));
         return tls::serve(listener, app, tls.config).await;
     }
     use axum::serve::ListenerExt;
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
     });
+    // The peer's address, which the login wants for device keys.
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app).await.unwrap();
 }
