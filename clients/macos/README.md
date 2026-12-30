@@ -7,6 +7,7 @@ speaks the same WebSocket protocol as the browser client, so any voxl server wor
 ```sh
 ./build.sh                     # makes "build/voxl.app" (built with Xcode 27; needs Swift 6)
 open "build/voxl.app"
+swift test                     # the app: launching it with and without a link
 cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 ```
 
@@ -53,7 +54,9 @@ to a certificate of yours to avoid that.
 - `voxl://host:port/?token=<password>` opens the add sheet filled in. It's voxl's sign-in link
   with another scheme, and pasting either into Address works too. For a saved machine, the
   password in it is ignored, and the app asks first unless its tab is the one on screen.
-  If the link brings up a hidden window, a lost connection there isn't tried again for it.
+  If a link launches the app, the saved tabs stay disconnected until you choose one. If it
+  brings up a hidden window, the app avoids trying a lost connection there again, as far as
+  it can tell in time that a link did it.
 - Passwords are in the Keychain. If it can't be read, the app says so and doesn't connect.
   The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.

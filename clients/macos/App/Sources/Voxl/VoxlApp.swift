@@ -15,28 +15,31 @@ enum VoxlApp {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
-    private let model = AppModel()
+    private let model: AppModel
     private lazy var window = MainWindow(model: model)
-    /// A link that launched the app arrives before the window is there.
+    /// A link that launched the app arrives before `applicationDidFinishLaunching`. Empty if
+    /// it wasn't a valid URL.
     private var isLaunched = false
-    private var link: URL?
+    private var launchLinks: [URL]?
+
+    init(model: AppModel = AppModel()) { self.model = model }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSWindow.allowsAutomaticWindowTabbing = false
         NSApp.mainMenu = makeMenu()
-        model.restore()
+        model.restore(connects: launchLinks == nil)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
         model.lookForMachines()
         isLaunched = true
-        if let link { window.open(link) }
-        link = nil
+        if let link = launchLinks?.first { window.open(link) }
+        launchLinks = nil
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard let url = urls.first else { return }
-        if isLaunched { window.open(url) } else { link = url }
+        guard isLaunched else { return launchLinks = urls }
+        if let url = urls.first { window.open(url) }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {

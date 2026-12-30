@@ -9,8 +9,9 @@
     public init(delay: Duration = .milliseconds(300)) { self.delay = delay }
 
     /// Takes in whether the window is visible now, and returns whether it just came into view.
-    /// If the user did that, `retry` is called after a moment: macOS brings the window up for a
-    /// link too, and may do so before it hands the link over.
+    /// If no link is known to have done that, `retry` is called after a moment: macOS may show
+    /// the window before it hands the link over. That's best effort: a link that takes longer
+    /// comes too late to stop it.
     public func update(isVisible: Bool, retry: @escaping @MainActor () -> Void) -> Bool {
         guard self.isVisible != isVisible else { return false }
         self.isVisible = isVisible

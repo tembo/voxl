@@ -35,14 +35,18 @@ final class AppModel {
     var tabs: [MachineSession] { library.tabs.compactMap { sessions[$0] } }
     var selected: MachineSession? { library.selected.flatMap { sessions[$0] } }
 
-    /// Reopens the tabs of the last launch.
-    func restore() {
-        for machine in library.tabs.compactMap({ id in library.machines.first { $0.id == id } }) { startSession(machine) }
+    /// Reopens the tabs of the last launch. Without `connects`, for when a link launched the
+    /// app, no password is read and each one waits until the user chooses it.
+    func restore(connects: Bool = true) {
+        for machine in library.tabs.compactMap({ id in library.machines.first { $0.id == id } }) {
+            startSession(machine, connects: connects)
+        }
         if selected == nil { library.selected = library.tabs.first }
     }
 
     /// Shows a machine, in a new tab if it isn't open.
     func select(_ id: UUID) {
+        if let session = sessions[id], session.state == .disconnected { session.retry() }
         guard library.selected != id || sessions[id] == nil,
               let machine = library.machines.first(where: { $0.id == id })
         else { return }
@@ -116,7 +120,7 @@ final class AppModel {
         }
     }
 
-    private func startSession(_ machine: Machine) {
+    private func startSession(_ machine: Machine, connects: Bool = true) {
         let id = machine.id
         let session = MachineSession(machine: machine)
         session.onPlatform = { [weak self] os in
@@ -129,7 +133,7 @@ final class AppModel {
             if let self, let session { loadPassword(for: session) }
         }
         sessions[id] = session
-        loadPassword(for: session)
+        if connects { loadPassword(for: session) }
     }
 
     /// Gets the password from the Keychain, then connects. Not without one if it can't be read.
@@ -159,7 +163,8 @@ final class AppModel {
 @MainActor @Observable
 final class MachineSession: Identifiable {
     private(set) var machine: Machine
-    private(set) var state = ConnectionState.connecting
+    /// Disconnected until the first try.
+    private(set) var state = ConnectionState.disconnected
     private var readiness = StreamReadiness()
     /// It showed its desktop before, so it's coming back rather than new.
     private(set) var wasLive = false
@@ -246,7 +251,11 @@ final class MachineSession: Identifiable {
     }
 
     func retry() {
-        if let connection { Task { await connection.retryNow() } } else if state.needsUser { loadPassword?() }
+        if let connection {
+            Task { await connection.retryNow() }
+        } else if state.needsUser || state == .disconnected {
+            loadPassword?()
+        }
     }
 
     private func enter(_ new: ConnectionState) {
