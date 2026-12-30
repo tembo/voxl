@@ -50,9 +50,10 @@ import VoxlProtocol
         saves += 1
     }
 
-    private func open() {
+    /// `asker` is the machine in the window that asks, if it isn't the main one.
+    private func open(in asker: UUID? = nil) {
         library.open(
-            link, state: { states[$0] }, add: { adds += 1 },
+            link, shown: asker ?? library.selected, state: { states[$0] }, add: { adds += 1 },
             ask: { question = $0; yes = $1 }, select: { [unowned self] in select($0) })
     }
 
@@ -95,6 +96,22 @@ import VoxlProtocol
         library.selected = linked.id
         let before = library
         open()
+        #expect(question == nil && adds == 0)
+        #expect(library == before && saves == 0 && connects == 0 && passwordReads == 0)
+    }
+
+    @Test(arguments: [ConnectionState.connected, .unreachable])
+    func aMachineInItsOwnWindowIsAskedAboutFromAnother(state: ConnectionState) throws {
+        addTab(state)
+        library.expand(linked.id)
+        _ = try openAsks(connects: state == .unreachable)
+    }
+
+    @Test func aMachineInItsOwnWindowIsLeftAloneThere() {
+        addTab(.unreachable)
+        library.expand(linked.id)
+        let before = library
+        open(in: linked.id)
         #expect(question == nil && adds == 0)
         #expect(library == before && saves == 0 && connects == 0 && passwordReads == 0)
     }

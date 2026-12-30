@@ -22,7 +22,7 @@ import VoxlProtocol
     private var state = ConnectionState.disconnected
 
     init() async throws {
-        window = WindowRetry(delay: delay)
+        window = WindowRetry(delay: delay, linkTime: .seconds(1))
         server = try MachineConnectionTests.Server(hello: nil)
     }
 
@@ -74,7 +74,7 @@ import VoxlProtocol
         }
         window.linkOpened()
         library.open(
-            ServerAddress(url.absoluteString)!, state: { [state, library] in library.tabs.contains($0) ? state : nil },
+            ServerAddress(url.absoluteString)!, shown: library.selected, state: { [state, library] in library.tabs.contains($0) ? state : nil },
             add: { adds += 1 }, ask: { yes = $1 },
             select: { [unowned self] in
                 passwordReads += 1
@@ -135,6 +135,21 @@ import VoxlProtocol
         await setVisible(true)
         try await wait { server.texts.last == Command.video(true).text }
         #expect(server.connections == 1 && state == .connected)
+        await selected.stop()
+    }
+
+    /// A machine's own window, when a link goes to another one.
+    @Test(.timeLimit(.minutes(1))) func aLinkForAnotherWindowOnlyStopsTheRetryForAMoment() async throws {
+        try await start()
+        window.linkOpened(comesForward: false)
+        await setVisible(true)
+        try await expectNoAttempt()
+
+        await setVisible(false)
+        window.linkOpened(comesForward: false)
+        try await Task.sleep(for: .milliseconds(1500))
+        await setVisible(true)
+        try await wait { server.connections == 2 }
         await selected.stop()
     }
 

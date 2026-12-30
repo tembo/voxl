@@ -82,8 +82,8 @@ import VoxlKit
 
     private func finish() {
         if let sheet = window.attachedSheet { window.endSheet(sheet, returnCode: .cancel) }
-        for tab in model.tabs { tab.stop() }
-        window.orderOut(nil)
+        for session in model.sessions.values { session.stop() }
+        for window in NSApp.windows.compactMap({ $0 as? MainWindow }) { window.orderOut(nil) }
         try? FileManager.default.removeItem(at: directory)
     }
 
@@ -165,6 +165,54 @@ import VoxlKit
         #expect(window.attachedSheet == nil)
         model.select(a.id)
         try await expectContact(with: [a])
+    }
+
+    /// Launched by a link, with `b` in a window of its own that never connected.
+    private func launchExpanded() async throws -> MainWindow {
+        launch(["voxl://"])
+        model.expand(b.id)
+        while true {
+            if let own = NSApp.windows.lazy.compactMap({ $0 as? MainWindow }).first(where: { $0.session?.id == self.b.id }) {
+                return own
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @Test func aLinkToAMachineInItsOwnWindowConnectsItThereAfterAYes() async throws {
+        let own = try await launchExpanded()
+        defer { finish() }
+        own.orderOut(nil)
+        delegate.application(NSApp, open: [URL(string: link(to: b))!])
+        try await expectContact(with: [])
+        try answer(.alertFirstButtonReturn)
+        try await expectContact(with: [b])
+        #expect(own.isVisible && own.session?.id == b.id && model.selected?.id == a.id)
+        #expect(model.expanded.map(\.id) == [b.id])
+    }
+
+    @Test func withTheMainWindowClosedTheMachinesOwnWindowAsks() async throws {
+        let own = try await launchExpanded()
+        defer { finish() }
+        window.orderOut(nil)
+        delegate.application(NSApp, open: [URL(string: link(to: b))!])
+        #expect(own.attachedSheet == nil)
+        delegate.application(NSApp, open: [URL(string: link(to: a))!])
+        try await expectContact(with: [])
+        let sheet = try #require(own.attachedSheet)
+        #expect(!window.isVisible)
+        own.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+        try await expectContact(with: [a])
+        #expect(window.isVisible && model.selected?.id == a.id)
+    }
+
+    @Test func aMachineInItsOwnWindowCanConnectForTheFirstTime() async throws {
+        let own = try await launchExpanded()
+        defer { finish() }
+        try await expectContact(with: [])
+        #expect(own.session?.state == .disconnected)
+        own.session?.retry()
+        try await expectContact(with: [b])
     }
 
     @Test func anOrdinaryLaunchConnectsEveryTab() async throws {
