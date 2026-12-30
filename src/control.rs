@@ -8,9 +8,12 @@
 //! have an entry has no device keys either.
 //!
 //! A client sends one line of JSON, `{"cmd": "reload"}`, and gets one line back:
-//! `{"ok": true}` or `{"error": "..."}`. Requests are only a nudge to look at the files
-//! again, so nothing secret crosses the channel.
+//! `{"ok": true, ...}` or `{"error": "..."}`. Pairing (`{"cmd": "pair"}`) keeps the
+//! connection: voxl sends a line per event, the command a line per code typed, and pairing
+//! ends when either hangs up. A typed code is the most secret thing that crosses the
+//! channel; device keys and the password never do.
 
+use crate::pair::{Event, Pairing};
 use crate::sessions::Devices;
 use serde_json::{json, Value};
 use std::io;
@@ -32,7 +35,11 @@ impl Drop for Entry {
 }
 
 /// Opens this process's channel in the config directory `config` and answers on it.
-pub async fn start(config: &Path, devices: Arc<Devices>) -> io::Result<Entry> {
+pub async fn start(
+    config: &Path,
+    devices: Arc<Devices>,
+    pairing: Arc<Pairing>,
+) -> io::Result<Entry> {
     let dir = config.join("control");
     os::make_dir(&dir)?;
     // Tidies up after instances that crashed.
@@ -47,8 +54,7 @@ pub async fn start(config: &Path, devices: Arc<Devices>) -> io::Result<Entry> {
         loop {
             match listener.accept().await {
                 Ok(conn) => {
-                    let devices = devices.clone();
-                    tokio::spawn(tokio::time::timeout(TIMEOUT, serve(conn, devices)));
+                    tokio::spawn(serve(conn, devices.clone(), pairing.clone()));
                 }
                 Err(e) => {
                     log::warn!("control channel: {e}");
@@ -61,27 +67,130 @@ pub async fn start(config: &Path, devices: Arc<Devices>) -> io::Result<Entry> {
 }
 
 /// Answers one request.
-async fn serve(mut conn: impl AsyncRead + AsyncWrite + Unpin, devices: Arc<Devices>) {
-    let Ok(line) = read_line(&mut conn).await else {
+async fn serve(
+    mut conn: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    devices: Arc<Devices>,
+    pairing: Arc<Pairing>,
+) {
+    let Ok(Ok(line)) = tokio::time::timeout(TIMEOUT, read_line(&mut conn)).await else {
         return;
     };
-    let answer = answer(&line, devices).await.to_string() + "\n";
-    if conn.write_all(answer.as_bytes()).await.is_ok() && conn.flush().await.is_ok() {
-        // Until the client has it and hangs up: closing a pipe can discard what's unread.
-        let _ = conn.read(&mut [0]).await;
+    let request: Value = serde_json::from_slice(&line).unwrap_or_default();
+    if request["cmd"] == "pair" {
+        return pair(conn, pairing).await;
     }
+    let _ = tokio::time::timeout(TIMEOUT, async {
+        let answer = answer(&request, devices, &pairing).await;
+        if send(&mut conn, &answer).await.is_ok() {
+            // Until the client has it and hangs up: closing a pipe can discard what's unread.
+            let _ = conn.read(&mut [0]).await;
+        }
+    })
+    .await;
 }
 
-/// New commands (pairing) go here; one this voxl doesn't know gets an error back.
-async fn answer(line: &[u8], devices: Arc<Devices>) -> Value {
-    let request: Value = serde_json::from_slice(line).unwrap_or_default();
+/// Commands with one answer; one this voxl doesn't know gets an error back.
+async fn answer(request: &Value, devices: Arc<Devices>, pairing: &Pairing) -> Value {
     match request["cmd"].as_str() {
+        Some("status") => pairing.status(),
         Some("reload") => match tokio::task::spawn_blocking(move || devices.reload()).await {
             Ok(()) => json!({ "ok": true }),
             Err(_) => json!({ "error": "reloading failed" }),
         },
         _ => json!({ "error": "unknown command" }),
     }
+}
+
+/// Keeps pairing open until it ends or the command hangs up.
+async fn pair(
+    mut conn: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    pairing: Arc<Pairing>,
+) {
+    let (open, mut events) = match pairing.open() {
+        Ok(o) => o,
+        Err(e) => {
+            if send(&mut conn, &json!({ "error": e })).await.is_ok() {
+                let _ = tokio::time::timeout(TIMEOUT, conn.read(&mut [0])).await;
+            }
+            return;
+        }
+    };
+    let this = pairing.clone();
+    let result = tokio::task::spawn_blocking(move || this.announce()).await;
+    let (announced, problem) = match result {
+        Ok(Ok(a)) => (a, None),
+        Ok(Err(e)) => (None, Some(e)),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let (read, mut write) = tokio::io::split(conn);
+    let (typed_tx, mut typed) = tokio::sync::mpsc::channel(1);
+    // Ends when the command hangs up, or once nothing listens any more.
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(read.take(4 * MAX_LINE)).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if typed_tx.send(line).await.is_err() {
+                return;
+            }
+        }
+    });
+    if send(&mut write, &pairing.opened(problem)).await.is_err() {
+        return;
+    }
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            line = typed.recv() => {
+                // Hung up: dropping `open` ends pairing.
+                let Some(line) = line else { return };
+                let v: Value = serde_json::from_str(&line).unwrap_or_default();
+                let number = v["request"].as_u64().and_then(|n| u32::try_from(n).ok());
+                match (number, v["code"].as_str()) {
+                    (Some(n), Some(code)) => open.typed(n, code),
+                    (Some(n), None) => open.refuse(n),
+                    _ => return,
+                }
+                continue;
+            }
+            _ = tick.tick() => {
+                open.tick();
+                continue;
+            }
+        };
+        let Some(event) = event else { return };
+        let last = matches!(event, Event::Paired { .. } | Event::Closed { .. });
+        let line = match event {
+            Event::Request { number, name } => {
+                json!({ "event": "request", "request": number, "name": name })
+            }
+            Event::Gone { why } => json!({ "event": "gone", "why": why }),
+            Event::Wrong { left } => json!({ "event": "wrong", "left": left }),
+            Event::Paired { id, name } => json!({ "event": "paired", "id": id, "name": name }),
+            Event::Closed { why } => json!({ "event": "closed", "why": why }),
+        };
+        if last {
+            // No reason to stay announced while the command reads it and hangs up.
+            drop(announced);
+            if send(&mut write, &line).await.is_ok() {
+                let _ =
+                    tokio::time::timeout(TIMEOUT, async { while typed.recv().await.is_some() {} })
+                        .await;
+            }
+            return;
+        }
+        if send(&mut write, &line).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn send(conn: &mut (impl AsyncWrite + Unpin), line: &Value) -> io::Result<()> {
+    let write = async {
+        conn.write_all(format!("{line}\n").as_bytes()).await?;
+        conn.flush().await
+    };
+    // A command that was suspended (Ctrl-Z) stops reading.
+    tokio::time::timeout(TIMEOUT, write).await?
 }
 
 async fn read_line(conn: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
@@ -117,34 +226,41 @@ async fn connect(entry: &Path) -> io::Result<Option<os::Client>> {
     }
 }
 
-/// Sends every running instance `request`: each one's answer, or why it gave none.
-async fn ask_all(config: &Path, request: &Value) -> Vec<io::Result<Value>> {
+/// Sends the instance behind `entry` a request. Returns its answer and the connection, or
+/// `None` if it isn't running any more.
+pub async fn ask(entry: &Path, request: &Value) -> io::Result<Option<(Value, os::Client)>> {
+    let ask = async {
+        let Some(mut conn) = connect(entry).await? else {
+            return Ok(None);
+        };
+        send(&mut conn, request).await?;
+        let line = read_line(&mut conn).await?;
+        Ok(Some((serde_json::from_slice(&line)?, conn)))
+    };
+    tokio::time::timeout(TIMEOUT, ask).await?
+}
+
+/// Sends every running instance `request`: each one's entry, and its answer or why it
+/// gave none.
+pub async fn ask_all(
+    config: &Path,
+    request: &Value,
+) -> io::Result<Vec<(PathBuf, io::Result<Value>)>> {
     let dir = config.join("control");
     // Nothing has run yet, or another user could have put something there.
     match os::check_dir(&dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
-        Err(e) => return vec![Err(e)],
-        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result?,
     }
     let mut answers = Vec::new();
     for entry in entries(&dir) {
-        let ask = async {
-            let Some(mut conn) = connect(&entry).await? else {
-                return Ok(None);
-            };
-            conn.write_all(format!("{request}\n").as_bytes()).await?;
-            conn.flush().await?;
-            let line = read_line(&mut conn).await?;
-            Ok(Some(serde_json::from_slice(&line)?))
-        };
-        match tokio::time::timeout(TIMEOUT, ask).await {
-            Ok(Ok(None)) => {}
-            Ok(Ok(Some(v))) => answers.push(Ok(v)),
-            Ok(Err(e)) => answers.push(Err(e)),
-            Err(_) => answers.push(Err(io::ErrorKind::TimedOut.into())),
+        match ask(&entry, request).await {
+            Ok(None) => {}
+            Ok(Some((v, _))) => answers.push((entry, Ok(v))),
+            Err(e) => answers.push((entry, Err(e))),
         }
     }
-    answers
+    Ok(answers)
 }
 
 /// Has every running instance read the paired devices again and cut off removed ones.
@@ -157,9 +273,13 @@ pub fn reload_all(config: &Path) -> Vec<String> {
         Ok(rt) => rt,
         Err(e) => return vec![e.to_string()],
     };
-    rt.block_on(ask_all(config, &json!({ "cmd": "reload" })))
+    let answers = match rt.block_on(ask_all(config, &json!({ "cmd": "reload" }))) {
+        Ok(a) => a,
+        Err(e) => return vec![e.to_string()],
+    };
+    answers
         .into_iter()
-        .filter_map(|answer| match answer {
+        .filter_map(|(_, answer)| match answer {
             Ok(v) if v["ok"] == true => None,
             Ok(_) => Some("it refused".into()),
             Err(e) => Some(e.to_string()),
@@ -349,11 +469,24 @@ mod os {
     /// One pipe instance, owned by this user and open to nobody else, or to other machines.
     fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
         let me = me()?;
-        let sddl = HSTRING::from(format!("O:{me}D:P(A;;GA;;;{me})"));
+        with_security(&format!("O:{me}D:P(A;;GA;;;{me})"), |attributes| unsafe {
+            ServerOptions::new()
+                // Fails if someone else already has a pipe with this name.
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(name, attributes)
+        })
+    }
+
+    /// Runs `f` with the SECURITY_ATTRIBUTES that `sddl` describes, valid until it returns.
+    pub fn with_security<T>(
+        sddl: &str,
+        f: impl FnOnce(*mut c_void) -> io::Result<T>,
+    ) -> io::Result<T> {
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &sddl,
+                &HSTRING::from(sddl),
                 SDDL_REVISION_1,
                 &mut descriptor,
                 None,
@@ -366,13 +499,7 @@ mod os {
             bInheritHandle: false.into(),
         };
         let attributes: *mut SECURITY_ATTRIBUTES = &mut attributes;
-        unsafe {
-            ServerOptions::new()
-                // Fails if someone else already has a pipe with this name.
-                .first_pipe_instance(first)
-                .reject_remote_clients(true)
-                .create_with_security_attributes_raw(name, attributes.cast())
-        }
+        f(attributes.cast())
     }
 
     fn pipe_name(name: &str) -> String {
@@ -431,6 +558,7 @@ mod os {
 mod tests {
     use super::*;
     use crate::devices::tests::Temp;
+    use crate::pair::tests::pairing;
 
     /// `reload_all` as the command runs it, outside this test's runtime.
     async fn reload(store: &Temp) -> Vec<String> {
@@ -449,7 +577,9 @@ mod tests {
         let mut running = Vec::new();
         for _ in 0..3 {
             let devices = Devices::new(store.0.clone());
-            let entry = start(store.dir(), devices.clone()).await.unwrap();
+            let entry = start(store.dir(), devices.clone(), pairing(&store))
+                .await
+                .unwrap();
             let session = devices.admit(&key).await.unwrap();
             running.push((entry, session));
         }
@@ -470,7 +600,9 @@ mod tests {
     async fn a_crashed_instance_is_cleaned_up() {
         let store = Temp::new();
         let devices = Devices::new(store.0.clone());
-        let _running = start(store.dir(), devices.clone()).await.unwrap();
+        let _running = start(store.dir(), devices.clone(), pairing(&store))
+            .await
+            .unwrap();
         let dir = store.dir().join("control");
         let crash = || {
             let stale = dir.join(format!("1-01234567.{}", os::EXTENSION));
@@ -486,7 +618,7 @@ mod tests {
         assert!(!stale.exists());
         assert_eq!(entries(&dir).len(), 1);
         let stale = crash();
-        let _another = start(store.dir(), devices).await.unwrap();
+        let _another = start(store.dir(), devices, pairing(&store)).await.unwrap();
         assert!(!stale.exists());
         assert_eq!(entries(&dir).len(), 2);
     }
@@ -494,14 +626,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn unknown_and_malformed_requests_get_an_error() {
         let store = Temp::new();
-        let _running = start(store.dir(), Devices::new(store.0.clone()))
+        let _running = start(store.dir(), Devices::new(store.0.clone()), pairing(&store))
             .await
             .unwrap();
-        let answers = ask_all(store.dir(), &json!({ "cmd": "from the future" })).await;
-        assert!(answers[0].as_ref().unwrap()["error"].is_string());
+        let answers = ask_all(store.dir(), &json!({ "cmd": "from the future" }))
+            .await
+            .unwrap();
+        assert!(answers[0].1.as_ref().unwrap()["error"].is_string());
         // Longer than voxl reads: hung up on, and it still answers the next one.
         let long = json!({ "cmd": "x".repeat(2 * MAX_LINE as usize) });
-        assert!(ask_all(store.dir(), &long).await[0].is_err());
+        assert!(ask_all(store.dir(), &long).await.unwrap()[0].1.is_err());
         assert!(reload(&store).await.is_empty());
     }
 
@@ -515,7 +649,9 @@ mod tests {
         std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o777)).unwrap();
         assert!(!reload(&store).await.is_empty());
         let devices = Devices::new(store.0.clone());
-        let _entry = start(store.dir(), devices.clone()).await.unwrap();
+        let _entry = start(store.dir(), devices.clone(), pairing(&store))
+            .await
+            .unwrap();
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
 
@@ -523,8 +659,234 @@ mod tests {
         let other = Temp::new();
         std::fs::create_dir_all(other.dir()).unwrap();
         std::os::unix::fs::symlink(&dir, other.dir().join("control")).unwrap();
-        assert!(start(other.dir(), devices).await.is_err());
+        assert!(start(other.dir(), devices, pairing(&other)).await.is_err());
         assert!(!reload(&other).await.is_empty());
+    }
+
+    /// The command side of `pair` over the real channel.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pairing_is_open_while_the_command_is_connected() {
+        let store = Temp::new();
+        let pairing = pairing(&store);
+        let devices = Devices::new(store.0.clone());
+        let _running = start(store.dir(), devices, pairing.clone()).await.unwrap();
+        let entry = entries(&store.dir().join("control")).remove(0);
+        let request = json!({ "cmd": "pair" });
+        let (opened, conn) = ask(&entry, &request).await.unwrap().unwrap();
+        assert_eq!(opened["ok"], true);
+        let (refused, _) = ask(&entry, &request).await.unwrap().unwrap();
+        assert!(refused["error"].is_string());
+        drop(conn);
+        let reopened = async {
+            loop {
+                let (v, conn) = ask(&entry, &request).await.unwrap().unwrap();
+                if v["ok"] == true {
+                    return conn;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let mut conn = tokio::time::timeout(Duration::from_secs(5), reopened)
+            .await
+            .expect("still open after the command hung up");
+        pairing.shut_down();
+        let last = read_line(&mut conn).await.unwrap();
+        let last: Value = serde_json::from_slice(&last).unwrap();
+        assert_eq!(last["event"], "closed");
+    }
+
+    /// What the next test runs as another user; does nothing on its own. Prints what came
+    /// of connecting to the socket in the environment, or listens on it.
+    #[cfg(unix)]
+    #[test]
+    fn other_user_worker() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        if let Some(path) = std::env::var_os("VOXL_TEST_OTHER_CONNECT") {
+            let result = UnixStream::connect(path).and_then(|mut s| {
+                s.set_read_timeout(Some(Duration::from_secs(10)))?;
+                // Refused at once, so this can already fail.
+                let _ = s.write_all(b"{\"cmd\": \"status\"}\n");
+                let mut answer = String::new();
+                match s.read_to_string(&mut answer) {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(answer),
+                    r => r.map(|_| answer),
+                }
+            });
+            match result {
+                Ok(answer) => println!("[connected, got {} bytes]", answer.len()),
+                Err(e) => println!("[{:?}]", e.kind()),
+            }
+        }
+        if let Some(path) = std::env::var_os("VOXL_TEST_OTHER_LISTEN") {
+            use std::os::unix::fs::PermissionsExt;
+            let listener = UnixListener::bind(&path).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o666)).unwrap();
+            println!("[listening]");
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut got = String::new();
+            let _ = conn.read_to_string(&mut got);
+            println!("[was sent {} bytes]", got.len());
+        }
+    }
+
+    /// Needs sudo without a password, to be another user: CI runs it on Linux and macOS.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs sudo"]
+    async fn another_user_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let chmod = |path: &Path, mode| {
+            std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap()
+        };
+        // Where the other user can get at the test program and, below, the socket.
+        let shared = PathBuf::from("/tmp").join(format!("voxl-other-{}", std::process::id()));
+        std::fs::create_dir(&shared).unwrap();
+        chmod(&shared, 0o1777);
+        let exe = shared.join("test");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        chmod(&exe, 0o755);
+        let as_other = |var: &str, path: &Path| {
+            let mut c = Command::new("sudo");
+            c.args(["-n", "-u", "nobody", "env"])
+                .arg(format!("{var}={}", path.display()))
+                .arg(&exe)
+                .args([
+                    "--exact",
+                    "control::tests::other_user_worker",
+                    "--nocapture",
+                ])
+                .current_dir("/")
+                .stdout(Stdio::piped());
+            c
+        };
+        let connect_as_other = |path: &Path| {
+            let out = as_other("VOXL_TEST_OTHER_CONNECT", path).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        let config = shared.join("config");
+        let store = Temp::new();
+        let devices = Devices::new(store.0.clone());
+        let _running = start(&config, devices, pairing(&store)).await.unwrap();
+        chmod(&config, 0o755);
+        let dir = config.join("control");
+        let entry = entries(&dir).remove(0);
+        let status = json!({ "cmd": "status" });
+        assert!(ask(&entry, &status).await.unwrap().is_some());
+        // The directory keeps them out.
+        let out = connect_as_other(&entry);
+        assert!(out.contains("[PermissionDenied]"), "{out}");
+        // And if it didn't, the socket hangs up on them without an answer.
+        chmod(&dir, 0o755);
+        chmod(&entry, 0o777);
+        let out = connect_as_other(&entry);
+        assert!(out.contains("[connected, got 0 bytes]"), "{out}");
+        assert!(ask(&entry, &status).await.unwrap().is_some());
+
+        // The other way round: a command sends nothing to another user's socket.
+        let theirs = shared.join("theirs.sock");
+        let mut listening = as_other("VOXL_TEST_OTHER_LISTEN", &theirs).spawn().unwrap();
+        let mut out = io::BufReader::new(listening.stdout.take().unwrap());
+        let mut said = String::new();
+        while !said.contains("[listening]") {
+            assert_ne!(
+                io::BufRead::read_line(&mut out, &mut said).unwrap(),
+                0,
+                "{said}"
+            );
+        }
+        let e = ask(&theirs, &status)
+            .await
+            .expect_err("trusted another user");
+        assert!(!os::is_gone(&e), "{e}");
+        io::Read::read_to_string(&mut out, &mut said).unwrap();
+        assert!(said.contains("[was sent 0 bytes]"), "{said}");
+        listening.wait().unwrap();
+        // The socket is the other user's; the sticky directory only lets them or its owner
+        // remove it, and this process owns the directory.
+        std::fs::remove_dir_all(&shared).unwrap();
+    }
+
+    /// Needs another user's name and password: CI makes one on Windows.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "needs another user"]
+    async fn another_user_is_refused() {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Security::{
+            ImpersonateLoggedOnUser, LogonUserW, RevertToSelf, LOGON32_LOGON_INTERACTIVE,
+            LOGON32_PROVIDER_DEFAULT,
+        };
+        use windows_core::HSTRING;
+        let var = |name| HSTRING::from(std::env::var(name).unwrap());
+        let mut token = HANDLE::default();
+        unsafe {
+            LogonUserW(
+                &var("VOXL_TEST_OTHER_USER"),
+                &HSTRING::from("."),
+                &var("VOXL_TEST_OTHER_PASSWORD"),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut token,
+            )
+        }
+        .unwrap();
+        let _close = unsafe { OwnedHandle::from_raw_handle(token.0) };
+        /// Runs `f` with this thread acting as the other user.
+        fn as_other<T>(token: HANDLE, f: impl FnOnce() -> T) -> T {
+            struct Revert;
+            impl Drop for Revert {
+                fn drop(&mut self) {
+                    unsafe { RevertToSelf() }.unwrap();
+                }
+            }
+            unsafe { ImpersonateLoggedOnUser(token) }.unwrap();
+            let _revert = Revert;
+            f()
+        }
+
+        let store = Temp::new();
+        let devices = Devices::new(store.0.clone());
+        let _running = start(store.dir(), devices, pairing(&store)).await.unwrap();
+        let entry = entries(&store.dir().join("control")).remove(0);
+        let name = entry.file_stem().unwrap().to_str().unwrap();
+        let pipe = format!(r"\\.\pipe\voxl-{name}");
+        let status = json!({ "cmd": "status" });
+        assert!(ask(&entry, &status).await.unwrap().is_some());
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        // To talk to it, and only to listen in.
+        for write in [true, false] {
+            let opened = as_other(token, || ClientOptions::new().write(write).open(&pipe));
+            let e = opened.expect_err("another user opened the pipe");
+            assert_eq!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED), "{e}");
+        }
+        assert!(ask(&entry, &status).await.unwrap().is_some());
+
+        // The other way round: a command doesn't trust another user's pipe, even one
+        // open to everyone.
+        let theirs = format!("other-{name}");
+        let mut server = as_other(token, || {
+            os::with_security("D:P(A;;GA;;;WD)", |attributes| unsafe {
+                ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .create_with_security_attributes_raw(
+                        format!(r"\\.\pipe\voxl-{theirs}"),
+                        attributes,
+                    )
+            })
+        })
+        .unwrap();
+        let e = ask(&store.dir().join(format!("{theirs}.pipe")), &status)
+            .await
+            .expect_err("trusted another user's pipe");
+        assert!(e.to_string().contains("belongs to another user"), "{e}");
+        let _ = server.connect().await;
+        let sent = server.read(&mut [0; 16]).await;
+        assert!(matches!(sent, Ok(0) | Err(_)), "sent it something");
     }
 
     #[cfg(windows)]

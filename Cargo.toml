@@ -89,6 +89,8 @@ hyper-util = { version = "0.1", features = [
 ] }
 # Opt-in mDNS/Bonjour advertising (src/mdns.rs): pure Rust, no Avahi/Bonjour daemon needed.
 mdns-sd = { version = "0.23", default-features = false, features = ["logging"] }
+# The addresses `voxl pair` prints; mdns-sd already uses it.
+if-addrs = "0.15"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["fs", "poll", "time", "user"] }

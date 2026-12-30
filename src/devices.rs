@@ -52,6 +52,11 @@ pub fn key_hash(key: &str) -> Option<KeyHash> {
     is_hex(digits, 64).then(|| sha256(key.as_bytes()))
 }
 
+/// A new device key.
+pub fn new_key() -> Result<String, String> {
+    Ok(KEY_PREFIX.to_string() + &hex(&random::<32>()?))
+}
+
 fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -270,13 +275,11 @@ impl Store {
         .map(|_| ())
     }
 
-    /// Adds a device and returns it with its key, which isn't kept anywhere. Only tests
-    /// make keys so far: `voxl pair` will be what calls this.
-    #[cfg(test)]
-    pub fn add(&self, name: &str) -> Result<(Device, String), String> {
+    /// Adds a device with this key ([`new_key`]), which isn't kept anywhere.
+    pub fn add(&self, name: &str, key: &str) -> Result<Device, String> {
         const MAX_DEVICES: usize = 256;
         make_private_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        let key = KEY_PREFIX.to_string() + &hex(&random::<32>()?);
+        let hash = key_hash(key).ok_or("that isn't a device key")?;
         let added = self.update(|devices| {
             if devices.len() >= MAX_DEVICES {
                 return Err("too many paired devices".into());
@@ -290,14 +293,14 @@ impl Store {
             let device = Device {
                 id,
                 name: clean_name(name),
-                sha256: hex(&sha256(key.as_bytes())),
+                sha256: hex(&hash),
                 created: now(),
                 last_used: None,
             };
             devices.push(device.clone());
             Ok(Some(device))
         })?;
-        Ok((added.expect("added"), key))
+        Ok(added.expect("added"))
     }
 }
 
@@ -378,8 +381,7 @@ fn check_owner(_dir: &Path, file: &File) -> Result<(), String> {
 }
 
 /// Makes `dir` if it's missing, and makes sure no other user can write to it.
-#[cfg(test)]
-fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn make_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -527,6 +529,20 @@ pub(crate) mod tests {
                 dir: std::env::temp_dir().join(dir),
             })
         }
+
+        /// Keeps the file from being changed until dropped.
+        pub(crate) fn locked(&self) -> impl Drop {
+            struct Held(#[allow(dead_code)] Lock);
+            impl Drop for Held {
+                fn drop(&mut self) {}
+            }
+            Held(self.0.lock().unwrap())
+        }
+
+        /// Adds a device with a new key, and returns both.
+        pub(crate) fn add(&self, name: &str) -> Result<(Device, String), String> {
+            add(&self.0, name)
+        }
     }
 
     impl std::ops::Deref for Temp {
@@ -540,6 +556,11 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0.dir);
         }
+    }
+
+    fn add(store: &Store, name: &str) -> Result<(Device, String), String> {
+        let key = new_key()?;
+        Ok((store.add(name, &key)?, key))
     }
 
     fn ids(store: &Store) -> Vec<String> {
@@ -694,7 +715,7 @@ pub(crate) mod tests {
         let store = Store { dir: dir.into() };
         let me = std::process::id();
         for i in 0..10 {
-            let (d, _) = store.add(&format!("{me} {i}")).unwrap();
+            let (d, _) = add(&store, &format!("{me} {i}")).unwrap();
             store.touch(&d.id).unwrap();
             if i % 2 == 0 {
                 store.remove(&d.id).unwrap();
@@ -753,14 +774,14 @@ pub(crate) mod tests {
         assert!(!table(&[d]).contains(|c: char| c.is_control() && c != '\n'));
     }
 
-    /// How tests/device_keys.py gets a key: voxl itself has no way to make one yet.
+    /// How tests/device_keys.py gets a key without going through pairing.
     /// Pairs a device in the config directory and writes its ID and key to a file.
     #[test]
     #[ignore = "a helper for tests/device_keys.py"]
     fn make_key_for_e2e() {
         let out = std::env::var_os("VOXL_TEST_KEY_FILE").unwrap();
         let name = std::env::var("VOXL_TEST_DEVICE_NAME").unwrap();
-        let (device, key) = Store::open().unwrap().add(&name).unwrap();
+        let (device, key) = add(&Store::open().unwrap(), &name).unwrap();
         write_private(Path::new(&out), format!("{} {key}", device.id).as_bytes()).unwrap();
     }
 }

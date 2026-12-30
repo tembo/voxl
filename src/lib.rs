@@ -30,6 +30,8 @@ mod mac;
 mod mdns;
 mod mic;
 mod mp4;
+mod pair;
+mod pair_command;
 mod record;
 #[cfg(target_os = "linux")]
 mod screen;
@@ -94,9 +96,14 @@ pub fn run(args: impl IntoIterator<Item = String>) {
     if help::print_if_asked(&args) {
         return;
     }
-    // voxl devices ...: does its job and returns, too.
-    if args.first().is_some_and(|a| a == "devices") {
-        if let Err(e) = devices::command(&args[1..]) {
+    // voxl devices ... and voxl pair: do their job and return, too.
+    let done = match args.first().map(|a| a.as_str()) {
+        Some("devices") => Some(devices::command(&args[1..])),
+        Some("pair") => Some(pair_command::command(&args[1..])),
+        _ => None,
+    };
+    if let Some(result) = done {
+        if let Err(e) = result {
             eprintln!("voxl: {e}");
             std::process::exit(1);
         }
@@ -370,6 +377,7 @@ async fn serve(a: HashMap<String, String>) {
             log::error!("{e}");
             std::process::exit(1);
         });
+    let shown_display = display.clone();
     let state = server::AppState {
         hub: hub.clone(),
         audio: audio_on,
@@ -403,37 +411,22 @@ async fn serve(a: HashMap<String, String>) {
     // --enable-basic-auth=false.
     let login =
         login::Login::from_args(&a).map(|(l, generated)| (std::sync::Arc::new(l), generated));
-    // Paired devices' keys (see devices.rs) and the local socket or pipe `voxl devices`
-    // reaches this voxl by (see control.rs). voxl streams without either.
-    let (devices, control) = match devices::Store::open() {
-        Ok(store) => {
-            let dir = store.dir().to_path_buf();
-            let devices = sessions::Devices::new(store);
-            tokio::spawn(devices.clone().watch());
-            let control = control::start(&dir, devices.clone())
-                .await
-                .map_err(|e| {
-                    log::warn!("commands can't reach this voxl: no local control channel: {e}")
-                })
-                .ok();
-            (Some(devices), control)
-        }
-        Err(e) => {
-            log::warn!("no paired devices: {e}");
-            (None, None)
-        }
-    };
+    // Paired devices' keys (see devices.rs). voxl streams without them.
+    let store = devices::Store::open()
+        .map_err(|e| log::warn!("no paired devices: {e}"))
+        .ok();
+    let devices = store.clone().map(sessions::Devices::new);
+    if let Some(devices) = &devices {
+        tokio::spawn(devices.clone().watch());
+    }
     let mut app = server::router(state);
     if let Some((l, _)) = &login {
         let sign_in = login::SignIn {
             login: l.clone(),
-            devices,
+            devices: devices.clone(),
         };
         app = app.layer(axum::middleware::from_fn_with_state(sign_in, login::check));
     }
-    // Added last, so it runs first: a request for the wrong host or from another site's
-    // page is turned away before the login is asked for.
-    let app = app.layer(axum::middleware::from_fn_with_state(access, access::check));
     // HTTPS (see tls.rs). A self-signed certificate names this machine, the bound address
     // and the --allowed-hosts names.
     let tls = {
@@ -468,8 +461,8 @@ async fn serve(a: HashMap<String, String>) {
         .expect("bind");
     let bound = listener.local_addr().expect("local_addr");
     let port = bound.port();
+    let only_v6 = bound.is_ipv6() && mdns::listener_only_v6(&listener);
     let advertiser = if advertise {
-        let only_v6 = bound.is_ipv6() && mdns::listener_only_v6(&listener);
         let target = match mdns::select_target(bound, only_v6) {
             Ok(t) => t,
             Err(e) => {
@@ -487,6 +480,37 @@ async fn serve(a: HashMap<String, String>) {
     } else {
         None
     };
+    // `voxl pair` (see pair.rs), and the local socket or pipe commands reach this voxl by
+    // (see control.rs). Once it listens, so a command that finds it can count on that.
+    let (mut control, mut open_pairing) = (None, None);
+    if let (Some(store), Some(devices)) = (store, devices) {
+        let dir = store.dir().to_path_buf();
+        let instance = pair::Instance {
+            bound,
+            only_v6,
+            cert: tls.as_ref().map(|t| t.sha256),
+            advertised: advertiser.is_some(),
+            login: login.is_some(),
+            display: shown_display,
+            restart: pair::restart_flags(&a, !mdns::is_loopback_ip(bound.ip())),
+        };
+        let pairing = pair::Pairing::new(instance, store);
+        // Outside the login, as a device that isn't paired yet can't sign in.
+        app = app.layer(axum::middleware::from_fn_with_state(
+            pairing.clone(),
+            pair::check,
+        ));
+        open_pairing = Some(pairing.clone());
+        control = control::start(&dir, devices, pairing)
+            .await
+            .map_err(|e| {
+                log::warn!("commands (voxl pair, voxl devices) can't reach this voxl: no local control channel: {e}")
+            })
+            .ok();
+    }
+    // Added last, so it runs first: a request for the wrong host or from another site's
+    // page is turned away before the login is asked for.
+    let app = app.layer(axum::middleware::from_fn_with_state(access, access::check));
     log::info!("listening on {scheme}://{addr}:{port}");
     // Where to point a browser on this machine.
     let page = match addr.as_str() {
@@ -517,6 +541,10 @@ async fn serve(a: HashMap<String, String>) {
         let _ = tokio::signal::ctrl_c().await;
         log::info!("shutting down");
         drop(control);
+        // Which withdraws an announcement it made.
+        if let Some(pairing) = open_pairing {
+            pairing.shut_down();
+        }
         if let Some(tx) = shutdown_hub.input.lock().as_ref() {
             let _ = tx.send(input::InputEvent::Shutdown);
         }
