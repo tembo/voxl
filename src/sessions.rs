@@ -155,15 +155,21 @@ impl Devices {
         }
     }
 
-    /// Writes a device's last-used time if the one on file is old.
+    /// Writes a device's last-used time if the one on file is old. That can wait and a removal
+    /// can't, so it's left for later while anyone is changing the file.
     fn touch(&self, device: &Device) {
         if !device.stale(now()) || self.touch_after.lock().is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        if self.store.busy() {
             return;
         }
         if let Err(e) = self.store.touch(&device.id) {
             log::warn!("can't note when a device was last used: {e}");
             *self.touch_after.lock() = Some(Instant::now() + Duration::from_secs(300));
         }
+        // Whoever waits for the lock looks every 10 ms: let them in before the next device.
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     /// While devices are connected, reloads every second: that keeps last-used times
@@ -384,6 +390,22 @@ mod tests {
                 200
             );
         }
+    }
+
+    #[tokio::test]
+    async fn signing_in_does_not_wait_to_note_the_last_use() {
+        let (store, devices) = setup();
+        let (_, key) = store.add("Mac").unwrap();
+        let changing = store.hold();
+        let admit = devices.admit(&key);
+        // Much less than waiting for the lock would take.
+        let session = tokio::time::timeout(Duration::from_secs(2), admit).await;
+        assert!(session.expect("waited for the lock").is_some());
+        assert!(store.load().unwrap()[0].last_used.is_none());
+        drop(changing);
+        // Not forgotten, though.
+        assert!(devices.admit(&key).await.is_some());
+        assert!(store.load().unwrap()[0].last_used.is_some());
     }
 
     #[tokio::test]
