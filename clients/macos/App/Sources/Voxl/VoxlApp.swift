@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSWindow.allowsAutomaticWindowTabbing = false
         NSApp.mainMenu = makeMenu()
+        SystemShortcuts.shared.start()
         model.restore()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -68,6 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("Reconnect", #selector(reconnect), "r"),
             item("Remove Machine…", #selector(removeMachine)),
             .separator(),
+            item("Send ⌘Tab and ⌘Space to Machine", #selector(toggleSystemShortcuts), "k", [.control, .option, .command]),
+            .separator(),
             item("Close Tab", #selector(closeTab), "w"),
         ])
         // The address and password fields need these; a machine gets its own shortcuts.
@@ -97,6 +100,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(editMachine), #selector(reconnect), #selector(removeMachine): return model.selected != nil
+        case #selector(toggleSystemShortcuts):
+            SystemShortcuts.shared.show(in: item)
+            return true
         case #selector(showNextTab), #selector(showPreviousTab): return model.tabs.count > 1
         case #selector(selectTab(_:)):
             let tabs = model.tabs
@@ -113,6 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc private func removeMachine() { (model.selected?.machine).map(window.confirmRemoval) }
     @objc private func showSwitcher() { window.openSwitcher() }
     @objc private func reconnect() { model.selected?.retry() }
+    @objc private func toggleSystemShortcuts() { SystemShortcuts.shared.toggle(in: window) }
     @objc private func showNextTab() { model.selectTab(offset: 1) }
     @objc private func showPreviousTab() { model.selectTab(offset: -1) }
     @objc private func selectTab(_ sender: NSMenuItem) {

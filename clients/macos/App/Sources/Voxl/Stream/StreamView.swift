@@ -15,13 +15,15 @@ final class StreamView: NSView {
             guard acceptsInput != oldValue else { return }
             if !acceptsInput { releaseKeys() }
             window?.invalidateCursorRects(for: self)
+            SystemShortcuts.shared.refresh()
         }
     }
     /// The first picture of a stream is on screen.
     var onPresented: ((_ stream: UInt64) -> Void)?
 
     private var hello: Hello?
-    private var held = HeldInput()
+    private var keyboard = KeyboardInput()
+    private var hasFocus = false
     private var cursor = NSCursor.arrow
     private var cursorImage: CursorImage?
     private var lastMove: (x: Int, y: Int)?
@@ -141,7 +143,7 @@ final class StreamView: NSView {
         // Mac numbers: left, right, middle, back, forward. X's: 1, 3, 2, 8, 9.
         let numbers = [1, 3, 2, 8, 9]
         guard numbers.indices.contains(e.buttonNumber) else { return }
-        send(held.button(numbers[e.buttonNumber], down: down))
+        send(keyboard.button(numbers[e.buttonNumber], down: down))
     }
 
     override func mouseMoved(with e: NSEvent) { move(e) }
@@ -185,15 +187,26 @@ final class StreamView: NSView {
         }
     }
 
-    override func resignFirstResponder() -> Bool {
-        releaseKeys()
+    override func becomeFirstResponder() -> Bool {
+        hasFocus = true
+        SystemShortcuts.shared.refresh()
         return true
     }
+
+    override func resignFirstResponder() -> Bool {
+        hasFocus = false
+        releaseKeys()
+        SystemShortcuts.shared.refresh()
+        return true
+    }
+
+    /// Whether what's typed goes to a machine that listens.
+    var takesKeys: Bool { acceptsInput && hasFocus && hello?.readOnly == false }
 
     /// Lets go of what's held down here, so nothing stays held when this loses focus.
     @objc func releaseKeys() {
         lastMove = nil
-        send(held.releaseAll())
+        send(keyboard.releaseAll())
     }
 
     private func send(_ command: Command?) {
@@ -213,6 +226,10 @@ final class StreamView: NSView {
         let key = e.charactersIgnoringModifiers ?? ""
         if e.keyCode == 48 { return flags == .control || flags == [.control, .shift] }
         if flags == [.control, .command] { return key == "f" }
+        // The way out of SystemShortcuts, so on any layout: with Command a Cyrillic one types "k".
+        if flags == [.control, .option, .command] {
+            return key == "k" || e.characters(byApplyingModifiers: .command) == "k"
+        }
         return flags == .command && key.count == 1 && "123456789tkqhm,".contains(key)
     }
 
@@ -238,7 +255,7 @@ final class StreamView: NSView {
         // The menu can invoke Paste without a physical Command key. Restore held keys
         // after the tap and never wait for a Command-modified key-up from AppKit.
         let modifier = Keysym.modifier(.command, right: false, remoteOS: hello.os)
-        let needsCommand = held.keysym(of: 55) == nil && !(hello.os == "macos" && held.keysym(of: 54) != nil)
+        let needsCommand = keyboard.keysym(of: 55) == nil && !(hello.os == "macos" && keyboard.keysym(of: 54) != nil)
         if needsCommand { send(.key(modifier, down: true)) }
         let v = Keysym.character(shift ? "V" : "v")
         send(.key(v, down: true))
@@ -248,54 +265,39 @@ final class StreamView: NSView {
 
     override func keyDown(with e: NSEvent) {
         guard acceptsInput else { return }
-        syncModifiers(e.modifierFlags)
-        if e.isARepeat, let keysym = held.keysym(of: e.keyCode) {
-            send?(.key(keysym, down: true))
+        let modifiers = Modifiers(rawValue: e.modifierFlags.rawValue), os = hello?.os
+        if let taken = SystemShortcuts.taken(e) {
+            keyboard.systemShortcut(
+                code: e.keyCode, modifiers: modifiers, isRepeat: taken == .repeated, remoteOS: os,
+                commandIsDown: CGEventSource.flagsState(.hidSystemState).contains(.maskCommand)
+            ).forEach(send)
             return
         }
-        let shortcut = !e.modifierFlags.isDisjoint(with: [.command, .control])
         let typed = e.characters(byApplyingModifiers: e.modifierFlags.intersection([.shift, .capsLock])) ?? ""
-        guard let keysym = Keysym.key(code: e.keyCode, characters: typed, shortcut: shortcut) else { return }
+        keyboard.syncModifiers(modifiers, before: e.keyCode, remoteOS: os).forEach(send)
         let flags = e.modifierFlags.intersection([.command, .control, .option, .shift])
-        if (flags == .command || flags == [.command, .shift]),
-           (keysym == Keysym.character("v") || keysym == Keysym.character("V")),
-           hello?.os == "macos" || held.keysym(of: 54) == nil {
+        if flags == .command || flags == [.command, .shift],
+           let keysym = Keysym.key(code: e.keyCode, characters: typed, shortcut: true),
+           keysym == Keysym.character("v") || keysym == Keysym.character("V"),
+           os == "macos" || keyboard.keysym(of: 54) == nil,
+           // Down since before Command was: then it's no paste.
+           !e.isARepeat || keyboard.keysym(of: e.keyCode) == nil {
             if !e.isARepeat { paste(shift: flags.contains(.shift)) }
             return
         }
-        // Down already if its key up got lost: then this repeats it.
-        send(held.press(e.keyCode, as: keysym) ?? .key(keysym, down: true))
+        keyboard.keyDown(e.keyCode, characters: typed, modifiers: modifiers, isRepeat: e.isARepeat, remoteOS: os).forEach(send)
     }
 
     override func keyUp(with e: NSEvent) {
-        send(held.release(e.keyCode))
+        keyboard.keyUp(e.keyCode).forEach(send)
     }
 
     override func flagsChanged(with e: NSEvent) {
         guard acceptsInput, let (modifier, right) = Keysym.modifier(code: e.keyCode) else { return }
-        let keysym = Keysym.modifier(modifier, right: right, remoteOS: hello?.os)
-        if Self.isDown(modifier, right: right, e.modifierFlags) {
-            guard let press = held.press(e.keyCode, as: keysym) else { return }
-            send(press)
-        } else {
-            send(held.release(e.keyCode))
-        }
-        syncModifiers(e.modifierFlags)
-    }
-
-    /// Matches the machine's modifiers to what's really held: one that went down before
-    /// this view had the keyboard (Command held on from ⌘1) or came up after it lost it.
-    private func syncModifiers(_ flags: NSEvent.ModifierFlags) {
-        let all: [(Keysym.Modifier, NSEvent.ModifierFlags, left: UInt16, right: UInt16)] = [
-            (.shift, .shift, 56, 60), (.control, .control, 59, 62), (.option, .option, 58, 61), (.command, .command, 55, 54),
-        ]
-        for (modifier, flag, left, right) in all {
-            if !flags.contains(flag) {
-                for code in [left, right] { send(held.release(code)) }
-            } else if held.keysym(of: left) == nil, held.keysym(of: right) == nil {
-                send(held.press(left, as: Keysym.modifier(modifier, right: false, remoteOS: hello?.os)))
-            }
-        }
+        keyboard.modifierChanged(
+            e.keyCode, isDown: Self.isDown(modifier, right: right, e.modifierFlags),
+            modifiers: Modifiers(rawValue: e.modifierFlags.rawValue), remoteOS: hello?.os
+        ).forEach(send)
     }
 
     /// Whether this very key is down, not just its twin on the other side: the low bits of

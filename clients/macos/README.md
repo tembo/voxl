@@ -11,8 +11,9 @@ cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 ```
 
 `Package.swift` also opens in Xcode. The default signature is ad hoc, so after a rebuild
-macOS asks before the app may read passwords an earlier build saved. Set `SIGN_IDENTITY`
-to a certificate of yours to avoid that.
+macOS asks before the app may read passwords an earlier build saved, and the app can lose its
+Accessibility permission: an ad hoc signature is different for every build. Set
+`SIGN_IDENTITY` to a certificate of yours to avoid that.
 
 ## Layout
 
@@ -40,12 +41,19 @@ to a certificate of yours to avoid that.
   seconds, the app reconnects. A hidden tab only waits for the hello.
 - `r` (release all) lets go of every viewer's keys and buttons, so a tab only sends it while
   it holds some itself.
-- While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab
-  and ⌃⌘F. Everything else goes to the machine, including ⌘W. On Linux and Windows
+- While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab,
+  ⌃⌘F and ⌃⌥⌘K. Everything else goes to the machine, including ⌘W. On Linux and Windows
   machines the left ⌘ is Control and the right ⌘ is Super.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
   remote clipboard and pastes it. Use left ⌘⇧V in Linux terminals. Control shortcuts use
   the remote clipboard directly. The app does not sync the Mac clipboard in the background.
+- macOS keeps ⌘Tab and ⌘Space, unless Machine > Send ⌘Tab and ⌘Space to Machine is on. ⌃⌥⌘K
+  turns that off and on. It needs Accessibility permission, for an event tap that only exists
+  while a machine has the keyboard. A Mac gets the shortcuts as they are. On Linux and Windows
+  either ⌘ does the same: ⌘Tab is Alt+Tab, with Alt down until ⌘ comes up, and ⌘Space is a tap
+  of Super.
+- While a password field anywhere on this Mac has the keyboard (Secure Input), those two
+  shortcuts stay here.
 - Passwords are in the Keychain. If it can't be read, the app says so and doesn't connect.
   The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.
