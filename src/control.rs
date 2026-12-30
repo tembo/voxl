@@ -695,8 +695,8 @@ mod tests {
         let mut conn = tokio::time::timeout(Duration::from_secs(5), reopened)
             .await
             .expect("still open after the command hung up");
-        pairing.shut_down();
-        let last = read_line(&mut conn).await.unwrap();
+        let command = async move { read_line(&mut conn).await.unwrap() };
+        let (last, ()) = tokio::join!(command, pairing.shut_down());
         let last: Value = serde_json::from_slice(&last).unwrap();
         assert_eq!(last["event"], "closed");
     }

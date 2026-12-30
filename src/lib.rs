@@ -541,12 +541,12 @@ async fn serve(a: HashMap<String, String>) {
         let _ = tokio::signal::ctrl_c().await;
         log::info!("shutting down");
         drop(control);
-        // Which withdraws an announcement it made.
-        if let Some(pairing) = open_pairing {
-            pairing.shut_down();
-        }
         if let Some(tx) = shutdown_hub.input.lock().as_ref() {
             let _ = tx.send(input::InputEvent::Shutdown);
+        }
+        // Which withdraws an announcement it made. Takes two seconds at most.
+        if let Some(pairing) = open_pairing {
+            pairing.shut_down().await;
         }
         if let Some(adv) = advertiser {
             adv.begin_withdraw();

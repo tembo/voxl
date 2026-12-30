@@ -235,7 +235,8 @@ off; Ctrl-C, success or the 5 minutes end it. While it runs, voxl is announced o
 network, even without `--advertise`. Pressing Enter without a code refuses a request.
 
 If you cancel on the device after the terminal said `Paired.`, it stays in `voxl devices`,
-unused, until you remove it. If the terminal says the outcome is unconfirmed, look there too.
+unused, until you remove it. If the terminal says the outcome is unconfirmed, look there too
+([how to settle it](docs/pairing.md#lost-connections)).
 Someone else on your network can use up the 10 requests that one `voxl pair` takes. That ends
 pairing early but lets nobody in; run it again.
 

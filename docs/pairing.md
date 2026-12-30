@@ -193,8 +193,27 @@ whether to give up, never whether pairing worked. The user must see `Paired.` in
 before clicking Done, with the login on or off. If the terminal says anything else, the user
 cancels.
 
-**When `voxl pair` ends early.** Ctrl-C, the time limit and voxl exiting count until the moment
-voxl puts the key's hash in place. Before it, nothing is stored and `confirm` answers as if
-pairing were closed. After it, the device is paired and the terminal says `Paired.`, even after
-Ctrl-C. If voxl goes away or storing fails so that it can't know, the terminal says that it's
-unconfirmed and points to `voxl devices`.
+**When `voxl pair` ends early.** Ctrl-C, the time limit and voxl exiting cancel pairing until
+just before voxl replaces its devices file with the one that has the key's hash. Up to there
+nothing is stored, and `confirm` answers as if pairing were closed. From there on it can't be
+cancelled, although the key only works once the file is replaced. That normally takes
+milliseconds, and then the terminal says `Paired.`, even after Ctrl-C.
+
+Nobody waits forever for a disk that hangs at that point:
+
+- After 5 seconds the terminal says that it's unconfirmed whether the device was paired, and
+  `confirm` answers `500`.
+- After Ctrl-C, `voxl pair` waits up to 3 seconds for voxl to say how it ended, then says that
+  it's unconfirmed.
+- voxl puts off exiting for up to 2 seconds to finish. If that isn't enough, or voxl is killed,
+  the terminal says that it's unconfirmed, and `confirm` may get no answer at all.
+
+**Settling an unconfirmed result.** The Mac forgets the key, whatever happened, so all that's
+left is to remove the device if it was stored. Run `voxl devices` on voxl's machine, and if it's
+listed, `voxl devices remove <name or ID>`. If it isn't, it can still turn up while voxl is
+storing it. Until that's over, `voxl pair` refuses to start; once it starts again, or voxl has
+exited, the list is final.
+
+**How long to wait for `confirm`.** It normally answers at once. With a slow disk, or another
+voxl changing the same file, it can take 10 seconds, so give it 15. After that, treat its answer as
+lost.

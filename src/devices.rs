@@ -121,7 +121,7 @@ pub fn clean_name(name: &str) -> String {
 pub struct Store {
     dir: PathBuf,
     #[cfg(test)]
-    fault: Option<tests::Fault>,
+    hook: Option<tests::Hook>,
 }
 
 /// Held while changing the file; released when dropped, or by the system if voxl dies.
@@ -146,7 +146,7 @@ impl Store {
         Ok(Store {
             dir,
             #[cfg(test)]
-            fault: None,
+            hook: None,
         })
     }
 
@@ -247,15 +247,25 @@ impl Store {
             _ => {}
         }
         #[cfg(test)]
-        self.fail_at(tests::Fault::Writing)?;
+        self.reach(tests::Step::Writing)?;
         write_private(&tmp, text)?;
         if !commit() {
             let _ = std::fs::remove_file(&tmp);
             return Ok(false);
         }
+        #[cfg(test)]
+        self.reach(tests::Step::Replacing)?;
+        // tests/pair.py has no slow disk. Not in release builds.
+        #[cfg(debug_assertions)]
+        if let Some(ms) = std::env::var("VOXL_TEST_REPLACE_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
         retry_shared(|| std::fs::rename(&tmp, self.path()))?;
         #[cfg(test)]
-        self.fail_at(tests::Fault::Syncing)?;
+        self.reach(tests::Step::Syncing)?;
         // The new name has to last too, or a power cut could bring a removed device back.
         #[cfg(unix)]
         File::open(&self.dir)?.sync_all()?;
@@ -551,26 +561,31 @@ pub fn command(args: &[String]) -> Result<(), String> {
 pub(crate) mod tests {
     use super::*;
 
-    /// Where changing the file is to fail, as on a full or broken disk.
+    /// What changing the file is about to do.
     #[derive(Clone, Copy, PartialEq)]
-    pub(crate) enum Fault {
-        /// Before the new file is written.
+    pub(crate) enum Step {
+        /// Write the new file.
         Writing,
-        /// Once the new file is in place.
+        /// Put it in place, having been told to go through with it.
+        Replacing,
+        /// Make that last. The new file is in place.
         Syncing,
     }
 
+    /// Runs before each step: can fail it, delay it or panic, as a broken disk or a bug would.
+    pub(crate) type Hook = std::sync::Arc<dyn Fn(Step) -> std::io::Result<()> + Send + Sync>;
+
     impl Store {
-        pub(super) fn fail_at(&self, step: Fault) -> std::io::Result<()> {
-            if self.fault == Some(step) {
-                return Err(std::io::Error::other("simulated failure"));
-            }
-            Ok(())
+        pub(super) fn reach(&self, step: Step) -> std::io::Result<()> {
+            self.hook.as_ref().map_or(Ok(()), |hook| hook(step))
         }
 
-        pub(crate) fn failing(&self, fault: Fault) -> Store {
+        pub(crate) fn hooked(
+            &self,
+            hook: impl Fn(Step) -> std::io::Result<()> + Send + Sync + 'static,
+        ) -> Store {
             Store {
-                fault: Some(fault),
+                hook: Some(std::sync::Arc::new(hook)),
                 ..self.clone()
             }
         }
@@ -584,7 +599,7 @@ pub(crate) mod tests {
             let dir = format!("voxl-{}", hex(&random::<4>().unwrap()));
             Temp(Store {
                 dir: std::env::temp_dir().join(dir),
-                fault: None,
+                hook: None,
             })
         }
 
@@ -772,7 +787,7 @@ pub(crate) mod tests {
         };
         let store = Store {
             dir: dir.into(),
-            fault: None,
+            hook: None,
         };
         let me = std::process::id();
         for i in 0..10 {

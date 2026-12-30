@@ -57,6 +57,14 @@ const SILENT_FOR: Duration = Duration::from_secs(15);
 /// How long an approved client has to collect its key and confirm it.
 const COLLECT_WITHIN: Duration = Duration::from_secs(30);
 
+/// How long putting the key's new devices file in place may take before the terminal is told
+/// that the outcome is unconfirmed. It normally takes milliseconds, and on Windows up to half
+/// a second if something else has the file open. As long as others wait for the file's lock.
+const COMMIT_WITHIN: Duration = Duration::from_secs(5);
+/// How long voxl puts off exiting to finish that and tell the terminal. Short, as whatever
+/// stops voxl may kill it if it takes long.
+const EXIT_WITHIN: Duration = Duration::from_secs(2);
+
 const MAX_BODY: usize = 2048;
 const BODY_WITHIN: Duration = Duration::from_secs(5);
 const MAX_NAME_BYTES: usize = 256;
@@ -220,6 +228,7 @@ impl Window {
 
     /// Ends what has run out of time. Returns why the window itself is over, if it is.
     fn tick(&mut self, now: Instant) -> Option<&'static str> {
+        // Pairing::tick limits this.
         if self.committing() {
             return None;
         }
@@ -428,10 +437,22 @@ pub fn restart_flags(a: &HashMap<String, String>, reachable: bool) -> Vec<String
         .collect()
 }
 
+#[derive(Default)]
+struct Slot {
+    /// The last window's.
+    serial: u64,
+    window: Option<Window>,
+    /// The request whose key was still being put in place when its window was given up. Until
+    /// that returns, the devices file is locked and nothing else can be paired.
+    stuck: Option<String>,
+    /// Commands that haven't gone yet, having heard how it ended or not.
+    commands: usize,
+}
+
 pub struct Pairing {
     instance: Instance,
     store: Store,
-    open: Mutex<(u64, Option<Window>)>,
+    open: Mutex<Slot>,
     limits: Arc<Limits>,
 }
 
@@ -440,7 +461,7 @@ impl Pairing {
         Arc::new(Pairing {
             instance,
             store,
-            open: Mutex::new((0, None)),
+            open: Mutex::default(),
             limits: Arc::default(),
         })
     }
@@ -470,15 +491,23 @@ impl Pairing {
         };
         let now = Instant::now();
         let mut open = self.open.lock();
-        self.tick(&mut open.1, now);
-        if open.1.is_some() {
+        self.tick(&mut open, now);
+        if open.window.is_some() {
             return Err("another voxl pair is already running for this voxl");
         }
-        open.0 += 1;
-        let (window, events) = Window::new(open.0, cert, now + open_for());
+        if open.stuck.is_some() {
+            return Err(
+                "voxl is still storing the device that was paired last, and its disk may not be \
+                 responding. Try again in a while; voxl devices shows whether it was stored",
+            );
+        }
+        open.serial += 1;
+        open.commands += 1;
+        let open_for = open_for();
+        let (window, events) = Window::new(open.serial, cert, now + open_for);
         let serial = window.serial;
-        open.1 = Some(window);
-        log::info!("pairing opened for {} seconds", OPEN_FOR.as_secs());
+        open.window = Some(window);
+        log::info!("pairing opened for {} seconds", open_for.as_secs());
         let guard = Open {
             pairing: self.clone(),
             serial,
@@ -524,9 +553,31 @@ impl Pairing {
         }
     }
 
-    fn tick(&self, open: &mut Option<Window>, now: Instant) {
-        if let Some(why) = open.as_mut().and_then(|w| w.tick(now)) {
-            Self::close(open, why);
+    /// Ends pairing without knowing whether the key works.
+    fn give_up(w: Window, why: &str) {
+        log::error!("pairing closed: {why}; the device's key may work all the same");
+        let _ = w.events.send(Event::Unconfirmed { why: why.into() });
+    }
+
+    /// Stops waiting for a key to be put in place, which may still happen.
+    fn abandon(open: &mut Slot, why: &str) {
+        if let Some(mut w) = open.window.take_if(|w| w.committing()) {
+            open.stuck = w.current.take().map(|c| c.id);
+            Self::give_up(w, why);
+        }
+    }
+
+    fn tick(&self, open: &mut Slot, now: Instant) {
+        let late = |c: &Current| {
+            matches!(c.stage, Stage::Committing)
+                && now.saturating_duration_since(c.since) >= COMMIT_WITHIN
+        };
+        let current = open.window.as_ref().and_then(|w| w.current.as_ref());
+        if current.is_some_and(late) {
+            Self::abandon(open, "storing the device takes too long");
+        }
+        if let Some(why) = open.window.as_mut().and_then(|w| w.tick(now)) {
+            Self::close(&mut open.window, why);
         }
     }
 
@@ -534,19 +585,36 @@ impl Pairing {
     fn with<T>(&self, f: impl FnOnce(&mut Window, Instant) -> Result<T, Fail>) -> Result<T, Fail> {
         let now = Instant::now();
         let mut open = self.open.lock();
-        self.tick(&mut open.1, now);
-        let result = f(open.1.as_mut().ok_or(Fail::Closed)?, now);
+        self.tick(&mut open, now);
+        let result = f(open.window.as_mut().ok_or(Fail::Closed)?, now);
         if matches!(result, Err(Fail::TooMany)) {
             let why = "too many requests; something on your network may be interfering";
-            Self::close(&mut open.1, why);
+            Self::close(&mut open.window, why);
             return Err(Fail::Closed);
         }
         result
     }
 
-    /// Ends pairing because voxl exits.
-    pub fn shut_down(&self) {
-        Self::close(&mut self.open.lock().1, "voxl is shutting down");
+    /// Ends pairing because voxl exits. Waits, but not for long, for a key that's being put in
+    /// place and for the terminal to hear how it ended.
+    pub async fn shut_down(&self) {
+        let end = Instant::now() + EXIT_WITHIN;
+        Self::close(&mut self.open.lock().window, "voxl is shutting down");
+        while self.open.lock().commands > 0 && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Self::abandon(
+            &mut self.open.lock(),
+            "voxl is shutting down and couldn't wait for the device to be stored",
+        );
+    }
+
+    /// Whether the terminal was told that this request's outcome is unconfirmed, while its key
+    /// is still being put in place.
+    fn is_stuck(&self, id: &str) -> bool {
+        let mut open = self.open.lock();
+        self.tick(&mut open, Instant::now());
+        open.stuck.as_deref().is_some_and(|stuck| same(stuck, id))
     }
 
     fn is_open(&self) -> bool {
@@ -557,9 +625,9 @@ impl Pairing {
     /// it from here on.
     fn commit(&self, serial: u64) -> bool {
         let mut open = self.open.lock();
-        self.tick(&mut open.1, Instant::now());
+        self.tick(&mut open, Instant::now());
         let current = open
-            .1
+            .window
             .as_mut()
             .filter(|w| w.serial == serial)
             .and_then(|w| w.current.as_mut())
@@ -567,6 +635,7 @@ impl Pairing {
         match current {
             Some(c) => {
                 c.stage = Stage::Committing;
+                c.since = Instant::now();
                 true
             }
             None => false,
@@ -581,11 +650,25 @@ impl Pairing {
     /// taken back, which could fail.
     fn confirm(&self, id: &str, key: &str) -> Result<(), Fail> {
         let (serial, name) = self.with(|w, _| Ok((w.serial, w.confirm(id, key)?)))?;
+        // Dropped last, and on a panic.
+        let _storing = Storing {
+            pairing: self,
+            serial,
+            id,
+        };
         let stored = self.store.add(&name, key, || self.commit(serial));
         let mut open = self.open.lock();
-        let Some(w) = open.1.take_if(|w| w.serial == serial) else {
+        let Some(w) = open.window.take_if(|w| w.serial == serial) else {
             // Cancelled in time, or while writing the new file failed.
-            return Err(Fail::Closed);
+            if open.stuck.as_deref() != Some(id) {
+                return Err(Fail::Closed);
+            }
+            match stored {
+                Ok(Some(d)) => log::warn!("the device {} was stored after all, late", d.id),
+                Ok(None) => {}
+                Err(e) => log::error!("the device couldn't be stored: {e}"),
+            }
+            return Err(Fail::Internal);
         };
         let (event, result) = match stored {
             Ok(Some(device)) => {
@@ -597,18 +680,44 @@ impl Pairing {
             Ok(None) => return Err(Fail::Closed),
             Err(e) => {
                 let why = format!("the device couldn't be stored: {e}");
-                let event = if w.committing() {
-                    log::error!("{why}; its key may work all the same");
-                    Event::Unconfirmed { why }
-                } else {
-                    log::error!("{why}");
-                    Event::Closed { why }
-                };
-                (event, Err(Fail::Internal))
+                if w.committing() {
+                    Self::give_up(w, &why);
+                    return Err(Fail::Internal);
+                }
+                log::error!("{why}");
+                (Event::Closed { why }, Err(Fail::Internal))
             }
         };
         let _ = w.events.send(event);
         result
+    }
+}
+
+/// Held while a key is stored: whatever happens, its window ends with it.
+struct Storing<'a> {
+    pairing: &'a Pairing,
+    serial: u64,
+    id: &'a str,
+}
+
+impl Drop for Storing<'_> {
+    fn drop(&mut self) {
+        let mut open = self.pairing.open.lock();
+        open.stuck.take_if(|stuck| stuck == self.id);
+        // Still there only after a panic.
+        let why = "storing the device failed";
+        if let Some(w) = open
+            .window
+            .take_if(|w| w.serial == self.serial && w.committing())
+        {
+            Pairing::give_up(w, why);
+        } else if open
+            .window
+            .as_ref()
+            .is_some_and(|w| w.serial == self.serial)
+        {
+            Pairing::close(&mut open.window, why);
+        }
     }
 }
 
@@ -648,8 +757,12 @@ impl Open {
     /// Ends pairing, unless the key is just taking effect.
     pub fn close(&self, why: &'static str) {
         let mut open = self.pairing.open.lock();
-        if open.1.as_ref().is_some_and(|w| w.serial == self.serial) {
-            Pairing::close(&mut open.1, why);
+        if open
+            .window
+            .as_ref()
+            .is_some_and(|w| w.serial == self.serial)
+        {
+            Pairing::close(&mut open.window, why);
         }
     }
 }
@@ -657,6 +770,7 @@ impl Open {
 impl Drop for Open {
     fn drop(&mut self) {
         self.close("voxl pair ended");
+        self.pairing.open.lock().commands -= 1;
     }
 }
 
@@ -849,10 +963,16 @@ async fn handle(pairing: &Arc<Pairing>, path: &str, body: &[u8]) -> Result<Value
         }
         _ => {
             let r: Confirm = parse(body)?;
-            let pairing = pairing.clone();
-            tokio::task::spawn_blocking(move || pairing.confirm(&r.pairing, &r.key))
-                .await
-                .map_err(|_| Fail::Internal)??;
+            let (this, id) = (pairing.clone(), r.pairing.clone());
+            let mut stored = tokio::task::spawn_blocking(move || this.confirm(&id, &r.key));
+            // The client doesn't wait longer than the terminal for a disk that hangs.
+            loop {
+                match tokio::time::timeout(Duration::from_millis(250), &mut stored).await {
+                    Ok(result) => break result.map_err(|_| Fail::Internal)??,
+                    Err(_) if pairing.is_stuck(&r.pairing) => return Err(Fail::Internal),
+                    Err(_) => {}
+                }
+            }
             Ok(json!({ "status": "paired" }))
         }
     }
@@ -861,7 +981,7 @@ async fn handle(pairing: &Arc<Pairing>, path: &str, body: &[u8]) -> Result<Value
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::devices::{find, key_hash, tests::Fault, tests::Temp, Device};
+    use crate::devices::{find, key_hash, tests::Step, tests::Temp, Device};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const CERT: [u8; 32] = [7; 32];
@@ -1028,8 +1148,12 @@ pub(crate) mod tests {
         let ends: [End; 3] = [
             // Ctrl-C.
             |_, open| drop(open),
-            |p, _| p.tick(&mut p.open.lock().1, Instant::now() + OPEN_FOR),
-            |p, _| p.shut_down(),
+            |p, _| {
+                let mut open = p.open.lock();
+                open.window.as_mut().unwrap().until = Instant::now();
+                p.tick(&mut open, Instant::now());
+            },
+            |p, _| Pairing::close(&mut p.open.lock().window, "voxl is shutting down"),
         ];
         for end in ends {
             let store = Temp::new();
@@ -1053,10 +1177,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_storage_failure_says_whether_the_key_may_work() {
-        for (fault, works) in [(Fault::Writing, false), (Fault::Syncing, true)] {
+        for (fault, works) in [(Step::Writing, false), (Step::Syncing, true)] {
             let store = Temp::new();
             store.add("Other").unwrap();
-            let pairing = pairing(&store.failing(fault));
+            let pairing = pairing(&store.hooked(move |step| match step == fault {
+                true => Err(std::io::Error::other("simulated failure")),
+                false => Ok(()),
+            }));
             let (_open, mut events, id, key) = approved(&pairing);
             assert_eq!(pairing.confirm(&id, &key), Err(Fail::Internal));
             assert_eq!(device(&store, &key).is_some(), works);
@@ -1069,6 +1196,136 @@ pub(crate) mod tests {
             // The file can still be changed: the user can remove what may be there.
             let removed = store.load().unwrap();
             store.remove(&removed.last().unwrap().id).unwrap();
+        }
+    }
+
+    /// A bug while the key is stored, in a build that unwinds.
+    #[test]
+    fn a_panic_while_storing_ends_pairing() {
+        for (at, committed) in [(Step::Writing, false), (Step::Replacing, true)] {
+            let store = Temp::new();
+            store.add("Other").unwrap();
+            let pairing = pairing(&store.hooked(move |step| {
+                assert!(step != at, "simulated panic");
+                Ok(())
+            }));
+            let (_open, mut events, id, key) = approved(&pairing);
+            let confirm = std::panic::AssertUnwindSafe(|| pairing.confirm(&id, &key));
+            assert!(std::panic::catch_unwind(confirm).is_err());
+            match next(&mut events) {
+                Some(Event::Unconfirmed { .. }) => assert!(committed),
+                Some(Event::Closed { .. }) => assert!(!committed),
+                other => panic!("{other:?}"),
+            }
+            assert!(device(&store, &key).is_none());
+            assert!(pairing.open().is_ok(), "no other voxl pair can start");
+        }
+    }
+
+    /// Pairing over a disk that hangs before `step` until told to go on. The first receiver
+    /// hears when it's reached.
+    fn hanging(
+        store: &Temp,
+        step: Step,
+    ) -> (
+        Arc<Pairing>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (reached, wait) = std::sync::mpsc::channel();
+        let (go_on, paused) = std::sync::mpsc::channel();
+        let paused = Mutex::new(paused);
+        let store = store.hooked(move |s| {
+            if s == step {
+                let _ = reached.send(());
+                let _ = paused.lock().recv();
+            }
+            Ok(())
+        });
+        (pairing(&store), wait, go_on)
+    }
+
+    #[test]
+    fn a_disk_that_hangs_is_given_up_on() {
+        for (step, in_place) in [(Step::Replacing, false), (Step::Syncing, true)] {
+            let store = Temp::new();
+            store.add("Other").unwrap();
+            let (pairing, reached, go_on) = hanging(&store, step);
+            let (_open, mut events, id, key) = approved(&pairing);
+            let tick = |after| pairing.tick(&mut pairing.open.lock(), Instant::now() + after);
+            std::thread::scope(|s| {
+                let confirm = s.spawn(|| pairing.confirm(&id, &key));
+                reached.recv().unwrap();
+                // Slow isn't hanging yet.
+                tick(COMMIT_WITHIN - secs(1));
+                assert_eq!(next(&mut events), None);
+                tick(COMMIT_WITHIN);
+                assert!(matches!(next(&mut events), Some(Event::Unconfirmed { .. })));
+                assert_eq!(device(&store, &key).is_some(), in_place);
+                // Another voxl pair is told at once, not when its device can't be stored.
+                assert!(pairing.open().is_err());
+                assert!(!pairing.is_open() && pairing.is_stuck(&id));
+
+                go_on.send(()).unwrap();
+                assert_eq!(confirm.join().unwrap(), Err(Fail::Internal));
+            });
+            // It was stored late, which nobody claimed to know, and the next one is unaffected.
+            assert!(device(&store, &key).is_some());
+            assert!(next(&mut events).is_none());
+            let (_open, mut later, id, key) = approved(&pairing);
+            go_on.send(()).unwrap();
+            assert_eq!(pairing.confirm(&id, &key), Ok(()));
+            let paired = device(&store, &key).unwrap().id;
+            assert!(matches!(next(&mut later), Some(Event::Paired { id, .. }) if id == paired));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutting_down_waits_for_a_key_but_not_for_long() {
+        for hangs in [false, true] {
+            let store = Temp::new();
+            let (pairing, reached, go_on) = hanging(&store, Step::Replacing);
+            let (open, mut events, id, key) = approved(&pairing);
+            let this = pairing.clone();
+            let (id_, key_) = (id.clone(), key.clone());
+            let confirm = tokio::task::spawn_blocking(move || this.confirm(&id_, &key_));
+            tokio::task::spawn_blocking(move || reached.recv().unwrap())
+                .await
+                .unwrap();
+            // As the control channel does: passes on how it ended, then lets go.
+            let command = tokio::spawn(async move {
+                let last = events.recv().await;
+                drop(open);
+                last
+            });
+            let began = Instant::now();
+            if !hangs {
+                let go_on = go_on.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    go_on.send(()).unwrap();
+                });
+            }
+            pairing.shut_down().await;
+            let took = began.elapsed();
+            if hangs {
+                assert!(
+                    took >= EXIT_WITHIN && took < EXIT_WITHIN + secs(2),
+                    "{took:?}"
+                );
+                assert!(device(&store, &key).is_none());
+            } else {
+                assert!(took < EXIT_WITHIN, "{took:?}");
+                assert!(command.is_finished(), "the terminal hadn't heard yet");
+                assert!(device(&store, &key).is_some());
+            }
+            match command.await.unwrap() {
+                Some(Event::Unconfirmed { .. }) => assert!(hangs),
+                Some(Event::Paired { .. }) => assert!(!hangs),
+                other => panic!("{other:?}"),
+            }
+            drop(go_on);
+            let _ = confirm.await.unwrap();
         }
     }
 

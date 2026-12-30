@@ -447,7 +447,8 @@ fn lost(may_pair: bool) -> String {
 fn unconfirmed(why: &str) -> String {
     format!(
         "{why}. It's unconfirmed whether the device was paired, so don't click Done on it. Run \
-         voxl devices: if it's listed there, remove it with voxl devices remove, then try again"
+         voxl devices: if it's listed there, remove it with voxl devices remove. If not, it can \
+         still turn up until voxl pair opens again, so look once more then"
     )
 }
 
@@ -470,8 +471,11 @@ async fn cancel(
         }
     };
     let ending = tokio::time::timeout(CANCEL_WITHIN, ending).await;
-    let Ok(Some(event)) = ending else {
-        return Err(lost(may_pair));
+    let event = match ending {
+        Ok(Some(event)) => event,
+        Ok(None) => return Err(lost(may_pair)),
+        Err(_) if may_pair => return Err(unconfirmed("voxl didn't say in time how pairing ended")),
+        Err(_) => return Err(CANCELLED.into()),
     };
     match event["event"].as_str() {
         Some("paired") => {
