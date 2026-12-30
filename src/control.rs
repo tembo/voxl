@@ -39,9 +39,9 @@ pub async fn start(config: &Path, devices: Arc<Devices>) -> io::Result<Entry> {
     for entry in entries(&dir) {
         let _ = connect(&entry).await;
     }
-    // Random, so neither a reused process ID nor another user can take the name.
-    let nonce = u64::from_le_bytes(crate::devices::random().map_err(io::Error::other)?);
-    let name = format!("{}-{nonce:016x}", std::process::id());
+    // Random too, as process IDs get reused. Short: a socket's path has to fit in 104 bytes.
+    let nonce = u32::from_le_bytes(crate::devices::random().map_err(io::Error::other)?);
+    let name = format!("{}-{nonce:08x}", std::process::id());
     let (mut listener, entry) = os::listen(&dir, &name)?;
     tokio::spawn(async move {
         loop {
@@ -473,7 +473,7 @@ mod tests {
         let _running = start(store.dir(), devices.clone()).await.unwrap();
         let dir = store.dir().join("control");
         let crash = || {
-            let stale = dir.join(format!("1-0123456789abcdef.{}", os::EXTENSION));
+            let stale = dir.join(format!("1-01234567.{}", os::EXTENSION));
             // Dropped without removing it, as when a process dies.
             #[cfg(unix)]
             drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());

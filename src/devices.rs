@@ -522,7 +522,7 @@ pub(crate) mod tests {
 
     impl Temp {
         pub(crate) fn new() -> Self {
-            let dir = format!("voxl-devices-test-{}", hex(&random::<8>().unwrap()));
+            let dir = format!("voxl-{}", hex(&random::<4>().unwrap()));
             Temp(Store {
                 dir: std::env::temp_dir().join(dir),
             })
