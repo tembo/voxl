@@ -138,7 +138,11 @@ final class TabStrip: NSView {
 
     /// The tab follows the pointer, and takes a neighbour's place once it's past its middle.
     fileprivate func dragged(_ event: NSEvent) {
-        guard var drag, tabs.count > 1 else { return }
+        guard var drag else {
+            superview?.mouseDragged(with: event)
+            return
+        }
+        guard tabs.count > 1 else { return }
         let travel = event.locationInWindow.x - drag.mouseX
         guard drag.moved || abs(travel) > 3 else { return }
         drag.moved = true
@@ -150,8 +154,11 @@ final class TabStrip: NSView {
         update()
     }
 
-    fileprivate func released() {
-        guard let drag else { return }
+    fileprivate func released(_ event: NSEvent) {
+        guard let drag else {
+            superview?.mouseUp(with: event)
+            return
+        }
         self.drag = nil
         drag.tab.layer?.zPosition = 0
         if drag.moved { place(animated: true) }
@@ -260,9 +267,10 @@ private final class TabButton: NSView, NSMenuItemValidation {
     }
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { !strip.hasOthers }
     override func mouseDown(with event: NSEvent) { strip.press(self, event) }
     override func mouseDragged(with event: NSEvent) { strip.dragged(event) }
-    override func mouseUp(with event: NSEvent) { strip.released() }
+    override func mouseUp(with event: NSEvent) { strip.released(event) }
 
     override func accessibilityPerformPress() -> Bool {
         strip.select(self)

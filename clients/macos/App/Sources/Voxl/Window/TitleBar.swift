@@ -45,6 +45,7 @@ final class TitleBar: NSView {
     private let symbols = LightSymbols()
     private let switcher: NSPopUpButton
     private let tabs: TabStrip
+    private var dragOffset: NSPoint?
 
     init(switcher: NSPopUpButton, tabs: TabStrip) {
         self.switcher = switcher
@@ -86,13 +87,34 @@ final class TitleBar: NSView {
         symbols.isActive = isActive
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
-        guard event.clickCount == 2 else { window?.performDrag(with: event); return }
-        switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
-        case "Minimize": window?.performMiniaturize(nil)
-        case "None": break
-        default: window?.performZoom(nil)
+        dragOffset = nil
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        guard event.clickCount == 2 else {
+            dragOffset = event.locationInWindow
+            return
         }
+        switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+        case "Minimize": window.performMiniaturize(nil)
+        case "None": break
+        default: window.performZoom(nil)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window, let dragOffset else { return }
+        let point = window.convertPoint(toScreen: event.locationInWindow)
+        var frame = window.frame
+        frame.origin = NSPoint(x: point.x - dragOffset.x, y: point.y - dragOffset.y)
+        let screen = NSScreen.screens.first { $0.frame.contains(point) }
+        window.setFrameOrigin(window.constrainFrameRect(frame, to: screen).origin)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragOffset = nil
     }
 }
 
