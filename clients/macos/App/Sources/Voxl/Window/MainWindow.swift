@@ -187,18 +187,22 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
     private func fillSwitcher() {
         let menu = NSMenu()
+        // Menus are see-through: a dark one is nearly black over this window and a dark desktop.
+        menu.appearance = NSAppearance(named: .aqua)
         // A pull-down shows its first item as the button.
         let selected = model.selected
         let current = NSMenuItem(title: selected?.machine.name ?? "No Machine", action: nil, keyEquivalent: "")
-        current.image = selected?.state.dot
+        current.image = TitleBar.arrow
+        if let selected { current.attributedTitle = TitleBar.title(current.title, dot: selected.state.dot) }
         menu.addItem(current)
         for machine in model.machines {
-            let state = model.sessions[machine.id]?.state ?? .disconnected
             let item = NSMenuItem(title: machine.name, action: #selector(choose(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = machine.id
-            item.image = state.dot
-            item.subtitle = state.label
+            // Only what's worth knowing before choosing it.
+            if let state = model.sessions[machine.id]?.state, state != .connected, state != .disconnected {
+                item.subtitle = state.label
+            }
             item.state = machine.id == selected?.id ? .on : .off
             menu.addItem(item)
         }
@@ -207,6 +211,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         add.target = self
         menu.addItem(add)
         switcher.menu = menu
+        switcher.setAccessibilityValue(selected.map { "\($0.machine.name), \($0.state.label)" } ?? current.title)
         switcher.superview?.needsLayout = true
     }
 

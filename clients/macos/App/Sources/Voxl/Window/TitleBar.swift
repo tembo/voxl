@@ -41,6 +41,10 @@ final class TitleBar: NSView {
     private static let lightsX: CGFloat = 12
     private static let lightsStep: CGFloat = 23
 
+    /// The switcher's arrow, as toolbars have it.
+    static let arrow = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 8, weight: .bold)) ?? NSImage()
+
     private let lights: [NSButton]
     private let symbols = LightSymbols()
     private let switcher: NSPopUpButton
@@ -59,6 +63,9 @@ final class TitleBar: NSView {
         } else {
             switcher.bezelStyle = .toolbar
         }
+        // Its own arrow only sits close to the title inside a system toolbar.
+        (switcher.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
+        switcher.imagePosition = .imageTrailing
         switcher.toolTip = "Switch machine"
         switcher.setAccessibilityLabel("Machine")
         (lights + [symbols, switcher, tabs]).forEach(addSubview)
@@ -79,6 +86,23 @@ final class TitleBar: NSView {
         // Leave room to drag the window even when every tab can be reordered.
         let dragSpace: CGFloat = 80
         centre(tabs, x: tabsX, size: NSSize(width: max(bounds.width - dragSpace - tabsX, 0), height: TabStrip.height))
+    }
+
+    /// The switcher's title. Its image is the arrow, so the dot goes in the text.
+    static func title(_ name: String, dot: NSImage) -> NSAttributedString {
+        let attachment = NSTextAttachment()
+        attachment.image = dot
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        attachment.bounds = NSRect(
+            x: 0, y: (font.capHeight - dot.size.height) / 2, width: dot.size.width, height: dot.size.height)
+        let title = NSMutableAttributedString(attachment: attachment)
+        title.append(NSAttributedString(string: " " + name))
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        title.addAttributes(
+            [.font: font, .foregroundColor: NSColor.controlTextColor, .paragraphStyle: style],
+            range: NSRange(location: 0, length: title.length))
+        return title
     }
 
     /// The system greys out what's in a window's title bar while another one is in front.
