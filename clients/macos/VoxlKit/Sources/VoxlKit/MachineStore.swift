@@ -25,11 +25,56 @@ public struct Library: Codable, Equatable, Sendable {
     /// For telling apart file formats later.
     public var version = 1
     public var machines: [Machine] = []
-    /// Machines with a tab, in tab order.
+    /// Open machines, in tab order. Those with a window of their own keep their place.
     public var tabs: [UUID] = []
+    /// The main window's tab. Never one with a window of its own.
     public var selected: UUID?
+    /// Machines with a window of their own. Not saved, so they're tabs at the next launch.
+    public private(set) var expanded: [UUID] = []
+
+    private enum CodingKeys: CodingKey { case version, machines, tabs, selected }
 
     public init() {}
+
+    /// The tabs in the main window.
+    public var shown: [UUID] { tabs.filter { !expanded.contains($0) } }
+
+    /// Gives a tab a window of its own. The main window goes on with the one beside it.
+    public mutating func expand(_ id: UUID) {
+        guard let i = shown.firstIndex(of: id) else { return }
+        expanded.append(id)
+        if selected == id { selectNeighbour(of: i) }
+    }
+
+    /// Makes it a tab again, where it was. The main window stays with the tab it shows.
+    public mutating func putBack(_ id: UUID) {
+        guard let i = expanded.firstIndex(of: id) else { return }
+        expanded.remove(at: i)
+        if selected == nil { selected = id }
+    }
+
+    /// Closes a tab, or a machine with a window of its own.
+    public mutating func close(_ id: UUID) {
+        let i = shown.firstIndex(of: id)
+        tabs.removeAll { $0 == id }
+        expanded.removeAll { $0 == id }
+        if let i, selected == id { selectNeighbour(of: i) }
+    }
+
+    /// Moves a tab among those in the main window. The others' places stay theirs.
+    public mutating func moveTab(_ id: UUID, to index: Int) {
+        var order = shown
+        guard let i = order.firstIndex(of: id), i != index, order.indices.contains(index) else { return }
+        order.insert(order.remove(at: i), at: index)
+        var next = order.makeIterator()
+        tabs = tabs.map { expanded.contains($0) ? $0 : next.next()! }
+    }
+
+    /// The tab that was at `index` is gone.
+    private mutating func selectNeighbour(of index: Int) {
+        let shown = shown
+        selected = shown.isEmpty ? nil : shown[min(index, shown.count - 1)]
+    }
 
     /// Adds or changes a machine. A nil password leaves the saved one alone. Changes nothing
     /// if the password can't be saved.
