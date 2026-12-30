@@ -905,15 +905,19 @@ mod tests {
             OtherUser(unsafe { OwnedHandle::from_raw_handle(process.hProcess.0) })
         }
 
-        fn exit_code(&self) -> i32 {
+        /// Without blocking the runtime, which has yet to close this side's pipe handles.
+        async fn exit_code(&self) -> i32 {
             use std::os::windows::io::AsRawHandle;
             use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
             use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
-            let process = HANDLE(self.0.as_raw_handle());
-            let ended = unsafe { WaitForSingleObject(process, 30_000) };
-            assert_eq!(ended, WAIT_OBJECT_0, "still running");
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            let process = || HANDLE(self.0.as_raw_handle());
+            while unsafe { WaitForSingleObject(process(), 0) } != WAIT_OBJECT_0 {
+                assert!(std::time::Instant::now() < end, "still running");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let mut code = 0;
-            unsafe { GetExitCodeProcess(process, &mut code) }.unwrap();
+            unsafe { GetExitCodeProcess(process(), &mut code) }.unwrap();
             code as i32
         }
     }
@@ -939,7 +943,7 @@ mod tests {
         assert!(ask(&entry, &status).await.unwrap().is_some());
         let pipe = format!(r"\\.\pipe\voxl-{name}");
         let other = OtherUser::run(&exe, "VOXL_TEST_OTHER_CONNECT", &pipe);
-        assert_eq!(other.exit_code(), REFUSED);
+        assert_eq!(other.exit_code().await, REFUSED);
         assert!(ask(&entry, &status).await.unwrap().is_some());
 
         // The other way round: a command sends nothing to another user's pipe, even one
@@ -958,7 +962,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         assert!(e.to_string().contains("belongs to another user"), "{e}");
-        assert_eq!(other.exit_code(), REFUSED);
+        assert_eq!(other.exit_code().await, REFUSED);
         // A process that has just ended can keep its program locked for a moment.
         for _ in 0..50 {
             if std::fs::remove_dir_all(&shared).is_ok() {
