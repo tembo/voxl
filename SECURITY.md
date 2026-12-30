@@ -23,10 +23,12 @@ voxl runs with `--read-only`, type, click, use the clipboard and move files. So:
   so treat the link like the password. `--enable-basic-auth=false` turns the login off;
   only do that behind a proxy that signs people in itself.
 - **Paired devices:** each has its own random 256-bit key, accepted like the password but
-  only in a header, and only over HTTPS or from the same machine. A TLS proxy on the same
-  machine counts as the same machine, so make sure it doesn't take plain HTTP. voxl stores
-  only the keys' SHA-256. `voxl devices remove` disconnects a device. Commands reach a
-  running voxl over a local socket or pipe that only the same user can open.
+  only in a header, and only over HTTPS or from the same machine. Requests
+  through a proxy on the same machine count as coming from it, so a TLS proxy there must
+  not accept plain HTTP from other machines. voxl stores only the keys' SHA-256.
+  `voxl devices remove` disconnects a device, but doesn't keep it out with
+  `--enable-basic-auth=false`. Commands reach a running voxl over a local socket or pipe
+  that only the same user can open.
 - **Pairing:** only while `voxl pair` runs in a terminal, for at most 5 minutes, and only over
   TLS, four `/pair/` endpoints answer without signing in. A device gets a key once
   the code it shows is typed in that terminal. The code covers the certificate the device
