@@ -55,6 +55,7 @@ public actor MachineConnection {
     private let password: String
     private let timeout: Duration
     private let onStream: @Sendable (VideoStream) -> Void
+    private let onStreamEnd: @Sendable (_ stream: UInt64) -> Void
     private let decoder = VideoDecoder()
     /// The open socket, for sending from any thread. `NWConnection` keeps sends in order.
     private nonisolated let open = Mutex<NWConnection?>(nil)
@@ -69,21 +70,25 @@ public actor MachineConnection {
     /// The desktop as this socket last described it.
     private var hello: Hello?
     private var awaited: Awaited?
+    private var stream: UInt64?
     private var attempt = 0
     private var retry: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
 
-    /// `onStream` is called before any frame of that stream. `onFrame` is called on the
-    /// decoder's queue with the stripes that changed. Call `presented` when they're on screen.
+    /// `onStream` is called before any frame of that stream, `onStreamEnd` when its video stops
+    /// or the connection is gone. `onFrame` is called on the decoder's queue with the stripes
+    /// that changed. Call `presented` when they're all on screen.
     public init(
         machine: Machine, password: String, timeout: Duration = .seconds(10),
         onStream: @escaping @Sendable (VideoStream) -> Void,
+        onStreamEnd: @escaping @Sendable (_ stream: UInt64) -> Void = { _ in },
         onFrame: @escaping @Sendable (_ stream: UInt64, [DecodedStripe]) -> Void
     ) {
         self.machine = machine
         self.password = password
         self.timeout = timeout
         self.onStream = onStream
+        self.onStreamEnd = onStreamEnd
         queue = DispatchSerialQueue(label: "voxl.connection", qos: .userInteractive)
         (events, publish) = AsyncStream.makeStream()
         decoder.onFrame = onFrame
@@ -124,7 +129,7 @@ public actor MachineConnection {
         guard wantsVideo != on else { return }
         wantsVideo = on
         if hello != nil {
-            if on { startStream() } else { expect(nil) }
+            if on { startStream() } else { endStream() }
         }
         send(.video(on))
         if on, state == .unreachable || state == .notRunning || state == .reconnecting { retryNow() }
@@ -266,6 +271,7 @@ public actor MachineConnection {
     private func startStream() {
         guard let hello else { return }
         let stream = VideoStream(hello)
+        self.stream = stream.id
         onStream(stream)
         decoder.reset(stream: stream.id)
         publish.yield(.stream(stream.id))
@@ -277,10 +283,16 @@ public actor MachineConnection {
         }
     }
 
+    private func endStream() {
+        expect(nil)
+        if let stream { onStreamEnd(stream) }
+        stream = nil
+    }
+
     // MARK: Losing it
 
     private func drop() {
-        expect(nil)
+        endStream()
         hello = nil
         open.withLock { $0 = nil }
         socket?.stateUpdateHandler = nil

@@ -159,4 +159,47 @@ import VoxlProtocol
         #expect(server.connections == 2)
         await client.connection.stop()
     }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [0, 1])
+    func anIncompleteFirstDrawKeepsTheTimeoutArmed(stripes: Int) async throws {
+        let server = try Server(hello: #"{"t":"hello","w":640,"h":480,"stripes":[[0,240],[240,240]]}"#)
+        let client = await Client(try await server.machine(), video: true, timeout: .milliseconds(400))
+        var canvas = StreamCanvas<Int>()
+        /// What the renderer does when a draw is over.
+        func draw(_ stream: VideoStream, stripes: Int) async {
+            canvas.begin(stream)
+            for i in 0..<2 { canvas.add(i, stripe: i, stream: stream.id) }
+            if canvas.drew(stream: stream.id, stripes: stripes, completed: true) == .presented {
+                await client.connection.presented(stream: stream.id)
+            }
+        }
+        await draw(try await client.nextStream(), stripes: stripes)
+        // Never whole, so the connection is tried again. The next one gets there in time.
+        let second = try await client.nextStream()
+        #expect(server.connections == 2)
+        await draw(second, stripes: stripes)
+        await draw(second, stripes: 2)
+        try await Task.sleep(for: .milliseconds(1200))
+        #expect(server.connections == 2)
+        await client.connection.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aStreamEndsWhenItIsHiddenOrTheConnectionStops() async throws {
+        let server = try Server(hello: Self.hello)
+        let (streams, begin) = AsyncStream<UInt64>.makeStream()
+        let ended = Mutex<[UInt64]>([])
+        let connection = MachineConnection(
+            machine: try await server.machine(), password: "synthetic", onStream: { begin.yield($0.id) },
+            onStreamEnd: { id in ended.withLock { $0.append(id) } }, onFrame: { _, _ in })
+        await connection.setVideo(true)
+        await connection.start()
+        var next = streams.makeAsyncIterator()
+        let first = try #require(await next.next())
+        await connection.setVideo(false)
+        #expect(ended.withLock { $0 } == [first])
+        await connection.setVideo(true)
+        let second = try #require(await next.next())
+        await connection.stop()
+        #expect(ended.withLock { $0 } == [first, second])
+    }
 }

@@ -25,6 +25,18 @@ public struct StreamCanvas<Picture> {
     public private(set) var stream: VideoStream?
     private var pictures: [Int: Picture] = [:]
     private var isPresented = false
+    private var isEnded = false
+    private var isRetryPending = false
+
+    /// What to do after a draw.
+    public enum AfterDrawing: Equatable, Sendable {
+        case nothing
+        /// The stream's first whole picture went to the display.
+        case presented
+        /// The first picture isn't whole yet, and on a still screen no frame would come to
+        /// draw it with. Ask `retry` after this many seconds.
+        case retry(after: Double)
+    }
 
     public init() {}
 
@@ -34,6 +46,8 @@ public struct StreamCanvas<Picture> {
         stream = new
         pictures.removeAll()
         isPresented = false
+        isEnded = false
+        isRetryPending = false
     }
 
     /// Takes a decoded stripe. False if it's from another stream or not in this one's layout.
@@ -50,14 +64,30 @@ public struct StreamCanvas<Picture> {
         return stream.stripes.indices.compactMap { pictures[$0] }
     }
 
-    /// A picture of this stream went to the screen. True only the first time.
-    public mutating func presented(stream id: UInt64) -> Bool {
-        guard stream?.id == id, !isPresented else { return false }
-        isPresented = true
-        return true
+    /// A draw of this stream is over: how many stripes it had, and whether the GPU finished
+    /// it. Only matters until the first whole picture.
+    public mutating func drew(stream id: UInt64, stripes: Int, completed: Bool) -> AfterDrawing {
+        guard let stream, stream.id == id, !isPresented, !isEnded else { return .nothing }
+        if completed, stripes == stream.stripes.count {
+            isPresented = true
+            return .presented
+        }
+        guard picture != nil, !isRetryPending else { return .nothing }
+        isRetryPending = true
+        return .retry(after: 0.1)
     }
 
-    public var needsPresenting: Bool { !isPresented && picture != nil }
+    /// The time for a retry has come. False if there's no use for it any more.
+    public mutating func retry(stream id: UInt64) -> Bool {
+        guard stream?.id == id else { return false }
+        isRetryPending = false
+        return !isPresented && !isEnded
+    }
+
+    /// Video stopped or the connection is gone, so nobody waits for the first picture.
+    public mutating func end(stream id: UInt64) {
+        if stream?.id == id { isEnded = true }
+    }
 }
 
 /// Whether what's on screen is the machine as it is now. The stream's start and its first

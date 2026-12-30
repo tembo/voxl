@@ -193,7 +193,8 @@ final class MachineSession: Identifiable {
         wasLive = false
         enter(.connecting)
         let connection = MachineConnection(
-            machine: machine, password: password, onStream: view.renderer.begin, onFrame: view.renderer.show)
+            machine: machine, password: password, onStream: view.renderer.begin,
+            onStreamEnd: view.renderer.end, onFrame: view.renderer.show)
         self.connection = connection
         view.send = { [weak connection] in connection?.send($0) }
         events = Task { [weak self] in
