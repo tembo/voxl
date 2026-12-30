@@ -127,13 +127,22 @@ final class TabStrip: NSView {
     fileprivate var hasOthers: Bool { tabs.count > 1 }
 
     fileprivate func press(_ tab: TabButton, _ event: NSEvent) {
+        // A lone tab has nowhere to move. Let the title bar handle dragging and double-clicks.
+        guard hasOthers else {
+            superview?.mouseDown(with: event)
+            return
+        }
         model.select(tab.id)
         drag = (tab, tab.frame.minX, event.locationInWindow.x, false)
     }
 
     /// The tab follows the pointer, and takes a neighbour's place once it's past its middle.
     fileprivate func dragged(_ event: NSEvent) {
-        guard var drag, tabs.count > 1 else { return }
+        guard var drag else {
+            superview?.mouseDragged(with: event)
+            return
+        }
+        guard tabs.count > 1 else { return }
         let travel = event.locationInWindow.x - drag.mouseX
         guard drag.moved || abs(travel) > 3 else { return }
         drag.moved = true
@@ -145,8 +154,11 @@ final class TabStrip: NSView {
         update()
     }
 
-    fileprivate func released() {
-        guard let drag else { return }
+    fileprivate func released(_ event: NSEvent) {
+        guard let drag else {
+            superview?.mouseUp(with: event)
+            return
+        }
         self.drag = nil
         drag.tab.layer?.zPosition = 0
         if drag.moved { place(animated: true) }
@@ -246,7 +258,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
 
     // MARK: Mouse
 
-    /// Dragging a tab moves the tab, not the window.
+    /// The strip decides whether a drag reorders tabs or moves the window.
     override var mouseDownCanMoveWindow: Bool { false }
     /// The whole tab is one target, except for the close button.
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -255,9 +267,10 @@ private final class TabButton: NSView, NSMenuItemValidation {
     }
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { !strip.hasOthers }
     override func mouseDown(with event: NSEvent) { strip.press(self, event) }
     override func mouseDragged(with event: NSEvent) { strip.dragged(event) }
-    override func mouseUp(with event: NSEvent) { strip.released() }
+    override func mouseUp(with event: NSEvent) { strip.released(event) }
 
     override func accessibilityPerformPress() -> Bool {
         strip.select(self)

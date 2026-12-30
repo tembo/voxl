@@ -64,14 +64,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item.tag = tag
             return item
         }
-        menu("voxl Desktop", [
-            item("About voxl Desktop", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
+        menu("voxl", [
+            item("About voxl", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
             .separator(),
-            item("Hide voxl Desktop", #selector(NSApplication.hide(_:)), "h"),
+            item("Hide voxl", #selector(NSApplication.hide(_:)), "h"),
             item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
             item("Show All", #selector(NSApplication.unhideAllApplications(_:))),
             .separator(),
-            item("Quit voxl Desktop", #selector(NSApplication.terminate(_:)), "q"),
+            item("Quit voxl", #selector(NSApplication.terminate(_:)), "q"),
         ])
         menu("Machine", [
             item("Add Machine…", #selector(addMachine), "t"),

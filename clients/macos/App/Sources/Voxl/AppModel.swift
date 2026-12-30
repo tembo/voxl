@@ -11,9 +11,11 @@ final class AppModel {
 
     private let network = NearbyMachines()
     @ObservationIgnored private let store: MachineStore
+    @ObservationIgnored let secrets: any SecretStore
 
-    init(store: MachineStore = .standard) {
+    init(store: MachineStore = .standard, secrets: any SecretStore = Keychain()) {
         self.store = store
+        self.secrets = secrets
         library = store.load()
         let known = Set(library.machines.map(\.id))
         library.tabs.removeAll { !known.contains($0) }
@@ -78,37 +80,40 @@ final class AppModel {
 
     // MARK: Machines
 
-    /// Saves a new or changed machine, reconnecting if it's open. False if the Keychain
-    /// refused the password, in which case nothing changed.
-    func save(_ machine: Machine, password: String) -> Bool {
-        guard Secrets.setPassword(password, for: machine.id) else { return false }
-        if let i = library.machines.firstIndex(where: { $0.id == machine.id }) {
-            library.machines[i] = machine
-            sessions[machine.id]?.connect(to: machine, password: password)
-        } else {
-            library.machines.append(machine)
-        }
+    /// Saves a new or changed machine, reconnecting if it's open. A nil password leaves the
+    /// saved one alone. Changes nothing if the Keychain refuses.
+    func save(_ machine: Machine, password: String?) throws {
+        try library.save(machine, password: password, in: secrets)
+        reconnect(machine, password: password)
         save()
-        return true
     }
 
-    func remove(_ id: UUID) {
+    /// Deletes a machine and its password. Changes nothing if the Keychain refuses.
+    func remove(_ id: UUID) throws {
+        try library.remove(id, in: secrets)
         close(id)
-        library.machines.removeAll { $0.id == id }
-        Secrets.setPassword("", for: id)
         save()
     }
 
-    func setPassword(_ password: String, for id: UUID) {
+    func setPassword(_ password: String, for id: UUID) throws {
         guard let machine = library.machines.first(where: { $0.id == id }) else { return }
-        _ = save(machine, password: password)
+        try save(machine, password: password)
     }
 
     /// The user accepted the certificate the machine shows now.
     func trust(_ fingerprint: String, for id: UUID) {
-        guard var machine = library.machines.first(where: { $0.id == id }) else { return }
-        machine.certificate = fingerprint
-        _ = save(machine, password: Secrets.password(for: id) ?? "")
+        guard let machine = library.trust(fingerprint, for: id) else { return }
+        reconnect(machine, password: nil)
+        save()
+    }
+
+    private func reconnect(_ machine: Machine, password: String?) {
+        guard let session = sessions[machine.id] else { return }
+        if let password = password ?? session.password {
+            session.connect(to: machine, password: password)
+        } else {
+            loadPassword(for: session)
+        }
     }
 
     private func startSession(_ machine: Machine) {
@@ -120,17 +125,33 @@ final class AppModel {
             library.machines[i].os = os
             save()
         }
+        session.loadPassword = { [weak self, weak session] in
+            if let self, let session { loadPassword(for: session) }
+        }
         sessions[id] = session
-        Task {
+        loadPassword(for: session)
+    }
+
+    /// Gets the password from the Keychain, then connects. Not without one if it can't be read.
+    private func loadPassword(for session: MachineSession) {
+        let id = session.id
+        library.machines.first { $0.id == id }.map(session.waitForPassword)
+        Task { [secrets] in
             // Off the main thread: the Keychain may stop to ask the user first.
-            let password = await Task.detached { Secrets.password(for: id) }.value ?? ""
+            let password = await Task.detached { Result { try secrets.password(for: id) } }.value
             // Unless the tab was closed, or a new password was saved, in the meantime.
-            if sessions[id] === session, !session.isStarted { session.connect(to: machine, password: password) }
+            guard sessions[id] === session, !session.isStarted,
+                  let machine = library.machines.first(where: { $0.id == id })
+            else { return }
+            switch password {
+            case .success(let password): session.connect(to: machine, password: password ?? "")
+            case .failure(let error): session.passwordFailed(error)
+            }
         }
     }
 
     private func save() {
-        do { try store.save(library) } catch { NSLog("voxl Desktop: couldn't save the machine list: %@", "\(error)") }
+        do { try store.save(library) } catch { NSLog("voxl: couldn't save the machine list: %@", "\(error)") }
     }
 }
 
@@ -139,13 +160,18 @@ final class AppModel {
 final class MachineSession: Identifiable {
     private(set) var machine: Machine
     private(set) var state = ConnectionState.connecting
-    /// A picture has been shown.
-    private(set) var hasPicture = false
+    private var readiness = StreamReadiness()
+    /// It showed its desktop before, so it's coming back rather than new.
+    private(set) var wasLive = false
     /// The desktop's size in pixels, once known.
     private(set) var desktop = CGSize(width: 16, height: 10)
 
     @ObservationIgnored let view = StreamView()
     @ObservationIgnored var onPlatform: ((String) -> Void)?
+    /// Reads the password again and connects.
+    @ObservationIgnored var loadPassword: (() -> Void)?
+    /// The one in use; nil until it's read from the Keychain.
+    @ObservationIgnored private(set) var password: String?
     @ObservationIgnored private var connection: MachineConnection?
     @ObservationIgnored private var events: Task<Void, Never>?
     @ObservationIgnored private var isVisible = false
@@ -155,19 +181,31 @@ final class MachineSession: Identifiable {
     init(machine: Machine) {
         self.machine = machine
         id = machine.id
-        view.onFirstFrame = { [weak self] in self?.hasPicture = true }
+        view.onPresented = { [weak self] stream in
+            guard let self else { return }
+            readiness.presented(stream)
+            if isLive { wasLive = true }
+            if let connection { Task { await connection.presented(stream: stream) } }
+        }
     }
 
     var isStarted: Bool { connection != nil }
-    var isLive: Bool { state == .connected && hasPicture }
+    var isLive: Bool { state == .connected && readiness.hasPicture }
+    /// The desktop on screen is the machine as it is now, so clicks land where they should.
+    var takesInput: Bool { state == .connected && readiness.takesInput }
 
     func connect(to machine: Machine, password: String) {
         stop()
         self.machine = machine
-        state = .connecting
-        let connection = MachineConnection(machine: machine, password: password, onFrame: view.renderer.show)
+        self.password = password
+        wasLive = false
+        enter(.connecting)
+        let connection = MachineConnection(
+            machine: machine, password: password, onStream: view.renderer.begin,
+            onStreamEnd: view.renderer.end, onFrame: view.renderer.show)
         self.connection = connection
         view.send = { [weak connection] in connection?.send($0) }
+        view.sendClipboardImage = { [weak connection] in connection?.sendClipboardImage($0) }
         events = Task { [weak self] in
             for await event in connection.events { self?.handle(event) }
         }
@@ -181,26 +219,44 @@ final class MachineSession: Identifiable {
     func stop() {
         view.releaseKeys()
         view.send = nil
+        view.sendClipboardImage = nil
         events?.cancel()
         if let connection { Task { await connection.stop() } }
         connection = nil
     }
 
+    func waitForPassword(of machine: Machine) {
+        self.machine = machine
+        enter(.connecting)
+    }
+
+    func passwordFailed(_ error: any Error) { enter(.passwordUnavailable(error.localizedDescription)) }
+
     func setVisible(_ on: Bool) {
         guard isVisible != on else { return }
         isVisible = on
+        // What's on screen when it's shown again is from before.
+        readiness.paused()
         if !on { view.releaseKeys() }
         if let connection { Task { await connection.setVideo(on) } }
     }
 
     func retry() {
-        if let connection { Task { await connection.retryNow() } }
+        if let connection { Task { await connection.retryNow() } } else if state.needsUser { loadPassword?() }
+    }
+
+    private func enter(_ new: ConnectionState) {
+        state = new
+        if new != .connected { readiness.disconnected() }
     }
 
     private func handle(_ event: MachineConnection.Event) {
         switch event {
         case .state(let new):
-            state = new
+            enter(new)
+            if isLive { wasLive = true }
+        case .stream(let stream):
+            readiness.began(stream)
         case .hello(let hello):
             view.show(hello)
             desktop = CGSize(width: hello.width, height: hello.height)

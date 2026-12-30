@@ -14,8 +14,8 @@ public struct DecodedStripe: @unchecked Sendable {
 /// Turns video messages into whole decoded frames. Runs on its own queue, so a slow frame
 /// doesn't hold up input or pings on the connection.
 final class VideoDecoder: @unchecked Sendable {
-    /// A frame's stripes, ready to show.
-    var onFrame: (@Sendable ([DecodedStripe]) -> Void)?
+    /// A frame's stripes, ready to show, and the stream they belong to.
+    var onFrame: (@Sendable (_ stream: UInt64, [DecodedStripe]) -> Void)?
     /// Acks, and requests for a keyframe.
     var onCommand: (@Sendable (Command) -> Void)?
 
@@ -30,15 +30,17 @@ final class VideoDecoder: @unchecked Sendable {
 
     // Everything below is only touched on `queue`.
     private let queue = DispatchQueue(label: "voxl.decode", qos: .userInteractive)
+    private var stream: UInt64 = 0
     private var stripes: [Int: Stripe] = [:]
     private var assembler = FrameAssembler<DecodedStripe>()
     private var askedForKeyframe = ContinuousClock.now - .seconds(1)
 
     deinit { for s in stripes.values { s.session.map(VTDecompressionSessionInvalidate) } }
 
-    /// Starts over: after a hello, or when video is switched on again.
-    func reset() {
+    /// Starts over for a new stream.
+    func reset(stream: UInt64) {
         queue.async { [self] in
+            self.stream = stream
             for s in stripes.values { s.session.map(VTDecompressionSessionInvalidate) }
             stripes.removeAll()
             assembler.reset()
@@ -52,7 +54,7 @@ final class VideoDecoder: @unchecked Sendable {
             if pixels == nil { requestKeyframe() }
             let part = pixels.map { DecodedStripe(index: packet.stripe, y: packet.y, pixels: $0) }
             for frame in assembler.finish(frame: packet.frame, part: part) {
-                if !frame.parts.isEmpty { onFrame?(frame.parts) }
+                if !frame.parts.isEmpty { onFrame?(stream, frame.parts) }
                 // Sent once decoded, shown or not: the server measures this Mac's pace by it.
                 onCommand?(.ack(frame.id))
             }

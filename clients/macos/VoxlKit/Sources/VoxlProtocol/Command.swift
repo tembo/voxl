@@ -15,6 +15,7 @@ public enum Command: Equatable, Sendable {
     case key(UInt32, down: Bool)
     /// Lets go of every key and button.
     case releaseAll
+    case clipboard(String)
 
     public var text: String {
         switch self {
@@ -27,6 +28,7 @@ public enum Command: Equatable, Sendable {
         case .scroll(let dx, let dy): "sp,\(Self.tenths(dx)),\(Self.tenths(dy))"
         case .key(let keysym, let down): "k,\(keysym),\(down ? 1 : 0)"
         case .releaseAll: "r"
+        case .clipboard(let text): "c,\(text)"
         }
     }
 

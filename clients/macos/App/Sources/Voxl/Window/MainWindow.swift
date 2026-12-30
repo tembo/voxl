@@ -73,7 +73,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     /// Brings the window in line with the machines, now and whenever one of them changes.
     private func refresh() {
         withObservationTracking {
-            title = model.selected?.machine.name ?? "voxl Desktop"
+            title = model.selected?.machine.name ?? "voxl"
             fillSwitcher()
             showVideo()
             fit()
@@ -164,15 +164,23 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
     func add(_ machine: NearbyMachine) { edit(nil, draft: MachineDraft(address: machine.address, name: machine.name)) }
 
-    /// Shows the machine a link is for. A new one is only filled in, never added or
-    /// contacted by the link itself, and a saved one keeps its password.
+    /// Shows the machine a link is for. Any web page can open one, so the link itself never
+    /// adds or contacts a machine, and a saved one keeps its password.
     func open(_ link: URL) {
         guard let address = ServerAddress(link.absoluteString) else { return }
         makeKeyAndOrderFront(nil)
-        if let machine = model.machine(at: address) {
-            model.select(machine.id)
-        } else {
-            edit(nil, draft: MachineDraft(address: address, isLink: true))
+        guard let machine = model.machine(at: address) else {
+            return edit(nil, draft: MachineDraft(address: address, isLink: true))
+        }
+        if model.sessions[machine.id] != nil { return model.select(machine.id) }
+        guard attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Connect to “\(machine.name)”?"
+        alert.informativeText = "A link asked to open this machine. Its saved password will be used."
+        alert.addButton(withTitle: "Connect")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: self) { [weak self] answer in
+            if answer == .alertFirstButtonReturn { self?.model.select(machine.id) }
         }
     }
 
@@ -184,8 +192,18 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         alert.addButton(withTitle: "Remove").hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: self) { [weak self] answer in
-            if answer == .alertFirstButtonReturn { self?.model.remove(machine.id) }
+            guard answer == .alertFirstButtonReturn, let self else { return }
+            do { try model.remove(machine.id) } catch { show(error, "“\(machine.name)” Wasn’t Removed") }
         }
+    }
+
+    private func show(_ error: any Error, _ title: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = error.localizedDescription
+        // After the sheet that led here is gone.
+        DispatchQueue.main.async { alert.beginSheetModal(for: self) }
     }
 
     // MARK: Switcher
@@ -246,7 +264,7 @@ extension ConnectionState {
         switch self {
         case .connected: .systemGreen
         case .connecting, .reconnecting: .systemYellow
-        case .wrongPassword, .unknownCertificate, .refused: .systemOrange
+        case .wrongPassword, .unknownCertificate, .passwordUnavailable, .refused: .systemOrange
         case .disconnected, .unreachable, .notRunning: .systemGray
         }
     }
@@ -266,6 +284,7 @@ extension ConnectionState {
         case .notRunning: "voxl Not Running"
         case .wrongPassword: "Password Needed"
         case .unknownCertificate: "Certificate Changed"
+        case .passwordUnavailable: "Password Unavailable"
         case .refused: "Connection Refused"
         }
     }

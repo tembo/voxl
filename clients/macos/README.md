@@ -1,12 +1,12 @@
-# voxl Desktop for macOS
+# voxl for macOS
 
 A native Mac app for voxl: every machine is a tab, one keystroke away. Swift, AppKit and
 SwiftUI, VideoToolbox and Metal; no web views and no dependencies. It needs macOS 15 and
 speaks the same WebSocket protocol as the browser client, so any voxl server works.
 
 ```sh
-./build.sh                     # makes "build/voxl Desktop.app" (built with Xcode 27; needs Swift 6)
-open "build/voxl Desktop.app"
+./build.sh                     # makes "build/voxl.app" (built with Xcode 27; needs Swift 6)
+open "build/voxl.app"
 cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 ```
 
@@ -35,17 +35,27 @@ to a certificate of yours to avoid that.
   the margin stays thin. In full screen or tiled, a different shape leaves black beside it.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
   when they're shown. Closing a tab disconnects; the machine stays in the switcher.
+- Each hello and each `v,1` starts a new `VideoStream`. The mouse and keyboard work once a
+  picture of the current one is on screen. If the hello or that picture takes over 10
+  seconds, the app reconnects. A hidden tab only waits for the hello.
+- `r` (release all) lets go of every viewer's keys and buttons, so a tab only sends it while
+  it holds some itself.
 - While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab
   and ⌃⌘F. Everything else goes to the machine, including ⌘W. On Linux and Windows
   machines the left ⌘ is Control and the right ⌘ is Super.
+- With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
+  remote clipboard and pastes it. Use left ⌘⇧V in Linux terminals. Control shortcuts use
+  the remote clipboard directly. The app does not sync the Mac clipboard in the background.
 - Machines started with `voxl --advertise` show up under "On This Network" in the switcher
   and the add sheet, and as buttons when no tab is open. Anyone on the network can announce
   a machine, so choosing one only fills in its address. That's an IP address, because voxl
   doesn't answer to its `.local` name; if it changes, the machine is listed as new.
 - `voxl://host:port/?token=<password>` opens the add sheet filled in. It's voxl's sign-in link
   with another scheme, and pasting either into Address works too. For a saved machine, the
-  link opens its tab and the password in it is ignored.
-- Passwords are in the Keychain. The machine list is in
+  password in it is ignored, and the app asks before it connects if there's no tab open.
+- Passwords are in the Keychain. If it can't be read, the app says so and doesn't connect.
+  The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.
 - A self-signed certificate (`--tls`) is shown once, then pinned. If it changes, the app
-  asks before it sends the password.
+  shows the old and new fingerprints and asks before it sends the password. It also asks
+  before a password goes to an unencrypted address, even one that doesn't answer yet.

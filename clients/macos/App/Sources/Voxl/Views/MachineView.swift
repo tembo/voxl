@@ -22,7 +22,9 @@ struct MachineView: View {
             // Every tab keeps its view, so a machine's last picture is there at once.
             ForEach(model.tabs) { session in
                 let isShown = session === selected && session.isLive
-                StreamHost(session: session, isSelected: session === selected)
+                StreamHost(
+                    view: session.view, hasKeyboard: session === selected && session.state == .connected,
+                    takesInput: session === selected && session.takesInput)
                     .clipShape(shape)
                     .overlay { shape.strokeBorder(Self.hairline, lineWidth: 1).allowsHitTesting(false) }
                     .aspectRatio(session.desktop, contentMode: .fit)
@@ -60,21 +62,23 @@ struct MachineView: View {
 }
 
 /// Puts a machine's stream view in the window, and gives it the mouse and keyboard while
-/// it's selected and connected.
+/// it's selected and shows the machine as it is now.
 private struct StreamHost: NSViewRepresentable {
-    let session: MachineSession
-    let isSelected: Bool
+    let view: StreamView
+    /// From when it's connected, so that keys pressed before there's a picture go nowhere
+    /// instead of making the window beep.
+    let hasKeyboard: Bool
+    /// Hidden tabs are still in the window, where AppKit tells them about the mouse.
+    let takesInput: Bool
 
-    func makeNSView(context: Context) -> StreamView { session.view }
+    func makeNSView(context: Context) -> StreamView { view }
 
     func updateNSView(_ view: StreamView, context: Context) {
-        // Hidden tabs are still in the window, where AppKit tells them about the mouse.
-        let takesInput = isSelected && session.state == .connected
         view.acceptsInput = takesInput
         // After this update: the window isn't set on the first one.
         DispatchQueue.main.async {
             guard let window = view.window else { return }
-            if takesInput {
+            if hasKeyboard {
                 if window.firstResponder !== view { window.makeFirstResponder(view) }
             } else if window.firstResponder === view {
                 window.makeFirstResponder(nil)

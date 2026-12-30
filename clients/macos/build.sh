@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds "build/voxl Desktop.app". SIGN_IDENTITY picks a certificate; the default is an
+# Builds "build/voxl.app". SIGN_IDENTITY picks a certificate; the default is an
 # ad-hoc signature, which is fine for running it on this Mac.
 set -euo pipefail
 cd "${0:A:h}"
@@ -7,7 +7,7 @@ cd "${0:A:h}"
 swift build -c release
 bin="$(swift build -c release --show-bin-path)/Voxl"
 
-app="build/voxl Desktop.app"
+app="build/voxl.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # SwiftPM records the oldest macOS it runs on as the SDK too, and AppKit goes by that to
