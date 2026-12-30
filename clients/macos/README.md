@@ -35,10 +35,17 @@ to a certificate of yours to avoid that.
   the margin stays thin. In full screen or tiled, a different shape leaves black beside it.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
   when they're shown. Closing a tab disconnects; the machine stays in the switcher.
+- Each hello and each `v,1` starts a new `VideoStream`. The mouse and keyboard work once a
+  picture of the current one is on screen. If the hello or that picture takes over 10
+  seconds, the app reconnects. A hidden tab only waits for the hello.
+- `r` (release all) lets go of every viewer's keys and buttons, so a tab only sends it while
+  it holds some itself.
 - While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab
   and ⌃⌘F. Everything else goes to the machine, including ⌘W. On Linux and Windows
   machines the left ⌘ is Control and the right ⌘ is Super.
-- Passwords are in the Keychain. The machine list is in
+- Passwords are in the Keychain. If it can't be read, the app says so and doesn't connect.
+  The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.
 - A self-signed certificate (`--tls`) is shown once, then pinned. If it changes, the app
-  asks before it sends the password.
+  shows the old and new fingerprints and asks before it sends the password. It also asks
+  before a password goes to an unencrypted address, even one that doesn't answer yet.

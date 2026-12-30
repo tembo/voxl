@@ -7,36 +7,34 @@ struct MachineEditor: View {
     let model: AppModel
     /// The machine to change; nil adds one.
     let existing: Machine?
-    /// Called with the machine that was saved, or nil if it was cancelled.
-    let onClose: (UUID?) -> Void
 
     private enum Field { case address, password, name }
-    /// What the user has to agree to before a password is sent.
-    private enum Question {
-        case certificate(ServerProbe.Found)
-        case unprotected(ServerProbe.Found)
-    }
-
     @State private var address = ""
     @State private var password = ""
     @State private var name = ""
-    @State private var isBusy = false
-    @State private var problem: String?
-    @State private var question: Question?
+    @State private var editing: MachineForm
     @FocusState private var focus: Field?
+
+    init(model: AppModel, existing: Machine?, onClose: @escaping @MainActor (UUID?) -> Void) {
+        self.model = model
+        self.existing = existing
+        _editing = State(initialValue: MachineForm(existing: existing, save: model.save, onClose: onClose))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            switch question {
+            switch editing.question {
             case nil: form
-            case .certificate(let found): certificate(found)
-            case .unprotected(let found): unprotected(found)
+            case .certificate(let change): certificate(change)
+            case .unencrypted(let host): unencrypted(host)
             }
         }
         .frame(width: 440)
         .fixedSize()
-        .onExitCommand { onClose(nil) }
+        .onExitCommand(perform: editing.cancel)
         .onAppear(perform: fill)
+        .onChange(of: [address, password, name], editing.edited)
+        .onDisappear(perform: editing.close)
     }
 
     // MARK: Steps
@@ -54,7 +52,7 @@ struct MachineEditor: View {
             } header: {
                 Text(existing == nil ? "Add Machine" : "Edit Machine")
             } footer: {
-                if let problem {
+                if let problem = editing.problem {
                     Label(problem, systemImage: "exclamationmark.triangle.fill")
                         .symbolRenderingMode(.multicolor)
                         .fixedSize(horizontal: false, vertical: true)
@@ -66,45 +64,53 @@ struct MachineEditor: View {
         .autocorrectionDisabled()
         .onSubmit(submit)
         buttons {
-            if isBusy { ProgressView().controlSize(.small) }
-            Button("Cancel", role: .cancel) { onClose(nil) }.keyboardShortcut(.cancelAction)
+            if editing.isBusy { ProgressView().controlSize(.small) }
+            Button("Cancel", role: .cancel, action: editing.cancel).keyboardShortcut(.cancelAction)
             Button(existing == nil ? "Add" : "Save", action: submit)
                 .keyboardShortcut(.defaultAction)
-                .disabled(ServerAddress(address) == nil || isBusy)
+                .disabled(ServerAddress(address) == nil || editing.isBusy)
         }
     }
 
-    @ViewBuilder private func certificate(_ found: ServerProbe.Found) -> some View {
+    @ViewBuilder private func certificate(_ change: CertificateChange) -> some View {
         Form {
             Section {
-                LabeledContent("SHA-256") {
-                    Text(found.certificate ?? "").font(.caption.monospaced()).textSelection(.enabled)
-                }
+                if let trusted = change.trusted { fingerprint("Trusted", trusted) }
+                fingerprint(change.trusted == nil ? "SHA-256" : "Now", change.presented)
             } header: {
-                Text("Trust This Machine?")
-                Text("“\(found.url.host() ?? "")” uses a certificate it made itself. voxl Desktop will remember it and warn you if it changes.")
+                Text(change.title)
+                Text(change.explanation)
             }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         buttons {
-            Button("Back", role: .cancel) { question = nil }.keyboardShortcut(.cancelAction)
-            Button("Trust") { save(found) }.keyboardShortcut(.defaultAction)
+            Button("Back", role: .cancel, action: editing.back).keyboardShortcut(.cancelAction)
+            // A changed certificate isn't the default answer.
+            if change.trusted == nil {
+                Button("Trust", action: editing.confirm).keyboardShortcut(.defaultAction)
+            } else {
+                Button("Trust New Certificate", action: editing.confirm)
+            }
         }
     }
 
-    @ViewBuilder private func unprotected(_ found: ServerProbe.Found) -> some View {
+    private func fingerprint(_ title: String, _ value: String) -> some View {
+        LabeledContent(title) { Text(value).font(.caption.monospaced()).textSelection(.enabled) }
+    }
+
+    @ViewBuilder private func unencrypted(_ host: String) -> some View {
         Form {
             Section {} header: {
                 Text("Connection Isn’t Encrypted")
-                Text("Others on the network can read the password and see the screen of “\(found.url.host() ?? "")”. Start voxl with --tls to protect it. Tailscale connections are already encrypted.")
+                Text("Others on the network can read the password and see the screen of “\(host)”. Start voxl with --tls to protect it. Tailscale connections are already encrypted.")
             }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         buttons {
-            Button("Back", role: .cancel) { question = nil }.keyboardShortcut(.cancelAction)
-            Button("Connect Anyway") { save(found) }
+            Button("Back", role: .cancel, action: editing.back).keyboardShortcut(.cancelAction)
+            Button("Connect Anyway", action: editing.confirm)
         }
     }
 
@@ -122,7 +128,7 @@ struct MachineEditor: View {
         if let existing {
             address = existing.url.absoluteString
             name = existing.name
-            password = Secrets.password(for: existing.id) ?? ""
+            password = editing.loadPassword(from: model.secrets)
         }
         focus = .address
     }
@@ -134,49 +140,5 @@ struct MachineEditor: View {
         address = url.absoluteString
     }
 
-    private func submit() {
-        guard !isBusy, let parsed = ServerAddress(address) else { return }
-        isBusy = true
-        problem = nil
-        Task {
-            let found = await ServerProbe.find(parsed)
-            isBusy = false
-            guard let found else {
-                if existing != nil, let url = parsed.candidates.first {
-                    // It may just be asleep: keep the change.
-                    return save(url: url, certificate: known(at: url))
-                }
-                problem = "No voxl found at \(parsed.host). Check that it’s running there and that this Mac can reach it."
-                return
-            }
-            if let certificate = found.certificate, certificate != known(at: found.url) {
-                question = .certificate(found)
-            } else if found.isUnprotected {
-                question = .unprotected(found)
-            } else {
-                save(found)
-            }
-        }
-    }
-
-    /// The certificate already accepted for this machine, unless the host changed.
-    private func known(at url: URL) -> String? {
-        existing?.url.host() == url.host() ? existing?.certificate : nil
-    }
-
-    private func save(_ found: ServerProbe.Found) { save(url: found.url, certificate: found.certificate) }
-
-    private func save(url: URL, certificate: String?) {
-        let typed = name.trimmingCharacters(in: .whitespaces)
-        var machine = existing ?? Machine(name: "", url: url)
-        machine.name = typed.isEmpty ? ServerAddress(url.absoluteString)?.suggestedName ?? "Machine" : typed
-        machine.url = url
-        machine.certificate = certificate
-        guard model.save(machine, password: password) else {
-            question = nil
-            problem = "The Keychain didn’t save the password, so nothing was changed."
-            return
-        }
-        onClose(machine.id)
-    }
+    private func submit() { editing.submit(address: address, name: name, password: password) }
 }

@@ -8,6 +8,8 @@ struct StateView: View {
     /// Connecting is usually quick, so its message only shows after a moment.
     @State private var isSlow = false
     @State private var password = ""
+    /// The Keychain didn't save the password.
+    @State private var problem: String?
     @FocusState private var isPasswordFocused: Bool
 
     var body: some View {
@@ -23,10 +25,10 @@ struct StateView: View {
     @ViewBuilder private var content: some View {
         let name = session.machine.name
         switch session.state {
+        case .connected where session.wasLive, .reconnecting:
+            waiting("Reconnecting to “\(name)”…")
         case .connected, .connecting, .disconnected:
             waiting("Connecting to “\(name)”…")
-        case .reconnecting:
-            waiting("Reconnecting to “\(name)”…")
         case .unreachable:
             message("“\(name)” Isn’t Responding", "wifi.exclamationmark",
                     "It may be asleep, turned off or on another network.") {
@@ -38,7 +40,7 @@ struct StateView: View {
                 Button("Try Again") { session.retry() }
             }
         case .wrongPassword:
-            message("Password Needed", "lock", "The saved password for “\(name)” wasn’t accepted.") {
+            message("Password Needed", "lock", problem ?? "The saved password for “\(name)” wasn’t accepted.") {
                 HStack {
                     SecureField("Password", text: $password)
                         .textFieldStyle(.roundedBorder)
@@ -52,9 +54,19 @@ struct StateView: View {
                 .fixedSize()
             }
         case .unknownCertificate(let fingerprint):
-            message("Certificate Changed", "exclamationmark.shield",
-                    "“\(name)” no longer has the certificate you trusted. Continue only if you know why it changed.") {
+            let change = CertificateChange(
+                url: session.machine.url, trusted: session.machine.certificate, presented: fingerprint)
+            ContentUnavailableView {
+                Label(change.title, systemImage: "exclamationmark.shield")
+            } description: {
+                Text(change.explanation)
+                Fingerprints(change: change).padding(.top, 6)
+            } actions: {
                 Button("Trust New Certificate") { model.trust(fingerprint, for: session.id) }
+            }
+        case .passwordUnavailable(let reason):
+            message("Password Unavailable", "lock.slash", reason) {
+                Button("Try Again") { session.retry() }
             }
         case .refused(let reason):
             message("Connection Refused", "hand.raised", reason) {
@@ -83,6 +95,42 @@ struct StateView: View {
     }
 
     private func connect() {
-        if !password.isEmpty { model.setPassword(password, for: session.id) }
+        guard !password.isEmpty else { return }
+        problem = nil
+        do { try model.setPassword(password, for: session.id) } catch { problem = error.localizedDescription }
+    }
+}
+
+extension CertificateChange {
+    var title: String { trusted == nil ? "Trust This Machine?" : "Certificate Changed" }
+
+    var explanation: String {
+        trusted == nil
+            ? "“\(host)” uses a certificate it made itself. voxl Desktop will remember it and warn you if it changes."
+            : "“\(host)” no longer has the certificate you trusted. Continue only if you know why it changed."
+    }
+}
+
+/// The certificate a machine shows, next to the one trusted before.
+struct Fingerprints: View {
+    let change: CertificateChange
+
+    var body: some View {
+        Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 6) {
+            if let trusted = change.trusted { row("Trusted", trusted) }
+            row(change.trusted == nil ? "SHA-256" : "Now", change.presented)
+        }
+        .font(.caption)
+    }
+
+    private func row(_ title: String, _ fingerprint: String) -> some View {
+        GridRow {
+            Text(title)
+            // Two halves, one under the other, so that two fingerprints are easy to compare.
+            Text(verbatim: "\(fingerprint.prefix(48))\n\(fingerprint.dropFirst(48))")
+                .monospaced()
+                .multilineTextAlignment(.leading)
+                .textSelection(.enabled)
+        }
     }
 }

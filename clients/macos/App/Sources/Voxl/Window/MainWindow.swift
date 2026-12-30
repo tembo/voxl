@@ -169,8 +169,18 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         alert.addButton(withTitle: "Remove").hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: self) { [weak self] answer in
-            if answer == .alertFirstButtonReturn { self?.model.remove(machine.id) }
+            guard answer == .alertFirstButtonReturn, let self else { return }
+            do { try model.remove(machine.id) } catch { show(error, "“\(machine.name)” Wasn’t Removed") }
         }
+    }
+
+    private func show(_ error: any Error, _ title: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = error.localizedDescription
+        // After the sheet that led here is gone.
+        DispatchQueue.main.async { alert.beginSheetModal(for: self) }
     }
 
     // MARK: Switcher
@@ -218,7 +228,7 @@ extension ConnectionState {
         switch self {
         case .connected: .systemGreen
         case .connecting, .reconnecting: .systemYellow
-        case .wrongPassword, .unknownCertificate, .refused: .systemOrange
+        case .wrongPassword, .unknownCertificate, .passwordUnavailable, .refused: .systemOrange
         case .disconnected, .unreachable, .notRunning: .systemGray
         }
     }
@@ -238,6 +248,7 @@ extension ConnectionState {
         case .notRunning: "voxl Not Running"
         case .wrongPassword: "Password Needed"
         case .unknownCertificate: "Certificate Changed"
+        case .passwordUnavailable: "Password Unavailable"
         case .refused: "Connection Refused"
         }
     }

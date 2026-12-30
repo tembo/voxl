@@ -25,7 +25,7 @@ import VoxlProtocol
         let frames = Mutex<[[DecodedStripe]]>([])
         let commands = Mutex<[Command]>([])
         func attach(to d: VideoDecoder) {
-            d.onFrame = { f in self.frames.withLock { $0.append(f) } }
+            d.onFrame = { _, f in self.frames.withLock { $0.append(f) } }
             d.onCommand = { c in self.commands.withLock { $0.append(c) } }
         }
         func waitForAcks(_ n: Int) async throws {
@@ -79,5 +79,20 @@ import VoxlProtocol
         try await sink.waitForAcks(1)
         #expect(sink.commands.withLock { $0 } == [.keyframe, .ack(first.frame)])
         #expect(sink.frames.withLock { $0.isEmpty })
+    }
+
+    @Test func framesCarryTheStreamTheyWereDecodedFor() async throws {
+        let packets = try recording("two-stripes")
+        let count = Set(packets.map(\.frame)).count
+        let decoder = VideoDecoder(), sink = Sink(), streams = Mutex<[UInt64]>([])
+        sink.attach(to: decoder)
+        decoder.onFrame = { stream, _ in streams.withLock { if $0.last != stream { $0.append(stream) } } }
+        // The new stream starts while frames of the old one are still being decoded.
+        decoder.reset(stream: 7)
+        packets.forEach(decoder.decode)
+        decoder.reset(stream: 8)
+        packets.forEach(decoder.decode)
+        try await sink.waitForAcks(2 * count)
+        #expect(streams.withLock { $0 } == [7, 8])
     }
 }

@@ -3,24 +3,15 @@ import Metal
 import QuartzCore
 import Synchronization
 import VoxlKit
+import VoxlProtocol
 
 /// Draws a machine's desktop into a Metal layer whenever a frame arrives or the layer
 /// changes size. A still screen costs nothing.
 final class StreamRenderer: Sendable {
-    /// Where to draw, in the layer's pixels.
-    struct Target: Equatable {
-        var desktopWidth = 0
-        var desktopHeight = 0
-        /// The desktop's rectangle in the drawable.
-        var rect = CGRect.zero
-    }
-
     private struct State {
-        var target = Target()
-        /// The latest picture of each stripe: a frame only has the ones that changed.
-        var stripes: [Int: DecodedStripe] = [:]
+        var canvas = StreamCanvas<DecodedStripe>()
         var isScheduled = false
-        var onFirstFrame: (@Sendable () -> Void)?
+        var onPresented: (@Sendable (_ stream: UInt64) -> Void)?
     }
 
     nonisolated(unsafe) let layer = CAMetalLayer()
@@ -40,36 +31,25 @@ final class StreamRenderer: Sendable {
         CVMetalTextureCacheCreate(nil, nil, Metal.shared.device, nil, &textures)
     }
 
-    /// Called once with the first picture.
-    func setOnFirstFrame(_ call: @escaping @Sendable () -> Void) { state.withLock { $0.onFirstFrame = call } }
-
-    /// New stripes from the decoder. Any thread.
-    func show(_ stripes: [DecodedStripe]) {
-        let first = state.withLock { s in
-            for stripe in stripes { s.stripes[stripe.index] = stripe }
-            defer { s.onFirstFrame = nil }
-            return s.onFirstFrame
-        }
-        first?()
-        schedule()
+    /// Called for each stream when its first picture has been drawn and handed to the display.
+    func setOnPresented(_ call: @escaping @Sendable (_ stream: UInt64) -> Void) {
+        state.withLock { $0.onPresented = call }
     }
 
-    func setTarget(_ target: Target) {
-        let changed = state.withLock { s in
-            guard s.target != target else { return false }
-            // A new desktop size: the old stripes don't belong to it. The picture stays on
-            // screen until the first new frame.
-            if (s.target.desktopWidth, s.target.desktopHeight) != (target.desktopWidth, target.desktopHeight) {
-                s.stripes.removeAll()
-            }
-            s.target = target
-            return true
+    /// Video starts over, maybe with another size or other stripes. The picture stays on
+    /// screen until the first new one. Any thread.
+    func begin(_ stream: VideoStream) { state.withLock { $0.canvas.begin(stream) } }
+
+    /// New stripes from the decoder. Any thread.
+    func show(stream: UInt64, _ stripes: [DecodedStripe]) {
+        state.withLock { s in
+            for stripe in stripes { s.canvas.add(stripe, stripe: stripe.index, stream: stream) }
         }
-        if changed { schedule() }
+        redraw()
     }
 
     /// Draws soon. Frames that arrive meanwhile are drawn together: the newest wins.
-    private func schedule() {
+    func redraw() {
         let start = state.withLock { s in
             defer { s.isScheduled = true }
             return !s.isScheduled
@@ -78,16 +58,30 @@ final class StreamRenderer: Sendable {
     }
 
     private func draw() {
+        let hasPicture = state.withLock { s in
+            if s.canvas.picture == nil { s.isScheduled = false }
+            return s.isScheduled
+        }
+        guard hasPicture else { return }
         // Waits for the display if it's behind, so take the newest frame after this.
         guard let drawable = layer.nextDrawable() else {
-            state.withLock { $0.isScheduled = false }
+            // On a still screen no other frame would come to try again with.
+            let again = state.withLock { s in
+                s.isScheduled = false
+                return s.canvas.needsPresenting
+            }
+            if again { queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.redraw() } }
             return
         }
-        let (target, stripes) = state.withLock { s in
+        let (stream, picture) = state.withLock { s in
             s.isScheduled = false
-            return (s.target, s.stripes.values.sorted { $0.y < $1.y })
+            return (s.canvas.stream, s.canvas.picture)
         }
-        guard target.desktopHeight > 0, !stripes.isEmpty, let textures else { return }
+        guard let stream, let stripes = picture, let textures,
+              let fit = DesktopFit(
+                  desktopWidth: stream.width, desktopHeight: stream.height,
+                  viewWidth: Double(drawable.texture.width), viewHeight: Double(drawable.texture.height))
+        else { return }
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
@@ -105,11 +99,11 @@ final class StreamRenderer: Sendable {
                   let chroma = texture(stripe.pixels, plane: 1, .rg8Unorm, textures)
             else { continue }
             held += [luma, chroma]
-            let scale = target.rect.height / CGFloat(target.desktopHeight)
+            let scale = fit.height / Double(stream.height)
             var uniforms = Metal.Uniforms(
                 rect: SIMD4(
-                    Float(target.rect.minX / size.width), Float((target.rect.minY + CGFloat(stripe.y) * scale) / size.height),
-                    Float(target.rect.width / size.width), Float(CGFloat(height) * scale / size.height)),
+                    Float(fit.x / size.width), Float((fit.y + Double(stripe.y) * scale) / size.height),
+                    Float(fit.width / size.width), Float(Double(height) * scale / size.height)),
                 // Averages neighbours when the desktop is shown smaller than it is.
                 spread: scale < 0.99 ? Float(0.25 / scale) : 0,
                 matrix: Self.usesBT709(stripe.pixels) ? 1 : 0)
@@ -121,9 +115,17 @@ final class StreamRenderer: Sendable {
         }
         encoder.endEncoding()
         nonisolated(unsafe) let keep = (held, stripes)
-        commands.addCompletedHandler { _ in _ = keep }
+        commands.addCompletedHandler { [weak self] done in
+            _ = keep
+            if done.status == .completed { self?.presented(stream.id) }
+        }
         commands.present(drawable)
         commands.commit()
+    }
+
+    private func presented(_ stream: UInt64) {
+        let call = state.withLock { $0.canvas.presented(stream: stream) ? $0.onPresented : nil }
+        call?(stream)
     }
 
     private func texture(

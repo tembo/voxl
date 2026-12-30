@@ -15,11 +15,11 @@ final class StreamView: NSView {
             window?.invalidateCursorRects(for: self)
         }
     }
-    var onFirstFrame: (() -> Void)?
+    /// The first picture of a stream is on screen.
+    var onPresented: ((_ stream: UInt64) -> Void)?
 
     private var hello: Hello?
-    /// Held keys, by Mac key code, with the keysym each was pressed as.
-    private var held: [UInt16: UInt32] = [:]
+    private var held = HeldInput()
     private var cursor = NSCursor.arrow
     private var cursorImage: CursorImage?
     private var lastMove: (x: Int, y: Int)?
@@ -29,8 +29,8 @@ final class StreamView: NSView {
         super.init(frame: frame)
         wantsLayer = true
         layerContentsRedrawPolicy = .never
-        renderer.setOnFirstFrame { [weak self] in
-            Task { @MainActor in self?.onFirstFrame?() }
+        renderer.setOnPresented { [weak self] stream in
+            Task { @MainActor in self?.onPresented?(stream) }
         }
     }
 
@@ -74,10 +74,7 @@ final class StreamView: NSView {
         guard bounds.width > 0, bounds.height > 0 else { return }
         renderer.layer.contentsScale = scale
         renderer.layer.drawableSize = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
-        guard let hello, let fit else { return }
-        renderer.setTarget(.init(
-            desktopWidth: hello.width, desktopHeight: hello.height,
-            rect: CGRect(x: fit.x, y: fit.y, width: fit.width, height: fit.height)))
+        renderer.redraw()
         applyCursor()
     }
 
@@ -142,7 +139,7 @@ final class StreamView: NSView {
         // Mac numbers: left, right, middle, back, forward. X's: 1, 3, 2, 8, 9.
         let numbers = [1, 3, 2, 8, 9]
         guard numbers.indices.contains(e.buttonNumber) else { return }
-        send?(.button(numbers[e.buttonNumber], down: down))
+        send(held.button(numbers[e.buttonNumber], down: down))
     }
 
     override func mouseMoved(with e: NSEvent) { move(e) }
@@ -191,11 +188,14 @@ final class StreamView: NSView {
         return true
     }
 
-    /// Lets go of everything on the machine, so nothing stays held when it loses focus.
+    /// Lets go of what's held down here, so nothing stays held when this loses focus.
     @objc func releaseKeys() {
-        held.removeAll()
         lastMove = nil
-        send?(.releaseAll)
+        send(held.releaseAll())
+    }
+
+    private func send(_ command: Command?) {
+        if let command { send?(command) }
     }
 
     /// Shortcuts that switch machines or run the app stay here; every other one goes to the
@@ -217,29 +217,29 @@ final class StreamView: NSView {
     override func keyDown(with e: NSEvent) {
         guard acceptsInput else { return }
         syncModifiers(e.modifierFlags)
-        if e.isARepeat, let keysym = held[e.keyCode] {
+        if e.isARepeat, let keysym = held.keysym(of: e.keyCode) {
             send?(.key(keysym, down: true))
             return
         }
         let shortcut = !e.modifierFlags.isDisjoint(with: [.command, .control])
         let typed = e.characters(byApplyingModifiers: e.modifierFlags.intersection([.shift, .capsLock])) ?? ""
         guard let keysym = Keysym.key(code: e.keyCode, characters: typed, shortcut: shortcut) else { return }
-        held[e.keyCode] = keysym
-        send?(.key(keysym, down: true))
+        // Down already if its key up got lost: then this repeats it.
+        send(held.press(e.keyCode, as: keysym) ?? .key(keysym, down: true))
     }
 
     override func keyUp(with e: NSEvent) {
-        if let keysym = held.removeValue(forKey: e.keyCode) { send?(.key(keysym, down: false)) }
+        send(held.release(e.keyCode))
     }
 
     override func flagsChanged(with e: NSEvent) {
         guard acceptsInput, let (modifier, right) = Keysym.modifier(code: e.keyCode) else { return }
         let keysym = Keysym.modifier(modifier, right: right, remoteOS: hello?.os)
         if Self.isDown(modifier, right: right, e.modifierFlags) {
-            guard held.updateValue(keysym, forKey: e.keyCode) == nil else { return }
-            send?(.key(keysym, down: true))
-        } else if held.removeValue(forKey: e.keyCode) != nil {
-            send?(.key(keysym, down: false))
+            guard let press = held.press(e.keyCode, as: keysym) else { return }
+            send(press)
+        } else {
+            send(held.release(e.keyCode))
         }
         syncModifiers(e.modifierFlags)
     }
@@ -252,13 +252,9 @@ final class StreamView: NSView {
         ]
         for (modifier, flag, left, right) in all {
             if !flags.contains(flag) {
-                for code in [left, right] {
-                    if let keysym = held.removeValue(forKey: code) { send?(.key(keysym, down: false)) }
-                }
-            } else if held[left] == nil, held[right] == nil {
-                let keysym = Keysym.modifier(modifier, right: false, remoteOS: hello?.os)
-                held[left] = keysym
-                send?(.key(keysym, down: true))
+                for code in [left, right] { send(held.release(code)) }
+            } else if held.keysym(of: left) == nil, held.keysym(of: right) == nil {
+                send(held.press(left, as: Keysym.modifier(modifier, right: false, remoteOS: hello?.os)))
             }
         }
     }

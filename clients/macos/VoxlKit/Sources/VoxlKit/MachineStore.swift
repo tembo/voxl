@@ -30,6 +30,30 @@ public struct Library: Codable, Equatable, Sendable {
     public var selected: UUID?
 
     public init() {}
+
+    /// Adds or changes a machine. A nil password leaves the saved one alone. Changes nothing
+    /// if the password can't be saved.
+    public mutating func save(_ machine: Machine, password: String?, in secrets: any SecretStore) throws {
+        if let password { try secrets.setPassword(password, for: machine.id) }
+        if let i = machines.firstIndex(where: { $0.id == machine.id }) {
+            machines[i] = machine
+        } else {
+            machines.append(machine)
+        }
+    }
+
+    /// Accepts a machine's new certificate. The password has no part in it.
+    public mutating func trust(_ fingerprint: String, for id: UUID) -> Machine? {
+        guard let i = machines.firstIndex(where: { $0.id == id }) else { return nil }
+        machines[i].certificate = fingerprint
+        return machines[i]
+    }
+
+    /// Forgets a machine and its password. Keeps both if the password can't be deleted.
+    public mutating func remove(_ id: UUID, in secrets: any SecretStore) throws {
+        try secrets.setPassword("", for: id)
+        machines.removeAll { $0.id == id }
+    }
 }
 
 /// Keeps the library in a JSON file, with the previous version beside it as a backup.

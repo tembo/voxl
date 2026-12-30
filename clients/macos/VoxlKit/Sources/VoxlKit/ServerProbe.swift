@@ -8,10 +8,11 @@ public enum ServerProbe {
         public let url: URL
         /// Set when the certificate is self-signed: show it before sending a password.
         public let certificate: String?
-        /// The connection is unencrypted and leaves this Mac.
-        public var isUnprotected: Bool {
-            url.scheme == "http" && !["localhost", "127.0.0.1", "::1"].contains(url.host() ?? "")
-        }
+    }
+
+    /// The connection is unencrypted and leaves this Mac.
+    static func isUnprotected(_ url: URL) -> Bool {
+        url.scheme == "http" && !["localhost", "127.0.0.1", "::1"].contains(url.host() ?? "")
     }
 
     enum Diagnosis: Equatable, Sendable {
