@@ -169,18 +169,23 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     func open(_ link: URL) {
         guard let address = ServerAddress(link.absoluteString) else { return }
         makeKeyAndOrderFront(nil)
-        guard let machine = model.machine(at: address) else {
-            return edit(nil, draft: MachineDraft(address: address, isLink: true))
-        }
-        if model.sessions[machine.id] != nil { return model.select(machine.id) }
+        model.library.open(
+            address, state: { model.sessions[$0]?.state },
+            add: { edit(nil, draft: MachineDraft(address: address, isLink: true)) },
+            ask: ask, select: { [weak self] in self?.model.select($0) })
+    }
+
+    private func ask(_ question: LinkQuestion, yes: @escaping @MainActor () -> Void) {
         guard attachedSheet == nil else { return }
         let alert = NSAlert()
-        alert.messageText = "Connect to “\(machine.name)”?"
-        alert.informativeText = "A link asked to open this machine. Its saved password will be used."
-        alert.addButton(withTitle: "Connect")
+        alert.messageText = "\(question.connects ? "Connect to" : "Show") “\(question.machine.name)”?"
+        alert.informativeText = question.connects
+            ? "A link asked to open this machine. Its saved password will be used."
+            : "A link asked to switch to this machine’s tab."
+        alert.addButton(withTitle: question.connects ? "Connect" : "Show")
         alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: self) { [weak self] answer in
-            if answer == .alertFirstButtonReturn { self?.model.select(machine.id) }
+        alert.beginSheetModal(for: self) { answer in
+            if answer == .alertFirstButtonReturn { yes() }
         }
     }
 
