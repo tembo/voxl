@@ -1295,6 +1295,7 @@ pub(crate) mod tests {
     async fn shutting_down_waits_for_a_key_but_not_for_long() {
         for hangs in [false, true] {
             let store = Temp::new();
+            store.add("Other").unwrap();
             let (pairing, reached, go_on) = hanging(&store, Step::Replacing);
             let (open, mut events, id, key) = approved(&pairing);
             let this = pairing.clone();

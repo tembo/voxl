@@ -219,6 +219,9 @@ one answers `500`, and nothing was paired. After that point:
 
 If voxl exits, `confirm` may get no answer at all, whenever that happens.
 
+On Windows, while no device has been paired yet and an old write still blocks the file,
+`voxl pair` and `voxl devices` fail after 5 seconds, saying that it stays locked. Try again later.
+
 **Settling an unconfirmed result.** The Mac forgets the key, whatever happened, so all that's
 left is to remove the device if it was stored. Run `voxl devices` on voxl's machine, and if it's
 listed, `voxl devices remove <name or ID>`. If it isn't, it can still turn up while voxl is

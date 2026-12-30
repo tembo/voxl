@@ -160,6 +160,25 @@ impl Store {
 
     /// The paired devices; none if there's no file.
     pub fn load(&self) -> Result<Vec<Device>, String> {
+        let lock = self.dir.join("voxl-devices.lock");
+        let end = Instant::now() + LOCK_TIMEOUT;
+        loop {
+            let devices = self.load_locked()?;
+            // Windows can show no file for a moment while it's replaced, which mustn't pass
+            // for no devices: there, that only counts if nobody is changing the file.
+            if cfg!(not(windows)) || !devices.is_empty() || !lock.exists() {
+                return Ok(devices);
+            }
+            match try_lock(&lock) {
+                Ok(Some(_lock)) => return self.load_locked(),
+                _ if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+                _ => return Err(format!("{} stays locked", lock.display())),
+            }
+        }
+    }
+
+    /// [`Self::load`], for when this process holds the lock.
+    fn load_locked(&self) -> Result<Vec<Device>, String> {
         let path = self.path();
         self.read(&path).map_err(|e| {
             format!(
@@ -223,7 +242,7 @@ impl Store {
         commit: impl FnOnce() -> bool,
     ) -> Result<Option<T>, String> {
         let _lock = self.lock()?;
-        let mut devices = self.load()?;
+        let mut devices = self.load_locked()?;
         let Some(result) = change(&mut devices)? else {
             return Ok(None);
         };
@@ -296,6 +315,11 @@ impl Store {
             Ok(Some(devices.remove(i)))
         })?;
         Ok(removed.expect("pick found one"))
+    }
+
+    /// Whether some process is changing the file right now.
+    pub fn busy(&self) -> bool {
+        matches!(try_lock(&self.dir.join("voxl-devices.lock")), Ok(None))
     }
 
     /// Notes that a device was used, unless that's been noted lately or it's gone.
@@ -616,6 +640,11 @@ pub(crate) mod tests {
         pub(crate) fn add(&self, name: &str) -> Result<(Device, String), String> {
             add(&self.0, name)
         }
+
+        /// Holds the lock, as a process changing the file does.
+        pub(crate) fn hold(&self) -> impl Sized {
+            self.lock().unwrap()
+        }
     }
 
     impl std::ops::Deref for Temp {
@@ -779,6 +808,38 @@ pub(crate) mod tests {
         assert!(store.load().is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_file_missing_while_it_is_replaced_is_waited_for() {
+        let store = Temp::new();
+        let (d, _) = store.add("a").unwrap();
+        let (changing, away) = (store.hold(), store.dir.join("away"));
+        std::fs::rename(store.path(), &away).unwrap();
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| ids(&store));
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::rename(&away, store.path()).unwrap();
+            drop(changing);
+            assert_eq!(reader.join().unwrap(), [d.id.as_str()]);
+        });
+        // Missing for good.
+        std::fs::remove_file(store.path()).unwrap();
+        assert!(ids(&store).is_empty());
+    }
+
+    /// Makes a change, again if it couldn't get the lock in time: the workers below each take
+    /// it back the moment they let go, so on a slow disk one can miss out for seconds. That
+    /// error means nothing was changed; any other fails the test.
+    fn patiently<T>(change: impl Fn() -> Result<T, String>) -> T {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            match change() {
+                Err(e) if e.ends_with("stays locked") && Instant::now() < end => {}
+                result => return result.unwrap(),
+            }
+        }
+    }
+
     /// One of the processes of the next test; does nothing on its own.
     #[test]
     fn concurrent_worker() {
@@ -791,12 +852,12 @@ pub(crate) mod tests {
         };
         let me = std::process::id();
         for i in 0..10 {
-            let (d, _) = add(&store, &format!("{me} {i}")).unwrap();
-            store.touch(&d.id).unwrap();
+            let (d, _) = patiently(|| add(&store, &format!("{me} {i}")));
+            patiently(|| store.touch(&d.id));
             if i % 2 == 0 {
-                store.remove(&d.id).unwrap();
+                patiently(|| store.remove(&d.id));
                 // As a server that read the file before the removal would.
-                store.touch(&d.id).unwrap();
+                patiently(|| store.touch(&d.id));
             }
         }
     }
@@ -808,7 +869,12 @@ pub(crate) mod tests {
         let mut workers: Vec<_> = (0..6)
             .map(|_| {
                 std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "devices::tests::concurrent_worker"])
+                    // Uncaptured, a worker's error goes to stderr, which is this test's.
+                    .args([
+                        "--exact",
+                        "devices::tests::concurrent_worker",
+                        "--nocapture",
+                    ])
                     .env("VOXL_TEST_DEVICES_WORKER", &store.dir)
                     .stdout(std::process::Stdio::null())
                     .spawn()
