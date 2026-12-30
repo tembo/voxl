@@ -1,0 +1,400 @@
+import CryptoKit
+import Foundation
+import Synchronization
+import Testing
+import VoxlProtocol
+@testable import VoxlKit
+
+/// voxl's side of docs/pairing.md, as far as the Mac can see it.
+private final class FakeMachine: Sendable {
+    enum Trouble { case lost, lostAfterwards, certificate, reply(Int, String) }
+    struct State {
+        var certificate = Data(repeating: 7, count: 32)
+        /// What goes wrong with a step, once each, in order.
+        var trouble: [String: [Trouble]] = [:]
+        var typed = false
+        /// Steps whose answer waits until the test lets it go.
+        var held: Set<String> = []
+        var requests: [PinnedRequest] = []
+        var commitments: [String] = []
+        var nonces: [String] = []
+        var stored = false
+        var isOpen = true
+    }
+    static let key = "voxl_" + String(repeating: "5a", count: 32)
+    static let serverNonce = Data(repeating: 9, count: 32)
+    let state = Mutex(State())
+
+    var steps: [String] { state.withLock { $0.requests.map { $0.url.lastPathComponent } } }
+
+    func set(_ change: (inout State) -> Void) { state.withLock { change(&$0) } }
+
+    func client(_ url: URL, _ name: String) -> PairingClient {
+        PairingClient(machine: url, name: name, send: send, pause: { try await Task.sleep(for: .milliseconds(1)) })
+    }
+
+    @Sendable func send(_ request: PinnedRequest) async throws -> PinnedRequest.Reply {
+        let step = request.url.lastPathComponent
+        let trouble: Trouble? = state.withLock { s in
+            s.requests.append(request)
+            guard var list = s.trouble[step], !list.isEmpty else { return nil }
+            defer { s.trouble[step] = list }
+            return list.removeFirst()
+        }
+        while state.withLock({ $0.held.contains(step) }) { try await Task.sleep(for: .milliseconds(1)) }
+        var status = 0, body = ""
+        switch trouble {
+        case .lost: throw PinnedRequest.Failure.noAnswer
+        case .certificate: throw PinnedRequest.Failure.wrongCertificate
+        case .reply(let s, let b): (status, body) = (s, b)
+        case .lostAfterwards:
+            _ = handle(step, request)
+            throw PinnedRequest.Failure.noAnswer
+        case nil: (status, body) = handle(step, request)
+        }
+        return .init(status: status, body: Data(body.utf8), certificate: state.withLock { $0.certificate })
+    }
+
+    private func handle(_ step: String, _ request: PinnedRequest) -> (Int, String) {
+        let fields = (try? JSONDecoder().decode([String: String].self, from: request.body)) ?? [:]
+        return state.withLock { s in
+            if step == "stats" {
+                return s.stored && request.headers == ["Authorization: Bearer \(Self.key)"] ? (200, "{}") : (401, "")
+            }
+            guard s.isOpen else { return (401, "") }
+            switch step {
+            case "start":
+                s.commitments.append(fields["commitment"]!)
+                return (200, #"{"pairing":"id\#(s.commitments.count)","nonce":"\#(Hex.encode(Self.serverNonce))","new":1}"#)
+            case "reveal":
+                let nonce = Hex.decode32(fields["nonce"]!)!
+                guard Hex.encode(PairingCode.commitment(to: nonce)) == s.commitments.last else { return (410, #"{"error":"wrong_nonce"}"#) }
+                s.nonces.append(fields["nonce"]!)
+                return (200, #"{"status":"waiting"}"#)
+            case "result":
+                return (200, s.typed ? #"{"status":"approved","key":"\#(Self.key)"}"# : #"{"status":"waiting"}"#)
+            default:
+                guard fields["key"] == Self.key else { return (400, #"{"error":"bad_request"}"#) }
+                (s.stored, s.isOpen) = (true, false)
+                return (200, #"{"status":"paired"}"#)
+            }
+        }
+    }
+}
+
+@MainActor @Suite(.timeLimit(.minutes(1))) struct PairingTests {
+    @MainActor private final class Log {
+        var library = Library()
+        var closed: [UUID?] = []
+    }
+    private let log = Log()
+    private let secrets = FakeSecrets()
+    private let machine = FakeMachine()
+    private let address = ServerAddress("192.0.2.1:6901")!
+    private let url = URL(string: "https://192.0.2.1:6901")!
+
+    private func pairing(existing: UUID? = nil, locate: (@Sendable (ServerAddress) async throws -> URL)? = nil) -> Pairing {
+        let url = url
+        return Pairing(
+            .init(address: address, name: "frame\u{202e}work", existing: existing), device: "Büro 💻",
+            locate: locate ?? { _ in url }, client: machine.client,
+            save: { [log, secrets] in try log.library.pair($0, in: secrets).id }, onClose: { [log] in log.closed.append($0) })
+    }
+
+    private func reach(_ p: Pairing, _ what: Comment, _ condition: (Pairing.Step) -> Bool) async throws {
+        for _ in 0..<2000 {
+            if condition(p.step) { return }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        Issue.record("\(what): \(p.step)")
+    }
+
+    private func isCode(_ s: Pairing.Step) -> Bool { if case .code = s { true } else { false } }
+    private func hasFailed(_ s: Pairing.Step) -> Bool { if case .failed = s { true } else { false } }
+
+    private var nothingStored: Bool {
+        secrets.state.withLock { $0.writes == 0 && $0.credentials.isEmpty } && log.library == Library()
+    }
+
+    // MARK: The code
+
+    private nonisolated static func run(_ from: UInt8) -> Data { Data((0..<32).map { from + $0 }) }
+
+    @Test func theCommitmentIsTheOneInTheDocs() {
+        #expect(Hex.encode(PairingCode.commitment(to: Self.run(0x20)))
+            == "53b8163530012aafa129a7615a206260b5bc298bf2b731c2f17b1a75c6baf8e5")
+    }
+
+    @Test(arguments: [
+        (run(0), run(0x20), run(0x40), "Darren's MacBook Pro", "480326"),
+        (run(0), run(0x20), run(0x40), "Büro 💻", "990654"),
+        (run(1), run(0x20), run(0x40), "Darren's MacBook Pro", "978491"),
+        (Data(SHA256.hash(data: Data("abc".utf8))), Data(repeating: 0xff, count: 32), Data(count: 32), "Mac", "454094"),
+        (run(0), run(0x20), run(0x40), "Mac 56", "000244"),
+    ]) func theCodesAreTheOnesInTheDocs(certificate: Data, client: Data, server: Data, name: String, code: String) {
+        #expect(PairingCode.digits(certificate: certificate, clientNonce: client, serverNonce: server, name: name) == code)
+    }
+
+    // MARK: The way to Done
+
+    @Test func nothingIsKeptUntilDone() async throws {
+        let p = pairing()
+        #expect(machine.steps.isEmpty, "opening the sheet contacts nobody")
+        p.start()
+        try await reach(p, "no code", isCode)
+        let nonce = try #require(machine.state.withLock { $0.nonces.first }.flatMap(Hex.decode32))
+        #expect(p.step == .code(PairingCode.digits(
+            certificate: Data(repeating: 7, count: 32), clientNonce: nonce, serverNonce: FakeMachine.serverNonce, name: "Büro 💻")))
+        p.done()
+        #expect(log.closed.isEmpty, "there's nothing to be done with yet")
+
+        machine.set { $0.typed = true }
+        try await reach(p, "no answer") { $0 == .askUser }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(p.step == .askUser && nothingStored && log.closed.isEmpty, "it waits for the user")
+
+        p.done()
+        let saved = try #require(log.library.machines.first)
+        let certificate = Array(repeating: "07", count: 32).joined(separator: ":")
+        #expect(saved.name == "framework" && saved.url == url && saved.certificate == certificate)
+        #expect(secrets.state.withLock { $0.credentials } == [saved.id: .deviceKey(DeviceKey(FakeMachine.key, certificate: certificate)!)])
+        #expect(log.closed == [saved.id])
+        p.done()
+        p.cancel()
+        #expect(log.closed == [saved.id], "closed is closed")
+    }
+
+    @Test func pairingSendsNoCredentialAndPinsAfterTheFirstRequest() async throws {
+        machine.set { $0.typed = true }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no answer") { $0 == .askUser }
+        let requests = machine.state.withLock { $0.requests }
+        #expect(requests.map(\.url.lastPathComponent) == ["start", "reveal", "result", "confirm"])
+        #expect(requests.allSatisfy { $0.headers == ["Content-Type: application/json"] })
+        #expect(requests.first?.pin == .any)
+        #expect(requests.dropFirst().allSatisfy { $0.pin == .only(Array(repeating: "07", count: 32).joined(separator: ":")) })
+    }
+
+    @Test func aKeyTheKeychainRefusesChangesNothingAndDoneCanBeTriedAgain() async throws {
+        machine.set { $0.typed = true }
+        secrets.state.withLock { $0.writeFails = true }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no answer") { $0 == .askUser }
+        p.done()
+        #expect(p.problem != nil && p.step == .askUser && log.closed.isEmpty && log.library == Library())
+        secrets.state.withLock { $0.writeFails = false }
+        p.done()
+        #expect(log.library.machines.count == 1 && log.closed.count == 1)
+    }
+
+    // MARK: Failures
+
+    private nonisolated static let errors: [(String, Int, String, PairingFailure)] = [
+        ("start", 401, "", .notOpen), ("start", 404, "", .notOpen),
+        ("start", 409, "busy", .busy), ("start", 429, "slow_down", .tooManyRequests),
+        ("start", 400, "bad_request", .unexpected), ("start", 408, "too_slow", .connectionLost),
+        ("start", 413, "too_large", .unexpected), ("start", 500, "internal", .machineFailed),
+        ("start", 403, "", .unexpected), ("reveal", 410, "wrong_nonce", .unexpected),
+        ("reveal", 410, "timed_out", .timedOut), ("reveal", 401, "", .notOpen),
+        ("result", 410, "wrong_code", .wrongCode), ("result", 410, "refused", .refused),
+        ("result", 410, "timed_out", .timedOut), ("result", 410, "unknown_pairing", .notOpen),
+        ("result", 410, "internal", .machineFailed), ("result", 401, "", .notOpen),
+        ("confirm", 500, "internal", .machineFailed), ("confirm", 410, "timed_out", .timedOut),
+        ("confirm", 400, "bad_request", .unexpected),
+    ]
+
+    @Test(arguments: errors) func everyErrorEndsTheAttempt(step: String, status: Int, error: String, failure: PairingFailure) async throws {
+        machine.set {
+            $0.typed = true
+            $0.trouble[step] = [.reply(status, error.isEmpty ? "sign in" : #"{"error":"\#(error)"}"#)]
+        }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no failure", hasFailed)
+        #expect(p.step == .failed(failure) && !p.mayBeListed)
+        p.done()
+        #expect(nothingStored && log.closed.isEmpty)
+    }
+
+    @Test(arguments: [
+        ("start", #"{"pairing":"p","nonce":"4040"}"#), ("start", #"{"pairing":"","nonce":"\#(String(repeating: "40", count: 32))"}"#),
+        ("start", "not JSON"), ("reveal", #"{"status":"paired"}"#), ("result", #"{"status":"approved"}"#),
+        ("result", #"{"status":"approved","key":"voxl_x\r\nHost: y"}"#), ("confirm", #"{"status":"waiting"}"#),
+    ]) func answersOutsideTheProtocolEndTheAttempt(step: String, body: String) async throws {
+        machine.set {
+            $0.typed = true
+            $0.trouble[step] = [.reply(200, body)]
+        }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no failure", hasFailed)
+        #expect(p.step == .failed(.unexpected) && nothingStored)
+    }
+
+    @Test(arguments: [PairingFailure.notFound, .unencrypted])
+    func aMachineThatCannotPairIsSentNothing(failure: PairingFailure) async throws {
+        let p = pairing(locate: { _ in throw failure })
+        p.start()
+        try await reach(p, "no failure", hasFailed)
+        #expect(p.step == .failed(failure) && machine.steps.isEmpty)
+    }
+
+    @Test(arguments: ["reveal", "result", "confirm"]) func anotherCertificateEndsTheAttempt(step: String) async throws {
+        machine.set {
+            $0.typed = true
+            $0.trouble[step] = [.certificate]
+        }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no failure", hasFailed)
+        #expect(p.step == .failed(.certificateChanged) && machine.steps.last == step && nothingStored)
+    }
+
+    @Test func tryingAgainUsesANewNonce() async throws {
+        machine.set { $0.trouble["result"] = [.reply(410, #"{"error":"wrong_code"}"#)] }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no failure") { $0 == .failed(.wrongCode) }
+        p.start()
+        try await reach(p, "no second code", isCode)
+        let s = machine.state.withLock { $0 }
+        #expect(s.commitments.count == 2 && Set(s.commitments).count == 2 && Set(s.nonces).count == 2)
+        p.cancel()
+    }
+
+    // MARK: Lost answers
+
+    @Test(arguments: ["reveal", "result"]) func aLostAnswerIsAskedForAgain(step: String) async throws {
+        machine.set {
+            $0.typed = true
+            $0.trouble[step] = [.lostAfterwards, .reply(429, #"{"error":"slow_down"}"#), .lost]
+        }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no answer") { $0 == .askUser }
+        #expect(Set(machine.state.withLock { $0.nonces }).count == 1)
+    }
+
+    @Test func aLostStartIsNotRepeatedByItself() async throws {
+        machine.set { $0.trouble["start"] = [.lost] }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no failure", hasFailed)
+        #expect(p.step == .failed(.connectionLost) && machine.steps == ["start"])
+    }
+
+    @Test func aLostConfirmationIsSettledByTryingTheKey() async throws {
+        machine.set {
+            $0.typed = true
+            $0.trouble["confirm"] = [.lost, .reply(409, #"{"error":"busy"}"#), .lostAfterwards]
+        }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no answer") { $0 == .askUser }
+        #expect(machine.steps.suffix(5) == ["confirm", "confirm", "confirm", "confirm", "stats"] && nothingStored)
+    }
+
+    @Test func aConfirmationThatNeverArrivedPairsNothing() async throws {
+        machine.set {
+            $0.typed = true
+            $0.trouble["confirm"] = [.reply(401, "")]
+        }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no failure", hasFailed)
+        #expect(p.step == .failed(.connectionLost) && !p.mayBeListed && nothingStored)
+    }
+
+    @Test func notKnowingWhetherItWasStoredIsSaid() async throws {
+        machine.set {
+            $0.typed = true
+            $0.trouble["confirm"] = [.lostAfterwards, .lost, .lost, .lost]
+            $0.trouble["stats"] = [.lost, .lost, .lost]
+        }
+        let p = pairing()
+        p.start()
+        try await reach(p, "no failure", hasFailed)
+        #expect(p.step == .failed(.unknownOutcome) && p.mayBeListed && nothingStored)
+        p.cancel()
+        #expect(log.closed == [nil], "it was said already")
+    }
+
+    // MARK: Cancelling
+
+    @Test(arguments: ["start", "reveal", "result"]) func cancellingBeforeTheKeyIsConfirmedJustCloses(step: String) async throws {
+        machine.set {
+            $0.typed = true
+            $0.held = [step]
+        }
+        let p = pairing()
+        p.start()
+        for _ in 0..<1000 where machine.steps.last != step { try await Task.sleep(for: .milliseconds(2)) }
+        p.cancel()
+        #expect(log.closed == [nil])
+        machine.set { $0.held = [] }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(machine.steps.last == step && nothingStored, "it went on")
+        p.start()
+        #expect(machine.steps.last == step, "closed is closed")
+    }
+
+    @Test(arguments: [true, false]) func cancellingOnceTheMachineMayListThisMacSaysSo(isWaiting: Bool) async throws {
+        machine.set {
+            $0.typed = true
+            if isWaiting { $0.held = ["confirm"] }
+        }
+        let p = pairing()
+        p.start()
+        if isWaiting {
+            for _ in 0..<1000 where machine.steps.last != "confirm" { try await Task.sleep(for: .milliseconds(2)) }
+        } else {
+            try await reach(p, "no answer") { $0 == .askUser }
+        }
+        p.cancel()
+        #expect(p.step == .cancelled && log.closed.isEmpty)
+        machine.set { $0.held = [] }
+        try await Task.sleep(for: .milliseconds(50))
+        p.done()
+        #expect(p.step == .cancelled && nothingStored, "the key is forgotten")
+        p.cancel()
+        #expect(log.closed == [nil])
+    }
+
+    // MARK: Saved machines
+
+    private func pairAndFinish(existing: UUID? = nil) async throws {
+        machine.set { $0.typed = true }
+        let p = pairing(existing: existing)
+        p.start()
+        try await reach(p, "no answer") { $0 == .askUser }
+        p.done()
+    }
+
+    @Test(arguments: ["https://192.0.2.1:6901", "https://192.0.2.77:6901"])
+    func pairingASavedMachineUpdatesIt(savedAt: String) async throws {
+        // Found by its address, or by the certificate if its address has changed.
+        let moved = savedAt.contains("77")
+        let certificate = Array(repeating: "07", count: 32).joined(separator: ":")
+        let saved = Machine(name: "Mine", url: URL(string: savedAt)!, certificate: moved ? certificate : "OLD", os: "linux")
+        try log.library.save(saved, credential: .password("old"), in: secrets)
+        try await pairAndFinish()
+        #expect(log.library.machines == [Machine(id: saved.id, name: "Mine", url: url, certificate: certificate, os: "linux")])
+        #expect(secrets.state.withLock { $0.credentials.count } == 1)
+        guard case .deviceKey = try secrets.credential(for: saved.id) else { return #expect(Bool(false), "still the password") }
+
+        try log.library.remove(saved.id, in: secrets)
+        #expect(secrets.state.withLock { $0.credentials.isEmpty }, "its key goes with it")
+    }
+
+    @Test func anotherMachineIsNotTakenForASavedOne() async throws {
+        let certificate = Array(repeating: "07", count: 32).joined(separator: ":")
+        // A second voxl on the same computer has the same certificate and another port.
+        let other = Machine(name: "Other", url: URL(string: "https://192.0.2.1:6902")!, certificate: certificate)
+        try log.library.save(other, credential: .password("other"), in: secrets)
+        try await pairAndFinish()
+        #expect(log.library.machines.count == 2 && log.library.machines[0] == other)
+        #expect(try secrets.credential(for: other.id) == .password("other"))
+    }
+}

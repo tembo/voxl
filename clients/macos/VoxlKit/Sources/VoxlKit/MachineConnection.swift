@@ -21,14 +21,25 @@ public enum ConnectionState: Equatable, Sendable {
     case passwordUnavailable(String)
     /// voxl turned the request away and says why.
     case refused(String)
+    /// The machine no longer accepts this Mac's device key: pair again.
+    case keyRefused
+    /// The device key wasn't sent, because it would have gone to the wrong place: pair again.
+    case keyWithheld(KeyObstacle)
 
     /// Trying again won't help until the user changes something.
     public var needsUser: Bool {
         switch self {
-        case .wrongPassword, .unknownCertificate, .passwordUnavailable, .refused: true
+        case .wrongPassword, .unknownCertificate, .passwordUnavailable, .refused, .keyRefused, .keyWithheld: true
         default: false
         }
     }
+}
+
+/// Why a device key can't be sent to a machine.
+public enum KeyObstacle: Equatable, Sendable {
+    /// It isn't the certificate the key was stored with.
+    case certificateChanged
+    case unencrypted
 }
 
 /// One machine's connection: its WebSocket, its state and its decoder. Reconnects on its
@@ -52,7 +63,7 @@ public actor MachineConnection {
     public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
     private let machine: Machine
-    private let password: String
+    private let credential: Credential
     private let timeout: Duration
     private let onStream: @Sendable (VideoStream) -> Void
     private let onStreamEnd: @Sendable (_ stream: UInt64) -> Void
@@ -79,13 +90,13 @@ public actor MachineConnection {
     /// or the connection is gone. `onFrame` is called on the decoder's queue with the stripes
     /// that changed. Call `presented` when they're all on screen.
     public init(
-        machine: Machine, password: String, timeout: Duration = .seconds(10),
+        machine: Machine, credential: Credential, timeout: Duration = .seconds(10),
         onStream: @escaping @Sendable (VideoStream) -> Void,
         onStreamEnd: @escaping @Sendable (_ stream: UInt64) -> Void = { _ in },
         onFrame: @escaping @Sendable (_ stream: UInt64, [DecodedStripe]) -> Void
     ) {
         self.machine = machine
-        self.password = password
+        self.credential = credential
         self.timeout = timeout
         self.onStream = onStream
         self.onStreamEnd = onStreamEnd
@@ -180,7 +191,14 @@ public actor MachineConnection {
         tcp.keepaliveInterval = 3
         tcp.keepaliveCount = 3
         let parameters: NWParameters
-        if tls {
+        var secret = ""
+        if case .password(let password) = credential { secret = password }
+        if case .deviceKey(let key) = credential {
+            guard tls else { return set(.keyWithheld(.unencrypted)) }
+            // Only this one certificate will do, also if the system trusts the machine's.
+            parameters = NWParameters(tls: PinnedRequest.tls(.only(key.certificate), on: queue) { _ in }, tcp: tcp)
+            secret = key.secret
+        } else if tls {
             let options = NWProtocolTLS.Options()
             let pinned = machine.certificate
             sec_protocol_options_set_verify_block(options.securityProtocolOptions, { _, trust, done in
@@ -193,7 +211,7 @@ public actor MachineConnection {
         let ws = NWProtocolWebSocket.Options()
         ws.autoReplyPing = true
         ws.maximumMessageSize = 64 << 20
-        if !password.isEmpty { ws.setAdditionalHeaders([(name: "Authorization", value: "Bearer \(password)")]) }
+        if !secret.isEmpty { ws.setAdditionalHeaders([(name: "Authorization", value: "Bearer \(secret)")]) }
         parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
 
         let socket = NWConnection(to: .url(endpoint), using: parameters)
@@ -317,8 +335,8 @@ public actor MachineConnection {
         attempt += 1
         let n = attempt
         retry?.cancel()
-        retry = Task { [weak self, machine, password] in
-            let why = await ServerProbe.diagnose(machine.url, password: password, certificate: machine.certificate)
+        retry = Task { [weak self, machine, credential] in
+            let why = await ServerProbe.diagnose(machine.url, credential: credential, certificate: machine.certificate)
             guard !Task.isCancelled else { return }
             await self?.diagnosed(why, attempt: n)
         }
@@ -331,6 +349,8 @@ public actor MachineConnection {
         case .wrongPassword: return set(.wrongPassword)
         case .refused(let reason): return set(.refused(reason))
         case .unknownCertificate(let fingerprint): return set(.unknownCertificate(fingerprint))
+        case .keyRefused: return set(.keyRefused)
+        case .keyWithheld(let why): return set(.keyWithheld(why))
         case .notRunning: set(.notRunning)
         case .unreachable: set(.unreachable)
         }

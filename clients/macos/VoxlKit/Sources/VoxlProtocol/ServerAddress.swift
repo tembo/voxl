@@ -44,6 +44,21 @@ public struct ServerAddress: Hashable, Sendable {
         self.text = hasScheme && scheme != "voxl" ? first.absoluteString : host + (c.port.map { ":\($0)" } ?? "")
     }
 
+    private init(_ original: ServerAddress, host: String) {
+        self.host = host
+        let host = Self.bracketed(host)
+        candidates = original.candidates.compactMap {
+            var u = URLComponents(url: $0, resolvingAgainstBaseURL: false)
+            u?.host = host
+            return u?.url
+        }
+        password = nil
+        text = original.text.replacingOccurrences(of: Self.bracketed(original.host), with: host)
+    }
+
+    /// The same place by its IP address: voxl turns away requests for a `.local` name.
+    public func at(ip: String) -> ServerAddress { ServerAddress(self, host: ip) }
+
     /// Whether a machine saved with this URL is the one meant here.
     public func matches(_ url: URL) -> Bool {
         func place(_ u: URL) -> String { "\(u.host()?.lowercased() ?? ""):\(u.port ?? (u.scheme == "http" ? 80 : 443))" }

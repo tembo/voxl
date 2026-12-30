@@ -152,10 +152,10 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     // MARK: Machines
 
     /// Shows the sheet for a machine, or for a new one.
-    func edit(_ machine: Machine?, draft: MachineDraft? = nil) {
+    func edit(_ machine: Machine?, draft: MachineDraft? = nil, pairs: Bool = false) {
         guard attachedSheet == nil, let host = contentViewController else { return }
         let sheet = NSHostingController(rootView: AnyView(EmptyView()))
-        sheet.rootView = AnyView(MachineEditor(model: model, existing: machine, draft: draft) { [weak self, weak sheet] saved in
+        sheet.rootView = AnyView(MachineEditor(model: model, existing: machine, draft: draft, pairs: pairs) { [weak self, weak sheet] saved in
             if let sheet { host.dismiss(sheet) }
             if let saved { self?.model.select(saved) }
         })
@@ -176,7 +176,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         guard attachedSheet == nil else { return }
         let alert = NSAlert()
         alert.messageText = "Connect to “\(machine.name)”?"
-        alert.informativeText = "A link asked to open this machine. Its saved password will be used."
+        alert.informativeText = "A link asked to open this machine. Its saved password or key will be used."
         alert.addButton(withTitle: "Connect")
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: self) { [weak self] answer in
@@ -188,7 +188,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         guard attachedSheet == nil else { return }
         let alert = NSAlert()
         alert.messageText = "Remove “\(machine.name)”?"
-        alert.informativeText = "Its address and password will be deleted from this Mac."
+        alert.informativeText = "Its address and its password or key will be deleted from this Mac."
         alert.addButton(withTitle: "Remove").hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: self) { [weak self] answer in
@@ -264,7 +264,7 @@ extension ConnectionState {
         switch self {
         case .connected: .systemGreen
         case .connecting, .reconnecting: .systemYellow
-        case .wrongPassword, .unknownCertificate, .passwordUnavailable, .refused: .systemOrange
+        case .wrongPassword, .unknownCertificate, .passwordUnavailable, .refused, .keyRefused, .keyWithheld: .systemOrange
         case .disconnected, .unreachable, .notRunning: .systemGray
         }
     }
@@ -286,6 +286,7 @@ extension ConnectionState {
         case .unknownCertificate: "Certificate Changed"
         case .passwordUnavailable: "Password Unavailable"
         case .refused: "Connection Refused"
+        case .keyRefused, .keyWithheld: "Not Paired"
         }
     }
 }

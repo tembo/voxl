@@ -4,17 +4,25 @@ import Network
 import Observation
 import VoxlProtocol
 
-/// A machine announcing itself with `voxl --advertise`. Anyone on the network can announce
-/// anything, so this only fills in an address: the password and certificate steps still apply.
+/// A machine announcing itself with `voxl --advertise` or `voxl pair`. Anyone on the network can announce
+/// anything, so this only fills in an address: the password and certificate steps, or
+/// pairing, still apply.
 public struct NearbyMachine: Identifiable, Hashable, Sendable {
+    /// What it's announced as.
+    public let id: String
+    /// The same, fit to show.
     public let name: String
     /// IP address and port. voxl turns away requests for its `.local` name (src/access.rs).
     public let address: ServerAddress
 
-    public var id: String { name }
+    init(service: String, address: ServerAddress) {
+        id = service
+        name = PeerName.clean(service) ?? address.host
+        self.address = address
+    }
 }
 
-/// Finds machines running `voxl --advertise` on the local network over Bonjour.
+/// Finds machines announcing voxl on the local network over Bonjour.
 @MainActor @Observable
 public final class NearbyMachines {
     public private(set) var machines: [NearbyMachine] = []
@@ -54,7 +62,7 @@ public final class NearbyMachines {
         var services: [String: String] = [:]
         for case .service(let name, _, let domain, _) in results.map(\.endpoint) { services[name] = domain }
         lookup?.cancel()
-        machines.removeAll { services[$0.name] == nil }
+        machines.removeAll { services[$0.id] == nil }
         lookup = Task {
             await withTaskGroup(of: (String, ServerAddress?).self) { group in
                 for (name, domain) in services {
@@ -62,8 +70,8 @@ public final class NearbyMachines {
                 }
                 for await (name, address) in group {
                     guard !Task.isCancelled else { return }
-                    machines.removeAll { $0.name == name }
-                    if let address { machines.append(NearbyMachine(name: name, address: address)) }
+                    machines.removeAll { $0.id == name }
+                    if let address { machines.append(NearbyMachine(service: name, address: address)) }
                     machines.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
                 }
             }
