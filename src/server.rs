@@ -372,6 +372,12 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                 input(InputEvent::Move { x, y });
             }
         }
+        #[cfg(target_os = "linux")]
+        "mr" => {
+            if let (Some(dx), Some(dy)) = (num(&mut it), num(&mut it)) {
+                input(InputEvent::Relative { dx, dy });
+            }
+        }
         "b" => {
             if let (Some(button), Some(d)) = (num::<u8>(&mut it), num::<u8>(&mut it)) {
                 input(InputEvent::Button {
@@ -470,10 +476,11 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
 mod tests {
     use super::*;
 
-    /// Every command the web client sends (web/src/protocol.ts), with arguments.
+    /// Commands sent by the web and native clients, with arguments.
     const ALL: &[&str] = &[
         "a,1",
         "m,10,20",
+        "mr,-32,17",
         "b,1,1",
         "b,1,0",
         "s,0,1",
@@ -530,12 +537,30 @@ mod tests {
         for c in ALL {
             handle_text(&s, &client, c, &mut rtts);
         }
+        #[cfg(target_os = "linux")]
+        {
+            for cmd in ["mr,32768,0", "mr,0,-32769", "mr,1"] {
+                handle_text(&s, &client, cmd, &mut rtts);
+            }
+        }
+        let events: Vec<_> = input_rx.try_iter().collect();
+        #[cfg(target_os = "linux")]
+        {
+            let motion: Vec<_> = events
+                .iter()
+                .filter_map(|ev| match ev {
+                    InputEvent::Relative { dx, dy } => Some((*dx, *dy)),
+                    _ => None,
+                })
+                .collect();
+            if read_only {
+                assert!(motion.is_empty());
+            } else {
+                assert_eq!(motion, [(-32, 17)]);
+            }
+        }
         let resized = hub.resize_req.lock().is_some();
-        (
-            input_rx.try_iter().count(),
-            mic_rx.try_iter().count(),
-            resized,
-        )
+        (events.len(), mic_rx.try_iter().count(), resized)
     }
 
     #[test]

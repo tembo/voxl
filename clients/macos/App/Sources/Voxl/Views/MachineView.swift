@@ -27,6 +27,12 @@ struct MachineView: View {
                     takesInput: session === selected && session.takesInput)
                     .clipShape(shape)
                     .overlay { shape.strokeBorder(Self.hairline, lineWidth: 1).allowsHitTesting(false) }
+                    .overlay(alignment: .top) {
+                        if isShown {
+                            MouseCaptureNotice(capture: session.view.mouseCapture)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .aspectRatio(session.desktop, contentMode: .fit)
                     .opacity(isShown ? 1 : 0)
                     .allowsHitTesting(isShown)
@@ -75,6 +81,33 @@ private struct StreamHost: NSViewRepresentable {
             } else if window.firstResponder === view {
                 window.makeFirstResponder(nil)
             }
+        }
+    }
+}
+
+/// Show changes only. Opening a tab with a free pointer should stay quiet.
+private struct MouseCaptureNotice: View {
+    let capture: StreamView.MouseCapture
+    @State private var notice: Bool?
+
+    var body: some View {
+        ZStack {
+            if let captured = notice {
+                Label(captured ? "Mouse captured · Esc to release" : "Mouse released",
+                      systemImage: captured ? "lock.fill" : "lock.open.fill")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.8), in: Capsule())
+                    .padding(.top, 16)
+            }
+        }
+        .onChange(of: capture.isCaptured) { _, captured in notice = captured }
+        .task(id: notice) {
+            guard notice != nil else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            withAnimation(.easeOut(duration: 0.15)) { notice = nil }
         }
     }
 }

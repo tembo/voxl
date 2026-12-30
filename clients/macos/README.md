@@ -40,9 +40,12 @@ to a certificate of yours to avoid that.
   seconds, the app reconnects. A hidden tab only waits for the hello.
 - `r` (release all) lets go of every viewer's keys and buttons, so a tab only sends it while
   it holds some itself.
-- While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab
-  and ⌃⌘F. Everything else goes to the machine, including ⌘W. On Linux and Windows
+- While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab,
+  ⌃⌘G and ⌃⌘F. Everything else goes to the machine, including ⌘W. On Linux and Windows
   machines the left ⌘ is Control and the right ⌘ is Super.
+- With a compatible Linux server, press ⌃⌘G or choose View → Capture Mouse to capture
+  relative mouse movements. A pointer outside the picture moves to its middle first.
+  Escape or switching away releases the pointer. A brief message confirms capture and release.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
   remote clipboard and pastes it. Use left ⌘⇧V in Linux terminals. Control shortcuts use
   the remote clipboard directly. The app does not sync the Mac clipboard in the background.
@@ -52,3 +55,16 @@ to a certificate of yours to avoid that.
 - A self-signed certificate (`--tls`) is shown once, then pinned. If it changes, the app
   shows the old and new fingerprints and asks before it sends the password. It also asks
   before a password goes to an unencrypted address, even one that doesn't answer yet.
+
+### Relative mouse input on Linux
+
+The server advertises `relativePointer` when its X server has XTEST and it isn't
+read-only. The Mac can then send `mr,dx,dy` instead of absolute coordinates. Both
+deltas are signed 16-bit integers. Positive values move right and down. The server
+injects relative XTEST motion by default.
+
+A nested display viewer can receive unclipped movement directly by setting the
+X11 property `_VOXL_RELATIVE_MOTION` (CARDINAL, format 32, value 1) on its focus
+window. While focused, it receives a ClientMessage of that type with format 32.
+Read the first two data words as signed deltas and forward each pair once.
+Avoid sending absolute coordinates on clicks until ordinary pointer movement resumes.

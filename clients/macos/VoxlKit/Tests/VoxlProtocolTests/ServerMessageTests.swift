@@ -21,15 +21,17 @@ import Testing
         #expect(h.stripes == [.init(y: 0, height: 400), .init(y: 400, height: 400)])
         #expect(h.os == "linux")
         #expect(!h.readOnly)
+        #expect(!h.relativePointer)
     }
 
     @Test func helloWithoutStripesIsOneStripe() {
-        guard case .hello(let h)? = ServerMessage.parse(text: #"{"t":"hello","w":640,"h":480,"readOnly":true}"#) else {
+        guard case .hello(let h)? = ServerMessage.parse(text: #"{"t":"hello","w":640,"h":480,"readOnly":true,"relativePointer":true}"#) else {
             Issue.record("not a hello")
             return
         }
         #expect(h.stripes == [.init(y: 0, height: 480)])
         #expect(h.readOnly)
+        #expect(h.relativePointer)
     }
 
     @Test func pingIsEchoedExactly() {

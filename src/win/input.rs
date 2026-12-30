@@ -510,7 +510,7 @@ pub fn spawn(
     _display: Option<String>,
     clipboard: Option<super::desktop::ClipboardHandle>,
     px_per_notch: f64,
-) -> Result<mpsc::Sender<InputEvent>, String> {
+) -> Result<(mpsc::Sender<InputEvent>, bool), String> {
     let mut inj = Injector {
         pressed: HashMap::new(),
         mods: HashMap::new(),
@@ -547,7 +547,8 @@ pub fn spawn(
             }
         })
         .unwrap();
-    Ok(tx)
+    // No relative motion here.
+    Ok((tx, false))
 }
 
 #[cfg(test)]

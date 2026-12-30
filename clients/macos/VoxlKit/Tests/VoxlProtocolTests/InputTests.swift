@@ -7,6 +7,7 @@ import Testing
     @Test func commands() {
         #expect(Command.ack(4_294_967_295).text == "a,4294967295")
         #expect(Command.video(true).text == "v,1" && Command.video(false).text == "v,0")
+        #expect(Command.relative(dx: -32, dy: 17).text == "mr,-32,17")
         #expect(Command.move(x: 10, y: 20).text == "m,10,20")
         #expect(Command.button(3, down: true).text == "b,3,1")
         #expect(Command.scroll(dx: 0, dy: -12.34).text == "sp,0.0,-12.3")

@@ -26,6 +26,11 @@ final class StreamView: NSView {
     private var cursorImage: CursorImage?
     private var lastMove: (x: Int, y: Int)?
     private var keyUps: Any?
+    @Observable final class MouseCapture {
+        fileprivate(set) var isCaptured = false
+    }
+    let mouseCapture = MouseCapture()
+    private var capturedMotion = PointerCapture.Motion()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -112,10 +117,16 @@ final class StreamView: NSView {
             decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
-    override func resetCursorRects() {
-        guard acceptsInput, let fit else { return }
+    /// The desktop's place in this view, in its own coordinates.
+    private var pictureRect: NSRect? {
+        guard let fit else { return nil }
         let r = NSRect(x: fit.x / scale, y: fit.y / scale, width: fit.width / scale, height: fit.height / scale)
-        addCursorRect(r.intersection(bounds), cursor: cursor)
+        return r.intersection(bounds)
+    }
+
+    override func resetCursorRects() {
+        guard acceptsInput, let pictureRect else { return }
+        addCursorRect(pictureRect, cursor: cursor)
     }
 
     // MARK: Mouse
@@ -126,8 +137,46 @@ final class StreamView: NSView {
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
 
+    /// Disassociate motion only while this view has focus. Escape always gets out. From the
+    /// menu, or a shortcut with the pointer elsewhere, the pointer moves onto the picture first.
+    @objc func toggleMouseCapture(_ sender: Any?) {
+        if mouseCapture.isCaptured { releaseMouse(); return }
+        guard let window, let pictureRect, let firstScreen = NSScreen.screens.first,
+              PointerCapture.isAllowed(
+                  hello: hello, acceptsInput: acceptsInput, isKeyWindow: window.isKeyWindow,
+                  isFocused: window.firstResponder === self),
+              let start = PointerCapture.start(
+                  pointer: NSEvent.mouseLocation, picture: window.convertToScreen(convert(pictureRect, to: nil)),
+                  screens: NSScreen.screens.map(\.visibleFrame), firstScreenHeight: firstScreen.frame.height),
+              PointerCapture.begin(
+                  start, associate: { CGAssociateMouseAndMouseCursorPosition($0 ? 1 : 0) == .success },
+                  warp: { CGWarpMouseCursorPosition($0) == .success })
+        else { NSSound.beep(); return }
+        capturedMotion = .init(movedAt: start == .here ? nil : ProcessInfo.processInfo.systemUptime)
+        mouseCapture.isCaptured = true
+        lastMove = nil
+        NSCursor.hide()
+    }
+
+    private func releaseMouse() {
+        guard mouseCapture.isCaptured else { return }
+        mouseCapture.isCaptured = false
+        CGAssociateMouseAndMouseCursorPosition(1)
+        NSCursor.unhide()
+        lastMove = nil
+    }
+
     private func move(_ e: NSEvent) {
         guard acceptsInput, let fit else { return }
+        if mouseCapture.isCaptured {
+            // Button and scroll events also call move, but have no motion to forward.
+            guard [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains(e.type),
+                  let event = e.cgEvent, capturedMotion.forwards(eventAt: e.timestamp) else { return }
+            let dx = Int16(clamping: event.getIntegerValueField(.mouseEventDeltaX))
+            let dy = Int16(clamping: event.getIntegerValueField(.mouseEventDeltaY))
+            if dx != 0 || dy != 0 { send?(.relative(dx: dx, dy: dy)) }
+            return
+        }
         let p = convert(e.locationInWindow, from: nil)
         let at = fit.desktopPoint(x: p.x * scale, y: p.y * scale)
         if let last = lastMove, last == at { return }
@@ -172,6 +221,7 @@ final class StreamView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil { releaseMouse() }
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         if let keyUps { NSEvent.removeMonitor(keyUps) }
         keyUps = nil
@@ -192,6 +242,7 @@ final class StreamView: NSView {
 
     /// Lets go of what's held down here, so nothing stays held when this loses focus.
     @objc func releaseKeys() {
+        releaseMouse()
         lastMove = nil
         send(held.releaseAll())
     }
@@ -212,7 +263,7 @@ final class StreamView: NSView {
         let flags = e.modifierFlags.intersection([.command, .control, .option, .shift])
         let key = e.charactersIgnoringModifiers ?? ""
         if e.keyCode == 48 { return flags == .control || flags == [.control, .shift] }
-        if flags == [.control, .command] { return key == "f" }
+        if flags == [.control, .command] { return key == "f" || key == "g" }
         return flags == .command && key.count == 1 && "123456789tkqhm,".contains(key)
     }
 
@@ -248,6 +299,7 @@ final class StreamView: NSView {
 
     override func keyDown(with e: NSEvent) {
         guard acceptsInput else { return }
+        if mouseCapture.isCaptured && e.keyCode == 53 { releaseMouse(); return }
         syncModifiers(e.modifierFlags)
         if e.isARepeat, let keysym = held.keysym(of: e.keyCode) {
             send?(.key(keysym, down: true))

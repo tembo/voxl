@@ -87,8 +87,9 @@ public struct Hello: Decodable, Equatable, Sendable {
     public let os: String?
     /// The server only shows its desktop and ignores input.
     public let readOnly: Bool
+    public let relativePointer: Bool
 
-    enum CodingKeys: String, CodingKey { case w, h, stripes, os, readOnly }
+    enum CodingKeys: String, CodingKey { case w, h, stripes, os, readOnly, relativePointer }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -97,6 +98,7 @@ public struct Hello: Decodable, Equatable, Sendable {
         let listed = try c.decodeIfPresent([Stripe].self, forKey: .stripes) ?? []
         stripes = listed.isEmpty ? [Stripe(y: 0, height: height)] : listed
         os = try c.decodeIfPresent(String.self, forKey: .os)
+        relativePointer = try c.decodeIfPresent(Bool.self, forKey: .relativePointer) ?? false
         readOnly = try c.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
     }
 }
