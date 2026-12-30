@@ -35,7 +35,7 @@ struct MachineView: View {
                     .accessibilityHidden(!isShown)
             }
             if let selected {
-                if !selected.isLive { StateView(session: selected, model: model).id(selected.id) }
+                if !selected.isLive { StateView(session: selected, model: model) { window.edit($0, pairs: true) }.id(selected.id) }
             } else if !model.expanded.isEmpty {
                 ContentUnavailableView {
                     Label("Open in Another Window", systemImage: "macwindow.on.rectangle")

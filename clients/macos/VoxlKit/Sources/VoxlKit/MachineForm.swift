@@ -41,6 +41,9 @@ public final class MachineForm {
     private let onClose: @MainActor (UUID?) -> Void
 
     private var savedPassword = ""
+    /// The device key it signs in with, unless a password is entered.
+    private var savedKey: DeviceKey?
+    public var isPaired: Bool { savedKey != nil }
     /// What was submitted, to be saved once the question is answered.
     private var pending: (machine: Machine, password: String?)?
     private var probe: Task<Void, Never>?
@@ -56,10 +59,17 @@ public final class MachineForm {
         self.onClose = onClose
     }
 
-    /// The saved password, to fill in. Empty if there's none or it can't be read.
+    /// The saved password, to fill in. Empty if there's none, if it can't be read, or if the
+    /// machine is paired: a key isn't shown.
     public func loadPassword(from secrets: any SecretStore) -> String {
         guard let existing else { return "" }
-        do { savedPassword = try secrets.password(for: existing.id) ?? "" } catch {
+        do {
+            switch try secrets.credential(for: existing.id) {
+            case .password(let password): savedPassword = password
+            case .deviceKey(let key): savedKey = key
+            case nil: break
+            }
+        } catch {
             problem = "\(error.localizedDescription) It stays as it is unless you enter a new one."
         }
         return savedPassword
@@ -85,6 +95,14 @@ public final class MachineForm {
             machine.name = typed.isEmpty ? ServerAddress(url.absoluteString)?.suggestedName ?? "Machine" : typed
             machine.url = url
             machine.certificate = found == nil ? known : found?.certificate
+            if password == nil, let savedKey {
+                if let obstacle = obstacle(to: savedKey, at: url, found) {
+                    problem = obstacle
+                    return
+                }
+                pending = (machine, nil)
+                return confirm()
+            }
             pending = (machine, password)
             if let presented = found?.certificate, presented != known {
                 question = .certificate(CertificateChange(url: url, trusted: known, presented: presented))
@@ -94,6 +112,19 @@ public final class MachineForm {
                 confirm()
             }
         }
+    }
+
+    /// Why the key can't be used at this address. Trusting another certificate isn't offered
+    /// for a key, only pairing again.
+    private func obstacle(to key: DeviceKey, at url: URL, _ found: ServerProbe.Found?) -> String? {
+        let host = url.host() ?? ""
+        if url.scheme != "https" {
+            return "“\(host)” isn’t encrypted, so this Mac’s key isn’t sent there. Start voxl with --tls, or enter a password."
+        }
+        if let found, found.presented != key.certificate {
+            return "“\(host)” doesn’t have the certificate this Mac was paired with, so its key isn’t sent there. Pair again, or enter a password."
+        }
+        return nil
     }
 
     /// The question's answer is yes.

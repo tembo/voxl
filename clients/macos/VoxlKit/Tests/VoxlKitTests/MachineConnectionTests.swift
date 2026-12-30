@@ -79,7 +79,7 @@ import VoxlProtocol
         init(_ machine: Machine, video: Bool, timeout: Duration) async {
             let (started, add) = AsyncStream<VideoStream>.makeStream()
             connection = MachineConnection(
-                machine: machine, password: "synthetic", timeout: timeout, onStream: { add.yield($0) }, onFrame: { _, _ in })
+                machine: machine, credential: .password("synthetic"), timeout: timeout, onStream: { add.yield($0) }, onFrame: { _, _ in })
             self.started = started
             await connection.setVideo(video)
             await connection.start()
@@ -189,7 +189,7 @@ import VoxlProtocol
         let (streams, begin) = AsyncStream<UInt64>.makeStream()
         let ended = Mutex<[UInt64]>([])
         let connection = MachineConnection(
-            machine: try await server.machine(), password: "synthetic", onStream: { begin.yield($0.id) },
+            machine: try await server.machine(), credential: .password("synthetic"), onStream: { begin.yield($0.id) },
             onStreamEnd: { id in ended.withLock { $0.append(id) } }, onFrame: { _, _ in })
         await connection.setVideo(true)
         await connection.start()

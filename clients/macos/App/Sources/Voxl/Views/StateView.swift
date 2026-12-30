@@ -5,6 +5,8 @@ import VoxlKit
 struct StateView: View {
     let session: MachineSession
     let model: AppModel
+    /// Opens the sheet that pairs with a machine.
+    let pair: (Machine) -> Void
     /// Connecting is usually quick, so its message only shows after a moment.
     @State private var isSlow = false
     @State private var password = ""
@@ -68,8 +70,22 @@ struct StateView: View {
             } actions: {
                 Button("Trust New Certificate") { model.trust(fingerprint, for: session.id) }
             }
+        case .keyRefused:
+            message("Not Paired Anymore", "lock", "“\(name)” no longer accepts this Mac’s key. To pair again, run “voxl pair” on it.") {
+                Button("Pair Again…") { pair(session.machine) }
+            }
+        case .keyWithheld(.certificateChanged):
+            message("Certificate Changed", "exclamationmark.shield",
+                    "“\(name)” doesn’t have the certificate it was paired with, so this Mac didn’t send its key. voxl may have been set up again, or something else is at its address. To pair again, run “voxl pair” on it.") {
+                Button("Pair Again…") { pair(session.machine) }
+            }
+        case .keyWithheld(.unencrypted):
+            message("Connection Isn’t Encrypted", "lock.open",
+                    "This Mac only sends its key for “\(name)” over an encrypted connection. Start voxl with --tls, then run “voxl pair” on it.") {
+                Button("Pair Again…") { pair(session.machine) }
+            }
         case .passwordUnavailable(let reason):
-            message("Password Unavailable", "lock.slash", reason) {
+            message("Can’t Sign In", "lock.slash", reason) {
                 Button("Try Again") { session.retry() }
             }
         case .refused(let reason):

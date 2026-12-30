@@ -31,17 +31,7 @@ import VoxlProtocol
     private func start(connected: Bool = false) async throws {
         var machine = try await server.machine()
         machine.os = "macos"
-        library.machines = [machine, linked]
-        library.tabs = [machine.id]
-        library.selected = machine.id
-        let connection = MachineConnection(
-            machine: machine, password: "synthetic", timeout: .milliseconds(connected ? 30_000 : 200),
-            onStream: { _ in }, onFrame: { _, _ in })
-        selected = connection
-        Task { [weak self] in
-            for await case .state(let new) in connection.events { self?.state = new }
-        }
-        await connection.start()
+        await select(machine, .password("synthetic"), timeout: .milliseconds(connected ? 30_000 : 200))
         if connected {
             try await wait { server.connections == 1 }
             server.send(#"{"t":"hello","w":640,"h":480}"#)
@@ -50,6 +40,20 @@ import VoxlProtocol
             try await wait { state == .unreachable || state == .notRunning }
         }
         #expect(server.connections == 1)
+    }
+
+    /// Makes it the selected machine, whose tab connects.
+    private func select(_ machine: Machine, _ credential: Credential, timeout: Duration) async {
+        library.machines = [machine, linked]
+        library.tabs = [machine.id]
+        library.selected = machine.id
+        let connection = MachineConnection(
+            machine: machine, credential: credential, timeout: timeout, onStream: { _ in }, onFrame: { _, _ in })
+        selected = connection
+        Task { [weak self] in
+            for await case .state(let new) in connection.events { self?.state = new }
+        }
+        await connection.start()
     }
 
     private func wait(for condition: () -> Bool) async throws {
@@ -108,6 +112,42 @@ import VoxlProtocol
         try await expectNoAttempt()
         await setVisible(true)
         try await wait { server.connections == 2 }
+        await selected.stop()
+    }
+
+    /// The same with a paired machine that's back by the time the link comes, so a retry would
+    /// send its key.
+    @Test(.timeLimit(.minutes(1)), arguments: Target.allCases, [true, false])
+    func aLinkThatShowsTheWindowDoesNotSendADeviceKey(target: Target, linkFirst: Bool) async throws {
+        let identity = try TestIdentity()
+        let secret = "voxl_" + String(repeating: "5a", count: 32)
+        let key = try #require(DeviceKey(secret, certificate: identity.fingerprint))
+        let before = try TLSServer(identity)
+        let url = try await before.url()
+        before.stop()
+        try await Task.sleep(for: .milliseconds(100))
+        await select(
+            Machine(name: "paired", url: url, certificate: identity.fingerprint, os: "macos"), .deviceKey(key),
+            timeout: .seconds(5))
+        try await wait { state == .unreachable || state == .notRunning }
+        let port = try #require(url.port)
+        let paired = try TLSServer(identity, port: .init(integerLiteral: UInt16(port)))
+        _ = try await paired.url()
+
+        if linkFirst { openLink(to: target) }
+        await setVisible(true)
+        if !linkFirst {
+            try await Task.sleep(for: .milliseconds(20))
+            openLink(to: target)
+        }
+        try await Task.sleep(for: delay * 2)
+        #expect(paired.connections == 0 && passwordReads == 0 && saves == 0)
+        #expect((yes != nil) == (target == .saved))
+
+        // Once the user shows the window, it does go out.
+        await setVisible(false)
+        await setVisible(true)
+        try await wait { paired.received.contains { $0.contains("Bearer \(secret)") } }
         await selected.stop()
     }
 

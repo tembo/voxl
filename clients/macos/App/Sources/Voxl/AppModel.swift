@@ -38,7 +38,7 @@ final class AppModel {
     var selected: MachineSession? { library.selected.flatMap { sessions[$0] } }
 
     /// Reopens the tabs of the last launch. Without `connects`, for when a link launched the
-    /// app, no password is read and each one waits until the user chooses it.
+    /// app, no password or key is read and each one waits until the user chooses it.
     func restore(connects: Bool = true) {
         for machine in library.tabs.compactMap({ id in library.machines.first { $0.id == id } }) {
             startSession(machine, connects: connects)
@@ -95,14 +95,23 @@ final class AppModel {
     // MARK: Machines
 
     /// Saves a new or changed machine, reconnecting if it's open. A nil password leaves the
-    /// saved one alone. Changes nothing if the Keychain refuses.
+    /// saved one, or the device key, alone. Changes nothing if the Keychain refuses.
     func save(_ machine: Machine, password: String?) throws {
-        try library.save(machine, password: password, in: secrets)
-        reconnect(machine, password: password)
+        let credential = password.map(Credential.password)
+        try library.save(machine, credential: credential, in: secrets)
+        reconnect(machine, credential: credential)
         save()
     }
 
-    /// Deletes a machine and its password. Changes nothing if the Keychain refuses.
+    /// Saves a machine after Done, or updates it. Changes nothing if the Keychain refuses.
+    func save(_ paired: Pairing.Result) throws -> UUID {
+        let machine = try library.pair(paired, in: secrets)
+        reconnect(machine, credential: .deviceKey(paired.key))
+        save()
+        return machine.id
+    }
+
+    /// Deletes a machine and its password or key. Changes nothing if the Keychain refuses.
     func remove(_ id: UUID) throws {
         try library.remove(id, in: secrets)
         close(id)
@@ -117,16 +126,16 @@ final class AppModel {
     /// The user accepted the certificate the machine shows now.
     func trust(_ fingerprint: String, for id: UUID) {
         guard let machine = library.trust(fingerprint, for: id) else { return }
-        reconnect(machine, password: nil)
+        reconnect(machine, credential: nil)
         save()
     }
 
-    private func reconnect(_ machine: Machine, password: String?) {
+    private func reconnect(_ machine: Machine, credential: Credential?) {
         guard let session = sessions[machine.id] else { return }
-        if let password = password ?? session.password {
-            session.connect(to: machine, password: password)
+        if let credential = credential ?? session.credential {
+            session.connect(to: machine, credential: credential)
         } else {
-            loadPassword(for: session)
+            loadCredential(for: session)
         }
     }
 
@@ -139,27 +148,27 @@ final class AppModel {
             library.machines[i].os = os
             save()
         }
-        session.loadPassword = { [weak self, weak session] in
-            if let self, let session { loadPassword(for: session) }
+        session.loadCredential = { [weak self, weak session] in
+            if let self, let session { loadCredential(for: session) }
         }
         sessions[id] = session
-        if connects { loadPassword(for: session) }
+        if connects { loadCredential(for: session) }
     }
 
-    /// Gets the password from the Keychain, then connects. Not without one if it can't be read.
-    private func loadPassword(for session: MachineSession) {
+    /// Gets the password or key from the Keychain, then connects. Not without if it can't be read.
+    private func loadCredential(for session: MachineSession) {
         let id = session.id
-        library.machines.first { $0.id == id }.map(session.waitForPassword)
+        library.machines.first { $0.id == id }.map(session.waitForCredential)
         Task { [secrets] in
             // Off the main thread: the Keychain may stop to ask the user first.
-            let password = await Task.detached { Result { try secrets.password(for: id) } }.value
-            // Unless the tab was closed, or a new password was saved, in the meantime.
+            let credential = await Task.detached { Result { try secrets.credential(for: id) } }.value
+            // Unless the tab was closed, or a new one was saved, in the meantime.
             guard sessions[id] === session, !session.isStarted,
                   let machine = library.machines.first(where: { $0.id == id })
             else { return }
-            switch password {
-            case .success(let password): session.connect(to: machine, password: password ?? "")
-            case .failure(let error): session.passwordFailed(error)
+            switch credential {
+            case .success(let credential): session.connect(to: machine, credential: credential ?? .password(""))
+            case .failure(let error): session.credentialFailed(error)
             }
         }
     }
@@ -183,10 +192,10 @@ final class MachineSession: Identifiable {
 
     @ObservationIgnored let view = StreamView()
     @ObservationIgnored var onPlatform: ((String) -> Void)?
-    /// Reads the password again and connects.
-    @ObservationIgnored var loadPassword: (() -> Void)?
+    /// Reads the password or key again and connects.
+    @ObservationIgnored var loadCredential: (() -> Void)?
     /// The one in use; nil until it's read from the Keychain.
-    @ObservationIgnored private(set) var password: String?
+    @ObservationIgnored private(set) var credential: Credential?
     @ObservationIgnored private var connection: MachineConnection?
     @ObservationIgnored private var events: Task<Void, Never>?
     @ObservationIgnored private var isVisible = false
@@ -209,14 +218,14 @@ final class MachineSession: Identifiable {
     /// The desktop on screen is the machine as it is now, so clicks land where they should.
     var takesInput: Bool { state == .connected && readiness.takesInput }
 
-    func connect(to machine: Machine, password: String) {
+    func connect(to machine: Machine, credential: Credential) {
         stop()
         self.machine = machine
-        self.password = password
+        self.credential = credential
         wasLive = false
         enter(.connecting)
         let connection = MachineConnection(
-            machine: machine, password: password, onStream: view.renderer.begin,
+            machine: machine, credential: credential, onStream: view.renderer.begin,
             onStreamEnd: view.renderer.end, onFrame: view.renderer.show)
         self.connection = connection
         view.send = { [weak connection] in connection?.send($0) }
@@ -240,12 +249,12 @@ final class MachineSession: Identifiable {
         connection = nil
     }
 
-    func waitForPassword(of machine: Machine) {
+    func waitForCredential(of machine: Machine) {
         self.machine = machine
         enter(.connecting)
     }
 
-    func passwordFailed(_ error: any Error) { enter(.passwordUnavailable(error.localizedDescription)) }
+    func credentialFailed(_ error: any Error) { enter(.passwordUnavailable(error.localizedDescription)) }
 
     func setVisible(_ on: Bool, retries: Bool) {
         guard isVisible != on else { return }
@@ -264,7 +273,7 @@ final class MachineSession: Identifiable {
         if let connection {
             Task { await connection.retryNow() }
         } else if state.needsUser || state == .disconnected {
-            loadPassword?()
+            loadCredential?()
         }
     }
 

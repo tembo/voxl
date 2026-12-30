@@ -8,6 +8,8 @@ public enum ServerProbe {
         public let url: URL
         /// Set when the certificate is self-signed: show it before sending a password.
         public let certificate: String?
+        /// The certificate, whoever signed it. Nil without encryption.
+        var presented: String? = nil
     }
 
     /// The connection is unencrypted and leaves this Mac.
@@ -22,6 +24,10 @@ public enum ServerProbe {
         case notRunning
         case unknownCertificate(String)
         case unreachable
+        /// It no longer accepts this Mac's device key.
+        case keyRefused
+        /// The device key wasn't sent.
+        case keyWithheld(KeyObstacle)
     }
 
     /// Tries the address's usual ports together and picks the best one voxl answers on.
@@ -32,7 +38,7 @@ public enum ServerProbe {
                 group.addTask {
                     let r = await get(url.appending(path: "healthz"), pinned: nil, acceptAny: true, timeout: 5)
                     let ok = r.status == 200 && r.body.trimmingCharacters(in: .whitespacesAndNewlines) == "ok"
-                    return (i, ok ? Found(url: url, certificate: r.certificate) : nil)
+                    return (i, ok ? Found(url: url, certificate: r.certificate, presented: r.presented) : nil)
                 }
             }
             var found: [Int: Found] = [:]
@@ -43,7 +49,12 @@ public enum ServerProbe {
 
     /// Why a socket that failed to open did: Network.framework doesn't report the HTTP
     /// status of a refused handshake, so ask for a page that needs the password too.
-    static func diagnose(_ url: URL, password: String, certificate: String?) async -> Diagnosis {
+    static func diagnose(_ url: URL, credential: Credential, certificate: String?) async -> Diagnosis {
+        let password: String
+        switch credential {
+        case .password(let p): password = p
+        case .deviceKey(let key): return await diagnose(url, key: key)
+        }
         let r = await get(url.appending(path: "stats"), password: password, pinned: certificate, timeout: 5)
         if let unknown = r.certificate { return .unknownCertificate(unknown) }
         switch r.status {
@@ -55,10 +66,31 @@ public enum ServerProbe {
         }
     }
 
+    private static func diagnose(_ url: URL, key: DeviceKey) async -> Diagnosis {
+        do {
+            let r = try await PinnedRequest.stats(url, key: key).send(timeout: .seconds(5))
+            switch r.status {
+            case 200: return .fine
+            case 401: return .keyRefused
+            case 403: return .refused(String(decoding: r.body.prefix(1000), as: UTF8.self))
+            default: return .notRunning
+            }
+        } catch PinnedRequest.Failure.notEncrypted {
+            return .keyWithheld(.unencrypted)
+        } catch PinnedRequest.Failure.wrongCertificate {
+            return .keyWithheld(.certificateChanged)
+        } catch PinnedRequest.Failure.connectionRefused {
+            return .notRunning
+        } catch {
+            return .unreachable
+        }
+    }
+
     private struct Reply {
         var status: Int?
         var body = ""
         var certificate: String?
+        var presented: String?
         var connectionRefused = false
     }
 
@@ -81,6 +113,7 @@ public enum ServerProbe {
             reply.connectionRefused = (error as? URLError)?.code == .cannotConnectToHost
         }
         reply.certificate = delegate.unknown.withLock { $0 }
+        reply.presented = delegate.presented.withLock { $0 }
         return reply
     }
 
@@ -88,6 +121,7 @@ public enum ServerProbe {
         let pinned: String?
         let acceptAny: Bool
         let unknown = Mutex<String?>(nil)
+        let presented = Mutex<String?>(nil)
 
         init(pinned: String?, acceptAny: Bool) {
             self.pinned = pinned
@@ -98,6 +132,7 @@ public enum ServerProbe {
             _ session: URLSession, didReceive challenge: URLAuthenticationChallenge
         ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
             guard let trust = challenge.protectionSpace.serverTrust else { return (.performDefaultHandling, nil) }
+            presented.withLock { $0 = Trust.fingerprint(trust) }
             if case .unknown(let fingerprint) = Trust.evaluate(trust, pinned: pinned) {
                 unknown.withLock { $0 = fingerprint }
                 if !acceptAny { return (.cancelAuthenticationChallenge, nil) }

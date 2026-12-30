@@ -9,18 +9,19 @@ speaks the same WebSocket protocol as the browser client, so any voxl server wor
 open "build/voxl.app"
 swift test                     # the app: launching it with and without a link
 cd VoxlKit && swift test       # on Linux this runs the protocol tests only
+VOXL_BINARY=/path/to/voxl swift test --filter PairingEndToEnd   # pairs with a real voxl
 ```
 
 `Package.swift` also opens in Xcode. The default signature is ad hoc, so after a rebuild
-macOS asks before the app may read passwords an earlier build saved. Set `SIGN_IDENTITY`
-to a certificate of yours to avoid that.
+macOS asks before the app may read passwords and keys an earlier build saved. Set
+`SIGN_IDENTITY` to a certificate of yours to avoid that.
 
 ## Layout
 
 | Path                           |                                                                             |
 | ------------------------------ | --------------------------------------------------------------------------- |
 | `App/Sources/Voxl`             | the app: window, tabs, switcher, drawing and input                          |
-| `VoxlKit/Sources/VoxlKit`      | connections, H.264 decoding, saved machines and passwords; no UI            |
+| `VoxlKit/Sources/VoxlKit`      | connections, H.264 decoding, saved machines, passwords and pairing; no UI   |
 | `VoxlKit/Sources/VoxlProtocol` | messages, commands, frame assembly and key mapping; plain Swift, also Linux |
 | `VoxlKit/Tests/…/Fixtures`     | sessions recorded from voxl 0.4.1, for the decoder tests                    |
 
@@ -58,10 +59,11 @@ to a certificate of yours to avoid that.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
   remote clipboard and pastes it. Use left ⌘⇧V in Linux terminals. Control shortcuts use
   the remote clipboard directly. The app does not sync the Mac clipboard in the background.
-- Machines started with `voxl --advertise` show up under "On This Network" in the switcher
-  and the add sheet, and as buttons when no tab is open. Anyone on the network can announce
-  a machine, so choosing one only fills in its address. That's an IP address, because voxl
-  doesn't answer to its `.local` name; if it changes, the machine is listed as new.
+- Machines started with `voxl --advertise`, or while `voxl pair` runs there, show up under
+  "On This Network" in the switcher and the add sheet, and as buttons when no tab is open.
+  Anyone on the network can announce a machine, so choosing one only fills in its address.
+  That's an IP address, because voxl doesn't answer to its `.local` name; if it changes, the
+  machine is listed as new.
 - `voxl://host:port/?token=<password>` opens the add sheet filled in. It's voxl's sign-in link
   with another scheme, and pasting either into Address works too. For a saved machine, the
   password in it is ignored, and the app asks first unless it's the machine on screen.
@@ -69,7 +71,28 @@ to a certificate of yours to avoid that.
   If a link launches the app, the saved tabs stay disconnected until you choose one. If it
   brings up a hidden window, the app avoids trying a lost connection there again, as far as
   it can tell in time that a link did it.
-- Passwords are in the Keychain. If it can't be read, the app says so and doesn't connect.
+- **Pair** gets this Mac a key of its own from `voxl pair`, instead of the password. The app
+  shows a code to type on the machine; the protocol is in `docs/pairing.md`. Every machine that
+  isn't saved yet has the button, because being announced doesn't say whether pairing is open,
+  and finding out would mean contacting machines nobody chose. Clicking it does that, and says
+  what to do if the machine isn't ready.
+- Until the user clicks Done, the key and the certificate are only in memory (`Pairing`).
+  A fake machine can claim to have paired, so Done says to look at the terminal. Return, Enter
+  and timers don't press it, and it never gets the keyboard focus by itself. Someone who uses
+  keyboard navigation can Tab to it and press Space.
+- Storing the key can take voxl 10 seconds, so `confirm` gets 15, with all its repeats. After
+  that, or when it's cancelled, the machine may list this Mac even a little later, and the app
+  says how to check.
+- A device key is stored in the Keychain in one item with the SHA-256 of the machine's
+  certificate, and takes the place of the password. `PinnedRequest` and `MachineConnection`
+  send it only over TLS and only to that certificate, whatever the system or the user trusts
+  otherwise. If the certificate changes, the app offers to pair again, not to trust the new one.
+- Pairing uses the machine's IP address and saves that, also if a host name was typed. It
+  updates the machine it was started from, or the one saved at the address and port that
+  paired. A machine whose address has changed is added as new, because the same certificate
+  isn't proof that it's the same one: copies of a disk image share it. To keep the saved one,
+  change its address with Edit Machine and pair from there.
+- Passwords are in the Keychain too. If it can't be read, the app says so and doesn't connect.
   The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.
 - A self-signed certificate (`--tls`) is shown once, then pinned. If it changes, the app

@@ -1,12 +1,14 @@
 import Foundation
+import VoxlProtocol
 
-/// A machine the user added. Its password is in the Keychain, never here.
+/// A machine the user added. Its password or device key is in the Keychain, never here.
 public struct Machine: Codable, Identifiable, Hashable, Sendable {
     public let id: UUID
     public var name: String
     /// The server's base URL.
     public var url: URL
-    /// SHA-256 of the self-signed certificate the user chose to trust.
+    /// SHA-256 of the self-signed certificate the user chose to trust. A device key goes by the
+    /// one it's stored with instead.
     public var certificate: String?
     /// The server's platform from its last hello, known before it answers again.
     public var os: String?
@@ -76,15 +78,31 @@ public struct Library: Codable, Equatable, Sendable {
         selected = shown.isEmpty ? nil : shown[min(index, shown.count - 1)]
     }
 
-    /// Adds or changes a machine. A nil password leaves the saved one alone. Changes nothing
-    /// if the password can't be saved.
-    public mutating func save(_ machine: Machine, password: String?, in secrets: any SecretStore) throws {
-        if let password { try secrets.setPassword(password, for: machine.id) }
+    /// Adds or changes a machine. A nil credential leaves the saved one alone. Changes nothing
+    /// if the credential can't be saved.
+    public mutating func save(_ machine: Machine, credential: Credential?, in secrets: any SecretStore) throws {
+        if let credential { try secrets.setCredential(credential, for: machine.id) }
         if let i = machines.firstIndex(where: { $0.id == machine.id }) {
             machines[i] = machine
         } else {
             machines.append(machine)
         }
+    }
+
+    /// Saves a machine this Mac was paired with, after Done. Its key replaces the password or
+    /// key it had. That's the machine the user asked to pair, if it was a saved one. Otherwise
+    /// it's the one saved at the address and port that paired. One with the same certificate
+    /// elsewhere may be another machine, made from the same disk image, so it's left alone.
+    /// Changes nothing if the key can't be saved.
+    public mutating func pair(_ paired: Pairing.Result, in secrets: any SecretStore) throws -> Machine {
+        let (target, url, key) = (paired.target, paired.url, paired.key)
+        let saved = machines.first { $0.id == target.existing }
+            ?? machines.first { target.address.names($0.url, at: url) || ServerAddress(url.absoluteString)?.matches($0.url) == true }
+        var machine = saved ?? Machine(name: target.name, url: url)
+        machine.url = url
+        machine.certificate = key.certificate
+        try save(machine, credential: .deviceKey(key), in: secrets)
+        return machine
     }
 
     /// Accepts a machine's new certificate. The password has no part in it.
@@ -94,9 +112,9 @@ public struct Library: Codable, Equatable, Sendable {
         return machines[i]
     }
 
-    /// Forgets a machine and its password. Keeps both if the password can't be deleted.
+    /// Forgets a machine and its password or key. Keeps both if that can't be deleted.
     public mutating func remove(_ id: UUID, in secrets: any SecretStore) throws {
-        try secrets.setPassword("", for: id)
+        try secrets.setCredential(.password(""), for: id)
         machines.removeAll { $0.id == id }
     }
 }

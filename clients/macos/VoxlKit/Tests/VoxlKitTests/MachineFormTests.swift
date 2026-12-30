@@ -122,6 +122,27 @@ import VoxlProtocol
         #expect(log.saved.count == 1 && log.saved[0].password == nil)
     }
 
+    @Test func aKeyIsOnlyKeptForTheCertificateItCameWith() async throws {
+        let certificate = Array(repeating: "AB", count: 32).joined(separator: ":")
+        let key = try #require(DeviceKey("voxl_" + String(repeating: "5a", count: 32), certificate: certificate))
+        try secrets.setCredential(.deviceKey(key), for: machine.id)
+        let f = form(machine)
+        #expect(f.loadPassword(from: secrets) == "" && f.isPaired)
+
+        // Another certificate, also one the system trusts, or none at all.
+        for (url, presented) in [("https://10.0.0.2:6901", "OTHER"), ("http://10.0.0.2:6901", nil)] as [(String, String?)] {
+            f.submit(address: url, name: "pi", password: "")
+            await log.answer(.init(url: URL(string: url)!, certificate: nil, presented: presented))
+            #expect(f.problem != nil && f.question == nil && log.saved.isEmpty, "trusting it isn't offered")
+            f.confirm()
+            #expect(log.saved.isEmpty)
+        }
+        // Its own, at a new address.
+        f.submit(address: "https://10.0.0.3:6901", name: "pi", password: "")
+        await log.answer(.init(url: URL(string: "https://10.0.0.3:6901")!, certificate: certificate, presented: certificate))
+        #expect(log.saved.map(\.machine.url.absoluteString) == ["https://10.0.0.3:6901"] && log.saved[0].password == nil)
+    }
+
     @Test func aRefusedSaveKeepsTheSheetOpenAndSaysSo() async {
         let f = MachineForm(
             existing: nil, find: log.find, save: { _, _ in throw KeychainError(.save, errSecAuthFailed) },
