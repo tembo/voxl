@@ -120,6 +120,8 @@ pub fn clean_name(name: &str) -> String {
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
+    #[cfg(test)]
+    fault: Option<tests::Fault>,
 }
 
 /// Held while changing the file; released when dropped, or by the system if voxl dies.
@@ -141,7 +143,11 @@ impl Store {
                 dir.display()
             ));
         }
-        Ok(Store { dir })
+        Ok(Store {
+            dir,
+            #[cfg(test)]
+            fault: None,
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -205,6 +211,17 @@ impl Store {
         &self,
         change: impl FnOnce(&mut Vec<Device>) -> Result<Option<T>, String>,
     ) -> Result<Option<T>, String> {
+        self.update_if(change, || true)
+    }
+
+    /// Like [`Self::update`], but once everything is ready asks `commit` whether to go
+    /// through with it. Up to then nothing has changed, whatever goes wrong; an error after
+    /// `commit` said yes can also mean that it has.
+    fn update_if<T>(
+        &self,
+        change: impl FnOnce(&mut Vec<Device>) -> Result<Option<T>, String>,
+        commit: impl FnOnce() -> bool,
+    ) -> Result<Option<T>, String> {
         let _lock = self.lock()?;
         let mut devices = self.load()?;
         let Some(result) = change(&mut devices)? else {
@@ -215,25 +232,34 @@ impl Store {
             devices,
         };
         let text = serde_json::to_vec_pretty(&contents).map_err(|e| e.to_string())?;
-        self.replace(&text)
+        let replaced = self
+            .replace(&text, commit)
             .map_err(|e| format!("writing {}: {e}", self.path().display()))?;
-        Ok(Some(result))
+        Ok(replaced.then_some(result))
     }
 
     /// Replaces the file. Only under the lock, which also makes the temporary file's name
-    /// safe to reuse.
-    fn replace(&self, text: &[u8]) -> std::io::Result<()> {
+    /// safe to reuse. Returns whether `commit` agreed.
+    fn replace(&self, text: &[u8], commit: impl FnOnce() -> bool) -> std::io::Result<bool> {
         let tmp = self.dir.join("voxl-devices.tmp");
         match std::fs::remove_file(&tmp) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
+        #[cfg(test)]
+        self.fail_at(tests::Fault::Writing)?;
         write_private(&tmp, text)?;
+        if !commit() {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(false);
+        }
         retry_shared(|| std::fs::rename(&tmp, self.path()))?;
+        #[cfg(test)]
+        self.fail_at(tests::Fault::Syncing)?;
         // The new name has to last too, or a power cut could bring a removed device back.
         #[cfg(unix)]
         File::open(&self.dir)?.sync_all()?;
-        Ok(())
+        Ok(true)
     }
 
     fn lock(&self) -> Result<Lock, String> {
@@ -275,12 +301,18 @@ impl Store {
         .map(|_| ())
     }
 
-    /// Adds a device with this key ([`new_key`]), which isn't kept anywhere.
-    pub fn add(&self, name: &str, key: &str) -> Result<Device, String> {
+    /// Adds a device with this key ([`new_key`]), which isn't kept anywhere. Returns `None`
+    /// without adding it if `commit` says no; see [`Self::update_if`].
+    pub fn add(
+        &self,
+        name: &str,
+        key: &str,
+        commit: impl FnOnce() -> bool,
+    ) -> Result<Option<Device>, String> {
         const MAX_DEVICES: usize = 256;
         make_private_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         let hash = key_hash(key).ok_or("that isn't a device key")?;
-        let added = self.update(|devices| {
+        let add = |devices: &mut Vec<Device>| {
             if devices.len() >= MAX_DEVICES {
                 return Err("too many paired devices".into());
             }
@@ -299,8 +331,8 @@ impl Store {
             };
             devices.push(device.clone());
             Ok(Some(device))
-        })?;
-        Ok(added.expect("added"))
+        };
+        self.update_if(add, commit)
     }
 }
 
@@ -519,6 +551,31 @@ pub fn command(args: &[String]) -> Result<(), String> {
 pub(crate) mod tests {
     use super::*;
 
+    /// Where changing the file is to fail, as on a full or broken disk.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Fault {
+        /// Before the new file is written.
+        Writing,
+        /// Once the new file is in place.
+        Syncing,
+    }
+
+    impl Store {
+        pub(super) fn fail_at(&self, step: Fault) -> std::io::Result<()> {
+            if self.fault == Some(step) {
+                return Err(std::io::Error::other("simulated failure"));
+            }
+            Ok(())
+        }
+
+        pub(crate) fn failing(&self, fault: Fault) -> Store {
+            Store {
+                fault: Some(fault),
+                ..self.clone()
+            }
+        }
+    }
+
     /// A store in a directory of its own, removed at the end of the test.
     pub(crate) struct Temp(pub Store);
 
@@ -527,6 +584,7 @@ pub(crate) mod tests {
             let dir = format!("voxl-{}", hex(&random::<4>().unwrap()));
             Temp(Store {
                 dir: std::env::temp_dir().join(dir),
+                fault: None,
             })
         }
 
@@ -560,7 +618,7 @@ pub(crate) mod tests {
 
     fn add(store: &Store, name: &str) -> Result<(Device, String), String> {
         let key = new_key()?;
-        Ok((store.add(name, &key)?, key))
+        Ok((store.add(name, &key, || true)?.expect("added"), key))
     }
 
     fn ids(store: &Store) -> Vec<String> {
@@ -712,7 +770,10 @@ pub(crate) mod tests {
         let Some(dir) = std::env::var_os("VOXL_TEST_DEVICES_WORKER") else {
             return;
         };
-        let store = Store { dir: dir.into() };
+        let store = Store {
+            dir: dir.into(),
+            fault: None,
+        };
         let me = std::process::id();
         for i in 0..10 {
             let (d, _) = add(&store, &format!("{me} {i}")).unwrap();

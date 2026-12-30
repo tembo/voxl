@@ -73,10 +73,14 @@ the key: don't log or show it. The same goes for the nonces and the code.
 | `410`  | `unknown_pairing` | no such request                                                                                                         |
 | `413`  | `too_large`       | the body is over 2048 bytes                                                                                             |
 | `429`  | `slow_down`       | too many requests; wait a second                                                                                        |
-| `500`  | `internal`        | voxl couldn't make or store the key; its terminal says why                                                              |
+| `500`  | `internal`        | voxl couldn't make or store the key; its terminal says why. This attempt is over, see below                             |
 
 After a `410`, start again from `/pair/start` with a **new** nonce when the user clicks Pair
-again. A `401` or `404` without this JSON means pairing isn't open: ask the user to run
+again. The same goes for a `500`; after one from `confirm`, pairing has closed too. The key may
+work even so, if storing it failed at the last moment, so forget it and don't offer Done. The
+terminal says that it's unconfirmed and how to remove the device.
+
+A `401` or `404` without this JSON means pairing isn't open: ask the user to run
 `voxl pair`.
 
 ### Limits
@@ -84,7 +88,10 @@ again. A `401` or `404` without this JSON means pairing isn't open: ask the user
 - One request at a time. It's dropped if its nonce isn't revealed within 10 seconds, if the
   Mac doesn't ask for the result for 15 seconds, if its code isn't typed within 2 minutes, or
   if the key isn't confirmed within 30 seconds.
-- 10 requests and 3 wrong codes per `voxl pair`; then pairing closes.
+- 10 requests and 3 wrong codes per `voxl pair`; then pairing closes. Requests count whoever
+  makes them, so someone on the network can use up all 10 and end pairing early. That lets
+  nobody in, and `voxl pair` can be run again, but expect it: to the Mac it looks like pairing
+  isn't open.
 - Each address (each /64 for IPv6) gets 4 requests a second after a burst of 20, and 4 at a
   time. 32 are handled at a time overall.
 
@@ -153,21 +160,41 @@ desktop or send it what the user types. The real machine's terminal is the only 
 fake can't write to. So "Paired." there, read by the user, is the proof. The Mac must
 not skip Done, click it after a timeout or preselect it with the Return key.
 
-If the user cancels instead, forget the key and the certificate. If the other machine did say
-Paired, it lists a device that was never used; `voxl devices remove <name>` removes it.
+If the user cancels instead, forget the key and the certificate. If the other machine said
+Paired before that, it doesn't hear of the cancelling: the device stays in its `voxl devices`,
+never used, until someone removes it with `voxl devices remove <name>`. Tell the user so.
 
 ## Lost connections
 
 A key works only once voxl stored its hash, which happens when the Mac sends the key back in
 `/pair/confirm`. One that got lost on the way was never valid, so there's nothing to revoke.
 
-| What got lost             | What to do                                                                                                                                   |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| the answer to `start`     | start again with a new nonce; `409` until voxl drops the old request (10 seconds)                                                            |
-| the answer to `reveal`    | send the same `reveal` again                                                                                                                 |
-| the answer to `result`    | ask again: the same client gets the same key until it confirms it, within 30 seconds                                                         |
-| the request for `confirm` | send it again                                                                                                                                |
-| the answer to `confirm`   | pairing has closed, so `confirm` now gets `401`. Try the key: `GET /stats` with `Authorization: Bearer <key>` answers `200` if it was stored |
+| What got lost             | What to do                                                                           |
+| ------------------------- | ------------------------------------------------------------------------------------ |
+| the answer to `start`     | start again with a new nonce; `409` until voxl drops the old request (10 seconds)    |
+| the answer to `reveal`    | send the same `reveal` again                                                         |
+| the answer to `result`    | ask again: the same client gets the same key until it confirms it, within 30 seconds |
+| the request for `confirm` | send it again                                                                        |
+| the answer to `confirm`   | see below                                                                            |
 
-If `voxl pair` is closed or runs out of time while voxl is writing the key's hash, voxl
-removes it again and answers as if pairing were closed.
+**The answer to `confirm`.** Once the key is stored pairing closes, so sending `confirm` again
+gets a `401`, or a `404` with voxl's login off. So does a key that wasn't stored because
+pairing ended first. To tell them apart, on the pinned certificate:
+
+1. `GET /stats` without an `Authorization` header. A `401` means the login is on; a `200` means
+   it's off.
+2. Login on: `GET /stats` with `Authorization: Bearer <key>`. A `200` means the key was
+   stored. A `401` means it wasn't: forget it and start again.
+3. Login off: voxl lets every request in and doesn't look at keys, so a `200` says nothing
+   about this one. The Mac can't find out; only the terminal can tell.
+
+In both cases that's only what a server claims, and a fake one can claim it too. It decides
+whether to give up, never whether pairing worked. The user must see `Paired.` in the terminal
+before clicking Done, with the login on or off. If the terminal says anything else, the user
+cancels.
+
+**When `voxl pair` ends early.** Ctrl-C, the time limit and voxl exiting count until the moment
+voxl puts the key's hash in place. Before it, nothing is stored and `confirm` answers as if
+pairing were closed. After it, the device is paired and the terminal says `Paired.`, even after
+Ctrl-C. If voxl goes away or storing fails so that it can't know, the terminal says that it's
+unconfirmed and points to `voxl devices`.

@@ -15,6 +15,7 @@
 
 use crate::pair::{Event, Pairing};
 use crate::sessions::Devices;
+pub use os::Client;
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -141,14 +142,15 @@ async fn pair(
         let event = tokio::select! {
             event = events.recv() => event,
             line = typed.recv() => {
-                // Hung up: dropping `open` ends pairing.
+                // Hung up: dropping `open` ends pairing, unless the key is taking effect.
                 let Some(line) = line else { return };
                 let v: Value = serde_json::from_str(&line).unwrap_or_default();
                 let number = v["request"].as_u64().and_then(|n| u32::try_from(n).ok());
                 match (number, v["code"].as_str()) {
                     (Some(n), Some(code)) => open.typed(n, code),
                     (Some(n), None) => open.refuse(n),
-                    _ => return,
+                    // Ctrl-C. The command waits to hear how it ended.
+                    _ => open.close("cancelled"),
                 }
                 continue;
             }
@@ -158,7 +160,10 @@ async fn pair(
             }
         };
         let Some(event) = event else { return };
-        let last = matches!(event, Event::Paired { .. } | Event::Closed { .. });
+        let last = matches!(
+            event,
+            Event::Paired { .. } | Event::Closed { .. } | Event::Unconfirmed { .. }
+        );
         let line = match event {
             Event::Request { number, name } => {
                 json!({ "event": "request", "request": number, "name": name })
@@ -167,6 +172,7 @@ async fn pair(
             Event::Wrong { left } => json!({ "event": "wrong", "left": left }),
             Event::Paired { id, name } => json!({ "event": "paired", "id": id, "name": name }),
             Event::Closed { why } => json!({ "event": "closed", "why": why }),
+            Event::Unconfirmed { why } => json!({ "event": "unconfirmed", "why": why }),
         };
         if last {
             // No reason to stay announced while the command reads it and hangs up.
@@ -420,7 +426,7 @@ mod os {
     }
 
     /// The SID of the user this process runs as.
-    fn me() -> io::Result<String> {
+    pub fn me() -> io::Result<String> {
         let mut token = HANDLE::default();
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }?;
         let _close = unsafe { OwnedHandle::from_raw_handle(token.0) };
@@ -809,84 +815,157 @@ mod tests {
         std::fs::remove_dir_all(&shared).unwrap();
     }
 
+    /// What the next test runs as another user; does nothing on its own. Its exit code says
+    /// what came of it.
+    #[cfg(windows)]
+    #[test]
+    fn other_user_worker() {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let Ok(not_me) = std::env::var("VOXL_TEST_OTHER_THAN") else {
+            return;
+        };
+        assert_ne!(os::me().unwrap(), not_me, "not another user");
+        let refused = if let Ok(pipe) = std::env::var("VOXL_TEST_OTHER_CONNECT") {
+            // To talk to it, and only to listen in.
+            [true, false].into_iter().all(|write| {
+                let opened = std::fs::File::options().read(true).write(write).open(&pipe);
+                opened.is_err_and(|e| e.raw_os_error() == Some(ERROR_ACCESS_DENIED))
+            })
+        } else {
+            let pipe = std::env::var("VOXL_TEST_OTHER_LISTEN").unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                // Open to everyone.
+                let mut server = os::with_security("D:P(A;;GA;;;WD)", |attributes| unsafe {
+                    tokio::net::windows::named_pipe::ServerOptions::new()
+                        .first_pipe_instance(true)
+                        .create_with_security_attributes_raw(&pipe, attributes)
+                })
+                .unwrap();
+                let _ = server.connect().await;
+                matches!(server.read(&mut [0; 16]).await, Ok(0) | Err(_))
+            })
+        };
+        std::process::exit(if refused { REFUSED } else { NOT_REFUSED });
+    }
+
+    #[cfg(windows)]
+    const REFUSED: i32 = 20;
+    #[cfg(windows)]
+    const NOT_REFUSED: i32 = 21;
+
+    /// Runs `other_user_worker` in a process of another user, with this in its environment.
+    #[cfg(windows)]
+    struct OtherUser(std::os::windows::io::OwnedHandle);
+
+    #[cfg(windows)]
+    impl OtherUser {
+        fn run(exe: &Path, var: &str, value: &str) -> Self {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            use windows::Win32::System::Threading::{
+                CreateProcessWithLogonW, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+                LOGON_WITH_PROFILE, PROCESS_INFORMATION, STARTUPINFOW,
+            };
+            use windows_core::{HSTRING, PWSTR};
+            let get = |name| std::env::var(name).unwrap();
+            let environment: Vec<u16> = format!(
+                "SystemRoot={}\0VOXL_TEST_OTHER_THAN={}\0{var}={value}\0\0",
+                get("SystemRoot"),
+                os::me().unwrap()
+            )
+            .encode_utf16()
+            .collect();
+            let command = "test --exact control::tests::other_user_worker --nocapture\0";
+            let mut command: Vec<u16> = command.encode_utf16().collect();
+            let startup = STARTUPINFOW {
+                cb: size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            let mut process = PROCESS_INFORMATION::default();
+            unsafe {
+                CreateProcessWithLogonW(
+                    &HSTRING::from(get("VOXL_TEST_OTHER_USER")),
+                    &HSTRING::from("."),
+                    &HSTRING::from(get("VOXL_TEST_OTHER_PASSWORD")),
+                    LOGON_WITH_PROFILE,
+                    &HSTRING::from(exe),
+                    Some(PWSTR(command.as_mut_ptr())),
+                    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                    Some(environment.as_ptr().cast()),
+                    &HSTRING::from(exe.parent().unwrap()),
+                    &startup,
+                    &mut process,
+                )
+            }
+            .unwrap();
+            let _thread = unsafe { OwnedHandle::from_raw_handle(process.hThread.0) };
+            OtherUser(unsafe { OwnedHandle::from_raw_handle(process.hProcess.0) })
+        }
+
+        fn exit_code(&self) -> i32 {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+            let process = HANDLE(self.0.as_raw_handle());
+            let ended = unsafe { WaitForSingleObject(process, 30_000) };
+            assert_eq!(ended, WAIT_OBJECT_0, "still running");
+            let mut code = 0;
+            unsafe { GetExitCodeProcess(process, &mut code) }.unwrap();
+            code as i32
+        }
+    }
+
     /// Needs another user's name and password: CI makes one on Windows.
     #[cfg(windows)]
     #[tokio::test]
     #[ignore = "needs another user"]
     async fn another_user_is_refused() {
-        use std::os::windows::io::{FromRawHandle, OwnedHandle};
-        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Security::{
-            ImpersonateLoggedOnUser, LogonUserW, RevertToSelf, LOGON32_LOGON_INTERACTIVE,
-            LOGON32_PROVIDER_DEFAULT,
-        };
-        use windows_core::HSTRING;
-        let var = |name| HSTRING::from(std::env::var(name).unwrap());
-        let mut token = HANDLE::default();
-        unsafe {
-            LogonUserW(
-                &var("VOXL_TEST_OTHER_USER"),
-                &HSTRING::from("."),
-                &var("VOXL_TEST_OTHER_PASSWORD"),
-                LOGON32_LOGON_INTERACTIVE,
-                LOGON32_PROVIDER_DEFAULT,
-                &mut token,
-            )
-        }
-        .unwrap();
-        let _close = unsafe { OwnedHandle::from_raw_handle(token.0) };
-        /// Runs `f` with this thread acting as the other user.
-        fn as_other<T>(token: HANDLE, f: impl FnOnce() -> T) -> T {
-            struct Revert;
-            impl Drop for Revert {
-                fn drop(&mut self) {
-                    unsafe { RevertToSelf() }.unwrap();
-                }
-            }
-            unsafe { ImpersonateLoggedOnUser(token) }.unwrap();
-            let _revert = Revert;
-            f()
-        }
+        // Where the other user can run the test program from.
+        let shared = PathBuf::from(std::env::var_os("PUBLIC").unwrap())
+            .join(format!("voxl-other-{}", std::process::id()));
+        std::fs::create_dir(&shared).unwrap();
+        let exe = shared.join("test.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
 
         let store = Temp::new();
         let devices = Devices::new(store.0.clone());
         let _running = start(store.dir(), devices, pairing(&store)).await.unwrap();
         let entry = entries(&store.dir().join("control")).remove(0);
         let name = entry.file_stem().unwrap().to_str().unwrap();
-        let pipe = format!(r"\\.\pipe\voxl-{name}");
         let status = json!({ "cmd": "status" });
         assert!(ask(&entry, &status).await.unwrap().is_some());
-        const ERROR_ACCESS_DENIED: i32 = 5;
-        // To talk to it, and only to listen in.
-        for write in [true, false] {
-            let opened = as_other(token, || ClientOptions::new().write(write).open(&pipe));
-            let e = opened.expect_err("another user opened the pipe");
-            assert_eq!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED), "{e}");
-        }
+        let pipe = format!(r"\\.\pipe\voxl-{name}");
+        let other = OtherUser::run(&exe, "VOXL_TEST_OTHER_CONNECT", &pipe);
+        assert_eq!(other.exit_code(), REFUSED);
         assert!(ask(&entry, &status).await.unwrap().is_some());
 
-        // The other way round: a command doesn't trust another user's pipe, even one
-        // open to everyone.
-        let theirs = format!("other-{name}");
-        let mut server = as_other(token, || {
-            os::with_security("D:P(A;;GA;;;WD)", |attributes| unsafe {
-                ServerOptions::new()
-                    .first_pipe_instance(true)
-                    .create_with_security_attributes_raw(
-                        format!(r"\\.\pipe\voxl-{theirs}"),
-                        attributes,
-                    )
-            })
-        })
-        .unwrap();
-        let e = ask(&store.dir().join(format!("{theirs}.pipe")), &status)
-            .await
-            .expect_err("trusted another user's pipe");
+        // The other way round: a command sends nothing to another user's pipe, even one
+        // that's open to everyone.
+        let pipe = format!(r"\\.\pipe\voxl-other-{name}");
+        let other = OtherUser::run(&exe, "VOXL_TEST_OTHER_LISTEN", &pipe);
+        let theirs = store.dir().join(format!("other-{name}.pipe"));
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        let e = loop {
+            match ask(&theirs, &status).await {
+                // Not there yet.
+                Ok(None) => assert!(std::time::Instant::now() < end, "no pipe"),
+                Ok(Some(_)) => panic!("trusted another user's pipe"),
+                Err(e) => break e,
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         assert!(e.to_string().contains("belongs to another user"), "{e}");
-        let _ = server.connect().await;
-        let sent = server.read(&mut [0; 16]).await;
-        assert!(matches!(sent, Ok(0) | Err(_)), "sent it something");
+        assert_eq!(other.exit_code(), REFUSED);
+        // A process that has just ended can keep its program locked for a moment.
+        for _ in 0..50 {
+            if std::fs::remove_dir_all(&shared).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     #[cfg(windows)]

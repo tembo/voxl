@@ -5,8 +5,6 @@ from docs/pairing.md on "another machine": a network namespace of its own (it ne
 unprivileged user namespaces). Requires Xvfb, iproute2, util-linux and openssl.
 """
 import argparse
-import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
@@ -25,71 +23,9 @@ import threading
 import time
 from contextlib import ExitStack
 
+from pair_client import Client
+
 HERE, THERE, PORT = '192.0.2.1', '192.0.2.2', 6901
-
-
-# The client: what the Mac app will do.
-
-def sha256(*parts):
-    return hashlib.sha256(b''.join(parts)).digest()
-
-
-def code_for(cert, client_nonce, server_nonce, name):
-    name = name.encode()
-    digest = sha256(b'voxl-pair-code-v1\0', cert, client_nonce, server_nonce, struct.pack('>I', len(name)), name)
-    return f"{int.from_bytes(digest[:8], 'big') % 1_000_000:06}"
-
-
-class Client:
-    def __init__(self, host, port, name):
-        self.at, self.name, self.cert = (host, port), name, None
-
-    def request(self, method, path, body=None, headers={}):
-        context = ssl._create_unverified_context()
-        conn = http.client.HTTPSConnection(*self.at, context=context, timeout=15)
-        conn.connect()
-        cert = sha256(conn.sock.getpeercert(binary_form=True))
-        assert self.cert in (None, cert), 'the certificate changed'
-        self.cert = cert
-        conn.request(method, path, body=body, headers=headers)
-        res = conn.getresponse()
-        data = res.read()
-        conn.close()
-        return res.status, data
-
-    def post(self, step, **body):
-        status, data = self.request('POST', '/pair/' + step, json.dumps(body))
-        try:
-            return status, json.loads(data)
-        except ValueError:
-            return status, None
-
-    def start(self):
-        self.nonce = secrets.token_bytes(32)
-        commitment = sha256(b'voxl-pair-commit-v1\0', self.nonce).hex()
-        status, r = self.post('start', name=self.name, commitment=commitment)
-        if status == 200:
-            self.id, self.server_nonce = r['pairing'], bytes.fromhex(r['nonce'])
-        return status
-
-    def reveal(self):
-        status, r = self.post('reveal', pairing=self.id, nonce=self.nonce.hex())
-        assert (status, r) == (200, {'status': 'waiting'}), (status, r)
-        return code_for(self.cert, self.nonce, self.server_nonce, self.name)
-
-    def result(self):
-        return self.post('result', pairing=self.id)
-
-    def wait(self):
-        while (r := self.result()) == (200, {'status': 'waiting'}):
-            time.sleep(0.3)
-        return r
-
-    def confirm(self, key):
-        return self.post('confirm', pairing=self.id, key=key)
-
-    def stats(self, key):
-        return self.request('GET', '/stats', headers={'Authorization': f'Bearer {key}'})[0]
 
 
 def client_main():
@@ -279,7 +215,7 @@ with tempfile.TemporaryDirectory(prefix='voxl-pair-') as tmp, ExitStack() as sta
         ip('link', 'set', dev, 'up', enter=enter)
         ip('route', 'add', '224.0.0.0/4', 'dev', dev, enter=enter)
 
-    xvfb = start(['Xvfb', '-displayfd', '1', '-screen', '0', '640x480x24', '-nolisten', 'tcp'], stdout=subprocess.PIPE)
+    xvfb = start(['Xvfb', '-displayfd', '1', '-screen', '0', '640x480x24', '-nolisten', 'tcp', '-noreset'], stdout=subprocess.PIPE)
     env['DISPLAY'] = ':' + xvfb.stdout.readline().decode().strip()
 
     def voxl(*flags, port=PORT):
@@ -338,7 +274,7 @@ with tempfile.TemporaryDirectory(prefix='voxl-pair-') as tmp, ExitStack() as sta
     stack.callback(kill_started)
     t.expect('Ready to pair')
     os.write(t.fd, b'\x03')
-    assert t.wait() == -signal.SIGINT
+    assert t.wait() == 1 and 'nothing was paired' in t.seen
     # It outlives the command, and is encrypted and reachable.
     client = mac()
     assert absent(client)
@@ -446,7 +382,10 @@ with tempfile.TemporaryDirectory(prefix='voxl-pair-') as tmp, ExitStack() as sta
             os.kill(t.pid, signal.SIGKILL)
         else:
             os.write(t.fd, b'\x03')
-        assert t.wait() == -(signal.SIGKILL if stage == 'killed' else signal.SIGINT)
+        if stage == 'killed':
+            assert t.wait() == -signal.SIGKILL
+        else:
+            assert t.wait() == 1 and 'nothing was paired' in t.seen
         wait_for(lambda: client('request', 'POST', '/pair/start', '{}')[0] == 401, 'pairing to close', 2, every=0.2)
         assert absent(client)
         if stage == 'approved':
@@ -503,12 +442,50 @@ with tempfile.TemporaryDirectory(prefix='voxl-pair-') as tmp, ExitStack() as sta
     (config / 'control').chmod(0o700)
     ok('several voxls, no control channel')
 
+    # voxl can't say how it ended: neither does the command, if a code was typed.
+    def approve(client):
+        t = pair()
+        t.expect('Ready')
+        wait_for(lambda: client('start') == 200, 'a request', every=0.5)
+        code = client('reveal')
+        t.expect('Enter the code shown on it: ')
+        t.type(code)
+        status, r = client('wait')
+        assert status == 200, r
+        return t, r['key']
+    t, _ = approve(client)
+    server.send_signal(signal.SIGSTOP)
+    os.write(t.fd, b'\x03')
+    t.expect("It's unconfirmed whether the device was paired")
+    t.expect('voxl devices')
+    assert t.wait() == 1
+    server.send_signal(signal.SIGCONT)
+    t, _ = approve(client)
+    server.kill()
+    server.wait()
+    t.expect("It's unconfirmed whether the device was paired")
+    assert t.wait() == 1
+    assert 'No paired devices' in devices()
+    ok('outcomes nobody can know')
+
+    # With the login off /stats says nothing about a key, which shows without one.
+    server = voxl('--addr=0.0.0.0', '--tls', '--enable-basic-auth=false')
+    t, key = approve(client)
+    assert 'login is off' in t.seen
+    assert client('confirm', key) == [200, {'status': 'paired'}]
+    t.expect('Paired\\.')
+    assert t.wait() == 0
+    assert client('confirm', key)[0] == 404
+    assert client('request', 'GET', '/stats')[0] == client('stats', 'voxl_' + '0' * 64) == 200
+    devices('remove', "Darren's MacBook Pro")
+    ok('login off')
+
     # Time's up, with a request waiting for its code. Only debug builds can be hurried.
     stop(server)
     env['VOXL_TEST_PAIR_SECONDS'] = '4'
     voxl('--addr=0.0.0.0', '--tls')
     t, opened = pair(), time.monotonic()
-    t.expect('Ready')
+    t.expect('Ready to pair ".+" for 4 seconds')
     assert client('start') == 200
     code = client('reveal')
     t.expect('Enter the code shown on it: ')

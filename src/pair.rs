@@ -10,7 +10,7 @@
 //! terminal sends what was typed to be compared here. A key is stored (hashed) only when
 //! the client shows that it has it, so one that got lost on the way never worked.
 
-use crate::devices::{clean_name, new_key, random, Store};
+use crate::devices::{clean_name, new_key, random, Device, Store};
 use crate::login::{same, OverTls};
 use crate::mdns;
 use crate::tls::sha256;
@@ -126,6 +126,10 @@ pub enum Event {
     Closed {
         why: String,
     },
+    /// Storing the key failed at a point where it may work all the same.
+    Unconfirmed {
+        why: String,
+    },
 }
 
 /// Why a client is turned down.
@@ -158,8 +162,11 @@ enum Stage {
     },
     /// The code was right. The key exists only here until the client confirms it.
     Approved { key: String },
-    /// The key is being written to the devices file.
+    /// The key's new devices file is being written, beside the one in use.
     Storing,
+    /// That file is replacing the one in use, so it's too late to cancel: pairing now ends
+    /// with [`Pairing::confirm`] and nothing else, which always says how.
+    Committing,
 }
 
 struct Current {
@@ -205,8 +212,17 @@ impl Window {
         }
     }
 
+    fn committing(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|c| matches!(c.stage, Stage::Committing))
+    }
+
     /// Ends what has run out of time. Returns why the window itself is over, if it is.
     fn tick(&mut self, now: Instant) -> Option<&'static str> {
+        if self.committing() {
+            return None;
+        }
         if now >= self.until {
             return Some("time's up");
         }
@@ -233,12 +249,11 @@ impl Window {
     fn request(&mut self, id: &str) -> Result<&mut Current, Fail> {
         match &mut self.current {
             Some(c) if same(&c.id, id) => Ok(c),
-            _ => Err(Fail::Over(
-                self.over
-                    .iter()
-                    .find(|(over, _)| same(over, id))
-                    .map_or("unknown_pairing", |(_, why)| why),
-            )),
+            _ => Err(match self.over.iter().find(|(over, _)| same(over, id)) {
+                Some((_, "internal")) => Fail::Internal,
+                Some((_, why)) => Fail::Over(why),
+                None => Fail::Over("unknown_pairing"),
+            }),
         }
     }
 
@@ -314,7 +329,7 @@ impl Window {
             }
             Stage::Approved { key } => Ok(Some(key.clone())),
             Stage::Committed { .. } => Err(Fail::BadRequest),
-            Stage::Storing => Err(Fail::Busy),
+            Stage::Storing | Stage::Committing => Err(Fail::Busy),
         }
     }
 
@@ -326,7 +341,7 @@ impl Window {
                 c.stage = Stage::Storing;
                 Ok(c.name.clone())
             }
-            Stage::Storing => Err(Fail::Busy),
+            Stage::Storing | Stage::Committing => Err(Fail::Busy),
             _ => Err(Fail::BadRequest),
         }
     }
@@ -498,11 +513,12 @@ impl Pairing {
             "addresses": addresses,
             "not_announced": not_announced,
             "login": i.login,
+            "seconds": open_for().as_secs(),
         })
     }
 
     fn close(open: &mut Option<Window>, why: &str) {
-        if let Some(w) = open.take() {
+        if let Some(w) = open.take_if(|w| !w.committing()) {
             log::info!("pairing closed: {why}");
             let _ = w.events.send(Event::Closed { why: why.into() });
         }
@@ -537,42 +553,62 @@ impl Pairing {
         self.with(|_, _| Ok(())).is_ok()
     }
 
+    /// Whether the window `serial` is still open to store its key. If so, nothing can cancel
+    /// it from here on.
+    fn commit(&self, serial: u64) -> bool {
+        let mut open = self.open.lock();
+        self.tick(&mut open.1, Instant::now());
+        let current = open
+            .1
+            .as_mut()
+            .filter(|w| w.serial == serial)
+            .and_then(|w| w.current.as_mut())
+            .filter(|c| matches!(c.stage, Stage::Storing));
+        match current {
+            Some(c) => {
+                c.stage = Stage::Committing;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Stores the key the client has shown it has, and ends pairing. Runs to the end even
     /// if the client hangs up; blocks.
+    ///
+    /// Cancelling and storing are decided between in [`Self::commit`], at one moment: before
+    /// it nothing is stored, and after it pairing ends as paired. So a key never has to be
+    /// taken back, which could fail.
     fn confirm(&self, id: &str, key: &str) -> Result<(), Fail> {
         let (serial, name) = self.with(|w, _| Ok((w.serial, w.confirm(id, key)?)))?;
-        let stored = self.store.add(&name, key);
-        let now = Instant::now();
+        let stored = self.store.add(&name, key, || self.commit(serial));
         let mut open = self.open.lock();
-        self.tick(&mut open.1, now);
-        let ours = open.1.as_ref().is_some_and(|w| w.serial == serial);
-        match stored {
-            Ok(device) if ours => {
+        let Some(w) = open.1.take_if(|w| w.serial == serial) else {
+            // Cancelled in time, or while writing the new file failed.
+            return Err(Fail::Closed);
+        };
+        let (event, result) = match stored {
+            Ok(Some(device)) => {
                 log::info!("paired the device {}", device.id);
-                if let Some(w) = open.1.take() {
-                    let _ = w.events.send(Event::Paired {
-                        id: device.id,
-                        name: device.name,
-                    });
-                }
-                Ok(())
+                let Device { id, name, .. } = device;
+                (Event::Paired { id, name }, Ok(()))
             }
-            // Cancelled while it was being written: the user was told nothing was paired.
-            Ok(device) => {
-                drop(open);
-                if let Err(e) = self.store.remove(&device.id) {
-                    log::error!("can't take back the key of the device {}: {e}", device.id);
-                }
-                Err(Fail::Closed)
-            }
+            // The window would be gone.
+            Ok(None) => return Err(Fail::Closed),
             Err(e) => {
-                log::error!("can't store the paired device: {e}");
-                if ours {
-                    Self::close(&mut open.1, &format!("the device couldn't be stored: {e}"));
-                }
-                Err(Fail::Internal)
+                let why = format!("the device couldn't be stored: {e}");
+                let event = if w.committing() {
+                    log::error!("{why}; its key may work all the same");
+                    Event::Unconfirmed { why }
+                } else {
+                    log::error!("{why}");
+                    Event::Closed { why }
+                };
+                (event, Err(Fail::Internal))
             }
-        }
+        };
+        let _ = w.events.send(event);
+        result
     }
 }
 
@@ -609,7 +645,8 @@ impl Open {
         self.window(|w, _| w.refuse(number));
     }
 
-    fn close(&self, why: &'static str) {
+    /// Ends pairing, unless the key is just taking effect.
+    pub fn close(&self, why: &'static str) {
         let mut open = self.pairing.open.lock();
         if open.1.as_ref().is_some_and(|w| w.serial == self.serial) {
             Pairing::close(&mut open.1, why);
@@ -824,7 +861,7 @@ async fn handle(pairing: &Arc<Pairing>, path: &str, body: &[u8]) -> Result<Value
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::devices::{find, key_hash, tests::Temp, Device};
+    use crate::devices::{find, key_hash, tests::Fault, tests::Temp, Device};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const CERT: [u8; 32] = [7; 32];
@@ -948,15 +985,22 @@ pub(crate) mod tests {
         assert!(store.load().unwrap().is_empty());
     }
 
+    /// Pairing as far as an approved key that's ready to be confirmed.
+    fn approved(pairing: &Arc<Pairing>) -> (Open, mpsc::UnboundedReceiver<Event>, String, String) {
+        let (open, mut events) = pairing.open().unwrap();
+        let (id, number, code) = pairing.with(|w, now| Ok(request(w, now))).unwrap();
+        next(&mut events);
+        open.typed(number, &code);
+        let key = pairing.with(|w, now| w.result(now, &id)).unwrap().unwrap();
+        (open, events, id, key)
+    }
+
     #[test]
-    fn cancelling_while_the_key_is_written_takes_it_back() {
+    fn cancelling_before_the_key_takes_effect_stores_nothing() {
         let store = Temp::new();
         store.add("Other").unwrap();
         let pairing = pairing(&store);
-        let (open, _events) = pairing.open().unwrap();
-        let (id, number, code) = pairing.with(|w, now| Ok(request(w, now))).unwrap();
-        open.typed(number, &code);
-        let key = pairing.with(|w, now| w.result(now, &id)).unwrap().unwrap();
+        let (open, mut events, id, key) = approved(&pairing);
         let locked = store.locked();
         std::thread::scope(|s| {
             let confirm = s.spawn(|| pairing.confirm(&id, &key));
@@ -966,6 +1010,7 @@ pub(crate) mod tests {
                 std::thread::yield_now();
             }
             drop(open);
+            assert!(matches!(next(&mut events), Some(Event::Closed { .. })));
             // A new window doesn't make the old request count.
             let _again = pairing.open().unwrap();
             drop(locked);
@@ -974,6 +1019,57 @@ pub(crate) mod tests {
         });
         assert!(device(&store, &key).is_none());
         assert_eq!(store.load().unwrap().len(), 1);
+    }
+
+    /// Whatever ends pairing while the key takes effect, the terminal hears that it paired.
+    #[test]
+    fn cancelling_too_late_still_says_paired() {
+        type End = fn(&Arc<Pairing>, Open);
+        let ends: [End; 3] = [
+            // Ctrl-C.
+            |_, open| drop(open),
+            |p, _| p.tick(&mut p.open.lock().1, Instant::now() + OPEN_FOR),
+            |p, _| p.shut_down(),
+        ];
+        for end in ends {
+            let store = Temp::new();
+            let pairing = pairing(&store);
+            let (open, mut events, id, key) = approved(&pairing);
+            let (serial, name) = pairing
+                .with(|w, _| Ok((w.serial, w.confirm(&id, &key)?)))
+                .unwrap();
+            // As `confirm` does it, with pairing ended just after the point of no return.
+            let commit = || {
+                let go = pairing.commit(serial);
+                end(&pairing, open);
+                go
+            };
+            assert!(store.0.add(&name, &key, commit).unwrap().is_some());
+            assert_eq!(next(&mut events), None, "said something before it was over");
+            assert!(pairing.open().is_err());
+            assert!(pairing.with(|w, _| Ok(w.committing())).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_storage_failure_says_whether_the_key_may_work() {
+        for (fault, works) in [(Fault::Writing, false), (Fault::Syncing, true)] {
+            let store = Temp::new();
+            store.add("Other").unwrap();
+            let pairing = pairing(&store.failing(fault));
+            let (_open, mut events, id, key) = approved(&pairing);
+            assert_eq!(pairing.confirm(&id, &key), Err(Fail::Internal));
+            assert_eq!(device(&store, &key).is_some(), works);
+            match next(&mut events) {
+                Some(Event::Unconfirmed { .. }) => assert!(works),
+                Some(Event::Closed { .. }) => assert!(!works),
+                other => panic!("{other:?}"),
+            }
+            assert!(!pairing.is_open());
+            // The file can still be changed: the user can remove what may be there.
+            let removed = store.load().unwrap();
+            store.remove(&removed.last().unwrap().id).unwrap();
+        }
     }
 
     #[test]
@@ -1193,6 +1289,16 @@ pub(crate) mod tests {
             assert_eq!(post(to, path, "", "{}").await, 400, "{path}");
         }
         assert!(pairing.with(|w, _| Ok(w.current.is_none())).unwrap());
+
+        // A key that couldn't be made is voxl's fault, not the request's.
+        let (id, ..) = pairing.with(|w, now| Ok(request(w, now))).unwrap();
+        let failed = |w: &mut Window, _| {
+            w.end_request("internal");
+            Ok(())
+        };
+        pairing.with(failed).unwrap();
+        let body = json!({ "pairing": id }).to_string();
+        assert_eq!(post(to, "/pair/result", "", &body).await, 500);
     }
 
     #[test]

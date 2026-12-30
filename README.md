@@ -234,6 +234,11 @@ pretend to be yours, but it can't write to your terminal. Apart from this comman
 off; Ctrl-C, success or the 5 minutes end it. While it runs, voxl is announced on the local
 network, even without `--advertise`. Pressing Enter without a code refuses a request.
 
+If you cancel on the device after the terminal said `Paired.`, it stays in `voxl devices`,
+unused, until you remove it. If the terminal says the outcome is unconfirmed, look there too.
+Someone else on your network can use up the 10 requests that one `voxl pair` takes. That ends
+pairing early but lets nobody in; run it again.
+
 Pairing needs voxl to run with `--tls` and to be reachable from the network
 (`--addr=0.0.0.0`). If it isn't running, `voxl pair` offers to start it that way in the
 background, with a log in `voxl.log` beside the certificate. If it runs without them, it prints the

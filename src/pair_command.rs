@@ -15,7 +15,9 @@ use tokio::sync::mpsc;
 /// The flags voxl is started with if it isn't running.
 const START: [&str; 2] = ["--tls", "--addr=0.0.0.0"];
 const DEFAULT_PORT: u16 = 6901;
-/// What the user hears if they end their input or refuse.
+/// How long Ctrl-C waits to hear from voxl whether it came in time.
+const CANCEL_WITHIN: Duration = Duration::from_secs(3);
+/// What the user hears if they cancel.
 const CANCELLED: &str = "nothing was paired";
 
 pub fn command(args: &[String]) -> Result<(), String> {
@@ -298,7 +300,8 @@ fn digits(typed: &str) -> Option<String> {
 
 /// Opens pairing on the voxl behind `entry` and sees it through.
 async fn pair(entry: &Path, typed: &mut Typed) -> Result<(), String> {
-    let lost = "lost the connection to voxl, so pairing has ended";
+    // Listens from the first await on, so from before anyone is told that pairing is open.
+    let mut interrupt = tokio::spawn(tokio::signal::ctrl_c());
     let (opened, conn) = control::ask(entry, &json!({ "cmd": "pair" }))
         .await
         .map_err(|e| format!("can't reach voxl through its local control channel: {e}"))?
@@ -309,8 +312,12 @@ async fn pair(entry: &Path, typed: &mut Typed) -> Result<(), String> {
     }
     let name = opened["name"].as_str().unwrap_or("voxl");
     println!(
-        "Ready to pair \"{name}\" for {} minutes.",
-        crate::pair::OPEN_FOR.as_secs() / 60
+        "Ready to pair \"{name}\" for {}.",
+        duration(
+            opened["seconds"]
+                .as_u64()
+                .unwrap_or(crate::pair::OPEN_FOR.as_secs())
+        )
     );
     println!("In voxl on your Mac, click Pair next to \"{name}\".");
     let addresses: Vec<&str> = opened["addresses"]
@@ -336,31 +343,37 @@ async fn pair(entry: &Path, typed: &mut Typed) -> Result<(), String> {
     let mut events = BufReader::new(read).lines();
     // The request being asked about.
     let mut asking: Option<u64> = None;
+    // A code was sent, and voxl hasn't said that it led nowhere: this may end as paired.
+    let mut may_pair = false;
     let question = "Enter the code shown on it: ";
     loop {
         let line = tokio::select! {
-            line = events.next_line() => line.ok().flatten().ok_or(lost)?,
+            line = events.next_line() => line,
+            // Ctrl-C, or Ctrl-D below.
+            _ = &mut interrupt => return cancel(write, events, may_pair).await,
             line = typed.0.recv() => {
-                // Ctrl-D ends pairing, as Ctrl-C does.
-                let line = line.ok_or(CANCELLED)?;
+                let Some(line) = line else {
+                    return cancel(write, events, may_pair).await;
+                };
                 // Typed while nothing was asked.
                 let Some(request) = asking else { continue };
                 let answer = if line.trim().is_empty() {
                     println!("Refused. Waiting for another request.");
                     json!({ "request": request })
                 } else if let Some(code) = digits(&line) {
+                    may_pair = true;
                     json!({ "request": request, "code": code })
                 } else {
                     prompt("The code has 6 digits. Enter it, or nothing to refuse: ");
                     continue;
                 };
                 asking = None;
-                write.write_all(format!("{answer}\n").as_bytes()).await.map_err(|_| lost)?;
-                write.flush().await.map_err(|_| lost)?;
+                // If this fails, so does reading the next event.
+                let _ = send(&mut write, &answer).await;
                 continue;
             }
         };
-        let event: Value = serde_json::from_str(&line).map_err(|_| lost)?;
+        let event = parse(line);
         // Not on the line of a prompt nobody answered.
         if asking.take().is_some() {
             println!();
@@ -368,21 +381,26 @@ async fn pair(entry: &Path, typed: &mut Typed) -> Result<(), String> {
         let why = event["why"].as_str().unwrap_or_default();
         match event["event"].as_str() {
             Some("request") => {
+                may_pair = false;
                 asking = event["request"].as_u64();
                 let name = clean_name(event["name"].as_str().unwrap_or_default());
                 println!("\n\"{name}\" wants to pair.");
                 prompt(question);
             }
             Some("gone") => {
+                may_pair = false;
                 println!("That request is over: {why}. To try again, click Pair on it.")
             }
-            Some("wrong") => match event["left"].as_u64() {
-                Some(0) => println!("That's not the code."),
-                left => println!(
-                    "That's not the code. To try again, click Pair on it ({} left).",
-                    left.unwrap_or_default()
-                ),
-            },
+            Some("wrong") => {
+                may_pair = false;
+                match event["left"].as_u64() {
+                    Some(0) => println!("That's not the code."),
+                    left => println!(
+                        "That's not the code. To try again, click Pair on it ({} left).",
+                        left.unwrap_or_default()
+                    ),
+                }
+            }
             Some("paired") => {
                 println!("\nPaired.");
                 return Ok(());
@@ -392,9 +410,89 @@ async fn pair(entry: &Path, typed: &mut Typed) -> Result<(), String> {
                     "pairing has ended: {why}. Nothing was paired; run voxl pair to try again"
                 ))
             }
+            Some("unconfirmed") => return Err(unconfirmed(why)),
+            None => return Err(lost(may_pair)),
             _ => {}
         }
     }
+}
+
+type Events = tokio::io::Lines<BufReader<tokio::io::ReadHalf<control::Client>>>;
+
+/// An event, or nothing if the connection is gone.
+fn parse(line: std::io::Result<Option<String>>) -> Value {
+    let line = line.ok().flatten().unwrap_or_default();
+    serde_json::from_str(&line).unwrap_or_default()
+}
+
+async fn send(
+    write: &mut tokio::io::WriteHalf<control::Client>,
+    line: &Value,
+) -> std::io::Result<()> {
+    write.write_all(format!("{line}\n").as_bytes()).await?;
+    write.flush().await
+}
+
+/// What to say if voxl went away without saying how pairing ended.
+fn lost(may_pair: bool) -> String {
+    let why = "lost the connection to voxl";
+    if may_pair {
+        unconfirmed(why)
+    } else {
+        format!("{why}; {CANCELLED}")
+    }
+}
+
+/// For when a key may work although pairing didn't finish.
+fn unconfirmed(why: &str) -> String {
+    format!(
+        "{why}. It's unconfirmed whether the device was paired, so don't click Done on it. Run \
+         voxl devices: if it's listed there, remove it with voxl devices remove, then try again"
+    )
+}
+
+/// Cancels, and says how pairing really ended: the key may just have taken effect.
+async fn cancel(
+    mut write: tokio::io::WriteHalf<control::Client>,
+    mut events: Events,
+    may_pair: bool,
+) -> Result<(), String> {
+    println!();
+    let ending = async {
+        send(&mut write, &json!({ "cancel": true })).await.ok()?;
+        loop {
+            let event = parse(events.next_line().await);
+            match event["event"].as_str()? {
+                "paired" | "closed" | "unconfirmed" => return Some(event),
+                // Sent before voxl heard of it.
+                _ => {}
+            }
+        }
+    };
+    let ending = tokio::time::timeout(CANCEL_WITHIN, ending).await;
+    let Ok(Some(event)) = ending else {
+        return Err(lost(may_pair));
+    };
+    match event["event"].as_str() {
+        Some("paired") => {
+            println!(
+                "Paired. That was too late to cancel. To undo it: voxl devices remove {}",
+                event["id"].as_str().unwrap_or("<name>")
+            );
+            Ok(())
+        }
+        Some("unconfirmed") => Err(unconfirmed(event["why"].as_str().unwrap_or_default())),
+        _ => Err(CANCELLED.into()),
+    }
+}
+
+/// `5 minutes`, `90 seconds`
+fn duration(seconds: u64) -> String {
+    let (n, unit) = match seconds {
+        s if s >= 60 && s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]
