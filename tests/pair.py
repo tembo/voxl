@@ -259,6 +259,12 @@ with tempfile.TemporaryDirectory(prefix='voxl-pair-') as tmp, ExitStack() as sta
         stack.callback(proc.kill)
         return proc
 
+    def show_log(kind, *_):
+        if kind:
+            log.flush()
+            print("The end of voxl's log:", *log_path.read_text().splitlines()[-40:], sep='\n', file=sys.stderr)
+    stack.push(show_log)
+
     def ip(*a, enter=()):
         subprocess.run([*enter, 'ip', *a], check=True)
 
@@ -338,7 +344,12 @@ with tempfile.TemporaryDirectory(prefix='voxl-pair-') as tmp, ExitStack() as sta
     assert absent(client)
     assert (config / 'voxl.log').stat().st_mode & 0o777 == 0o600
     os.kill(started, signal.SIGTERM)
-    wait_for(lambda: not list(config.glob('control/*')), 'the started voxl to exit')
+    wait_for(lambda: not list(config.glob('control/*')), "the started voxl's entry to go")
+    # Which it removes a moment before it exits.
+    def port_free():
+        with socket.socket() as s:
+            return s.connect_ex((HERE, PORT)) != 0
+    wait_for(port_free, 'the started voxl to exit')
     ok('starting voxl')
 
     # Running, but not in a way that can pair: says how to start it, and leaves it alone.

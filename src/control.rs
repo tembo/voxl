@@ -704,8 +704,8 @@ mod tests {
         use std::os::unix::net::{UnixListener, UnixStream};
         if let Some(path) = std::env::var_os("VOXL_TEST_OTHER_CONNECT") {
             let result = UnixStream::connect(path).and_then(|mut s| {
-                s.set_read_timeout(Some(Duration::from_secs(10)))?;
-                // Refused at once, so this can already fail.
+                // Refused at once, so on macOS these can already fail.
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
                 let _ = s.write_all(b"{\"cmd\": \"status\"}\n");
                 let mut answer = String::new();
                 match s.read_to_string(&mut answer) {
