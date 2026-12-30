@@ -241,13 +241,17 @@ final class MachineSession: Identifiable {
 
     func credentialFailed(_ error: any Error) { enter(.passwordUnavailable(error.localizedDescription)) }
 
-    func setVisible(_ on: Bool) {
+    func setVisible(_ on: Bool, retries: Bool) {
         guard isVisible != on else { return }
         isVisible = on
         // What's on screen when it's shown again is from before.
         readiness.paused()
         if !on { view.releaseKeys() }
-        if let connection { Task { await connection.setVideo(on) } }
+        if let connection { Task { await connection.setVideo(on, retries: retries) } }
+    }
+
+    func retryIfLost() {
+        if let connection { Task { await connection.retryIfLost() } }
     }
 
     func retry() {

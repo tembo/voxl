@@ -78,7 +78,7 @@ import VoxlProtocol
         let client = PairingClient(machine: url, name: "Mac", send: { request, _ in
             guard !request.url.path().hasSuffix("start") else { return try await request.send() }
             return try await PinnedRequest.pairing(elsewhere, json: request.body, pin: request.pin).send()
-        }, pause: {})
+        }, pause: { _ in })
         await #expect(throws: PairingFailure.certificateChanged) { try await client.begin() }
         #expect(server.received.count == 1 && other.received.isEmpty, "the nonce wasn't revealed to it")
     }

@@ -40,8 +40,8 @@ private final class FakeMachine: Sendable {
     func client(_ url: URL, _ name: String) -> PairingClient {
         PairingClient(
             machine: url, name: name, send: send,
-            pause: { [self] in
-                set { $0.now += .seconds(1) }
+            pause: { [self] time in
+                set { $0.now += time }
                 try await Task.sleep(for: .milliseconds(1))
             },
             now: { [self] in state.withLock { $0.now } })
@@ -427,6 +427,18 @@ private final class FakeMachine: Sendable {
         let (took, timeouts) = try await confirm(p)
         #expect(p.step == .failed(.unknownOutcome) && p.mayBeListed)
         #expect(took == .seconds(15) && timeouts == (1...15).reversed().map { .seconds($0) } + [.seconds(5), .seconds(5)])
+    }
+
+    /// The pause before a repeat counts too, and ends with the 15 seconds.
+    @Test func aLateBusyDoesNotDelayWhatComesAfter() async throws {
+        machine.set {
+            $0.trouble["confirm"] = [FakeMachine.busy]
+            $0.delays["confirm"] = [.milliseconds(14_800)]
+        }
+        let p = pairing()
+        let (took, timeouts) = try await confirm(p)
+        #expect(p.step == .failed(.unknownOutcome) && p.mayBeListed)
+        #expect(took == .seconds(15) && timeouts == [.seconds(15), .seconds(5), .seconds(5)])
     }
 
     @Test func aSlowConfirmationAfterARepeatOnlyGetsWhatIsLeft() async throws {

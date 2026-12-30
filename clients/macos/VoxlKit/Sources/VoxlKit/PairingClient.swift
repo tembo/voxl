@@ -71,7 +71,7 @@ struct PairingClient: Sendable {
 
     /// Sends a request, and gives up on it after the time it's given.
     var send: @Sendable (PinnedRequest, Duration) async throws -> PinnedRequest.Reply = { try await $0.send(timeout: $1) }
-    var pause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(1)) }
+    var pause: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     var now: @Sendable () -> ContinuousClock.Instant = { .now }
 
     /// One `/pair/start` and what follows from it.
@@ -108,7 +108,7 @@ struct PairingClient: Sendable {
             let answer = try await insist("result", [:], attempt)
             guard case .ok(let fields) = answer else { throw failure(answer) }
             switch fields.status {
-            case "waiting": try await pause()
+            case "waiting": try await pause(.seconds(1))
             case "approved":
                 guard let key = fields.key.flatMap({ DeviceKey($0, certificate: attempt.certificate) }) else {
                     throw PairingFailure.unexpected
@@ -169,7 +169,7 @@ struct PairingClient: Sendable {
         let end = limit.map { now() + $0 }
         for i in 0..<(limit == nil ? 4 : .max) {
             if let end, now() >= end { break }
-            if i > 0 { try await pause() }
+            if i > 0 { try await pause(min(.seconds(1), end.map { $0 - now() } ?? .seconds(1))) }
             let timeout = end.map { $0 - now() } ?? Self.patience
             guard timeout > .zero else { break }
             do {
@@ -240,7 +240,7 @@ extension PairingClient {
     /// 200 or 401, or nil if there's no such answer.
     private func status(of request: PinnedRequest) async throws -> Int? {
         for i in 0..<3 {
-            if i > 0 { try await pause() }
+            if i > 0 { try await pause(.seconds(1)) }
             do {
                 let status = try await send(request, Self.patience).status
                 if [200, 401].contains(status) { return status }
