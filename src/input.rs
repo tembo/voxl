@@ -286,6 +286,12 @@ impl Injector {
         &self.syms[i * self.per..(i + 1) * self.per]
     }
 
+    fn has_xtest(&self) -> bool {
+        self.conn
+            .xtest_get_version(2, 2)
+            .is_ok_and(|c| c.reply().is_ok())
+    }
+
     fn fake(&self, ty: u8, detail: u8, x: i16, y: i16) {
         let _ = self
             .conn
@@ -527,14 +533,20 @@ impl Injector {
     }
 }
 
+/// The input thread's queue, and whether relative motion reaches every app: that takes
+/// XTEST, while windows that opt into direct messages would get it without.
 pub fn spawn(
     display: Option<String>,
     clipboard: Option<crate::desktop::ClipboardHandle>,
     px_per_notch: f64,
-) -> Result<mpsc::Sender<InputEvent>, String> {
+) -> Result<(mpsc::Sender<InputEvent>, bool), String> {
     let mut inj = Injector::new(display.as_deref())?;
     inj.clipboard = clipboard;
     inj.px_per_notch = px_per_notch.max(1.0);
+    let relative = inj.has_xtest();
+    if !relative {
+        log::warn!("the X server has no XTEST: viewers can't use the mouse or keyboard");
+    }
     let (tx, rx) = mpsc::channel::<InputEvent>();
     std::thread::Builder::new()
         .name("input".into())
@@ -563,5 +575,145 @@ pub fn spawn(
             }
         })
         .unwrap();
-    Ok(tx)
+    Ok((tx, relative))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use x11rb::protocol::Event;
+
+    struct Xvfb(Child, String);
+
+    impl Xvfb {
+        fn start(args: &[&str]) -> Self {
+            let mut child = Command::new("Xvfb")
+                .args(["-displayfd", "1", "-screen", "0", "800x600x24"])
+                .args(["-nolisten", "tcp"])
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut n = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut n)
+                .unwrap();
+            Xvfb(child, format!(":{}", n.trim()))
+        }
+    }
+
+    impl Drop for Xvfb {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A focused window over the whole screen, as an app that listens for the mouse.
+    fn app(display: &str) -> (RustConnection, u32) {
+        let (conn, n) = RustConnection::connect(Some(display)).unwrap();
+        let root = conn.setup().roots[n].root;
+        let win = conn.generate_id().unwrap();
+        let aux = xproto::CreateWindowAux::new()
+            .override_redirect(1)
+            .event_mask(xproto::EventMask::POINTER_MOTION);
+        conn.create_window(
+            0,
+            win,
+            root,
+            0,
+            0,
+            800,
+            600,
+            0,
+            xproto::WindowClass::INPUT_OUTPUT,
+            0,
+            &aux,
+        )
+        .unwrap();
+        conn.map_window(win).unwrap();
+        conn.sync().unwrap();
+        conn.set_input_focus(xproto::InputFocus::PARENT, win, x11rb::CURRENT_TIME)
+            .unwrap();
+        conn.sync().unwrap();
+        (conn, win)
+    }
+
+    /// The next event, or None after `wait`.
+    fn next(conn: &RustConnection, wait: Duration) -> Option<Event> {
+        let end = Instant::now() + wait;
+        while Instant::now() < end {
+            if let Some(ev) = conn.poll_for_event().unwrap() {
+                return Some(ev);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    fn moved_to(conn: &RustConnection) -> (i16, i16) {
+        match next(conn, Duration::from_secs(5)) {
+            Some(Event::MotionNotify(e)) => (e.root_x, e.root_y),
+            other => panic!("not a motion event: {other:?}"),
+        }
+    }
+
+    const QUIET: Duration = Duration::from_millis(300);
+
+    // Run with `cargo test relative_motion -- --ignored`.
+    #[test]
+    #[ignore = "requires Xvfb"]
+    fn relative_motion_reaches_apps_with_xtest() {
+        let x = Xvfb::start(&[]);
+        let (conn, win) = app(&x.1);
+        let (tx, relative) = spawn(Some(x.1.clone()), None, 180.0).unwrap();
+        assert!(relative);
+        tx.send(InputEvent::Move { x: 200, y: 100 }).unwrap();
+        assert_eq!(moved_to(&conn), (200, 100));
+        tx.send(InputEvent::Relative { dx: -30, dy: 17 }).unwrap();
+        assert_eq!(moved_to(&conn), (170, 117));
+
+        // A window that opted in gets the deltas, and the pointer stays.
+        let atom = conn
+            .intern_atom(false, b"_VOXL_RELATIVE_MOTION")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        conn.change_property32(
+            xproto::PropMode::REPLACE,
+            win,
+            atom,
+            xproto::AtomEnum::CARDINAL,
+            &[1],
+        )
+        .unwrap();
+        conn.sync().unwrap();
+        tx.send(InputEvent::Relative { dx: -5, dy: 6 }).unwrap();
+        match next(&conn, Duration::from_secs(5)) {
+            Some(Event::ClientMessage(e)) => {
+                assert_eq!(e.type_, atom);
+                assert_eq!(e.data.as_data32()[..2], [-5i32 as u32, 6]);
+            }
+            other => panic!("not a client message: {other:?}"),
+        }
+        assert!(next(&conn, QUIET).is_none(), "the pointer moved too");
+        tx.send(InputEvent::Move { x: 300, y: 200 }).unwrap();
+        assert_eq!(moved_to(&conn), (300, 200));
+    }
+
+    #[test]
+    #[ignore = "requires Xvfb"]
+    fn relative_motion_is_not_offered_without_xtest() {
+        let x = Xvfb::start(&["-extension", "XTEST"]);
+        let (conn, _win) = app(&x.1);
+        let (tx, relative) = spawn(Some(x.1.clone()), None, 180.0).unwrap();
+        // What the answer is about: an app that hasn't opted in gets nothing.
+        tx.send(InputEvent::Relative { dx: 40, dy: 40 }).unwrap();
+        assert!(next(&conn, QUIET).is_none());
+        assert!(!relative);
+    }
 }

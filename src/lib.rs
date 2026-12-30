@@ -120,6 +120,29 @@ pub fn run(args: impl IntoIterator<Item = String>) {
     rt.block_on(serve(a));
 }
 
+/// Connects viewers to the input backend, and tells them in the hello whether relative
+/// motion works: only with a backend that can move the pointer for every app, and not
+/// for read-only viewers, whose input is dropped. Runs before the server listens.
+fn attach_input(
+    hub: &hub::Hub,
+    started: Result<(std::sync::mpsc::Sender<input::InputEvent>, bool), String>,
+    read_only: bool,
+) {
+    let relative = match started {
+        Ok((tx, relative)) => {
+            *hub.input.lock() = Some(tx);
+            relative
+        }
+        Err(e) => {
+            log::error!("input init failed: {e}");
+            false
+        }
+    };
+    hub.hello_extra
+        .lock()
+        .insert("relativePointer".into(), (relative && !read_only).into());
+}
+
 async fn serve(a: HashMap<String, String>) {
     // macOS: --display picks a screen (index or display ID); DISPLAY there belongs to XQuartz.
     #[cfg(target_os = "linux")]
@@ -270,10 +293,11 @@ async fn serve(a: HashMap<String, String>) {
         }
     };
     let px_per_notch = range_max(a.get("scroll-px-per-notch"), 180.0);
-    match input::spawn(display.clone(), clipboard, px_per_notch) {
-        Ok(tx) => *hub.input.lock() = Some(tx),
-        Err(e) => log::error!("input init failed: {e}"),
-    }
+    attach_input(
+        &hub,
+        input::spawn(display.clone(), clipboard, px_per_notch),
+        read_only,
+    );
     #[cfg(any(not(target_os = "linux"), feature = "pulseaudio"))]
     if audio_on {
         let dev = a
@@ -337,8 +361,6 @@ async fn serve(a: HashMap<String, String>) {
     {
         let mut extra = hub.hello_extra.lock();
         extra.insert("os".into(), std::env::consts::OS.into());
-        #[cfg(target_os = "linux")]
-        extra.insert("relativePointer".into(), true.into());
         extra.insert("audio".into(), audio_on.into());
         extra.insert("mic".into(), mic.is_some().into());
         if read_only {
@@ -506,4 +528,26 @@ async fn serve(a: HashMap<String, String>) {
         let _ = tcp.set_nodelay(true);
     });
     axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_pointer_is_advertised_only_when_it_works() {
+        let advertised = |started, read_only| {
+            let hub = hub::Hub::new();
+            attach_input(&hub, started, read_only);
+            let hello: serde_json::Value = serde_json::from_str(&hub.hello()).unwrap();
+            let has_input = hub.input.lock().is_some();
+            (hello["relativePointer"].as_bool().unwrap(), has_input)
+        };
+        let backend = |relative| Ok((std::sync::mpsc::channel().0, relative));
+        assert_eq!(advertised(backend(true), false), (true, true));
+        // Other input still works without relative motion.
+        assert_eq!(advertised(backend(false), false), (false, true));
+        assert_eq!(advertised(backend(true), true), (false, true));
+        assert_eq!(advertised(Err("no display".into()), false), (false, false));
+    }
 }

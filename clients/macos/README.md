@@ -43,9 +43,9 @@ to a certificate of yours to avoid that.
 - While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab,
   ⌃⌘G and ⌃⌘F. Everything else goes to the machine, including ⌘W. On Linux and Windows
   machines the left ⌘ is Control and the right ⌘ is Super.
-- With a compatible Linux server, point inside a game and press ⌃⌘G to capture
-  relative mouse movements. Escape or switching away releases the pointer.
-  A brief message confirms capture and release. The View menu also has Capture Mouse.
+- With a compatible Linux server, press ⌃⌘G or choose View → Capture Mouse to capture
+  relative mouse movements. A pointer outside the picture moves to its middle first.
+  Escape or switching away releases the pointer. A brief message confirms capture and release.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
   remote clipboard and pastes it. Use left ⌘⇧V in Linux terminals. Control shortcuts use
   the remote clipboard directly. The app does not sync the Mac clipboard in the background.
@@ -58,9 +58,10 @@ to a certificate of yours to avoid that.
 
 ### Relative mouse input on Linux
 
-When the server advertises `relativePointer`, the Mac can send `mr,dx,dy` instead
-of absolute coordinates. Both deltas are signed 16-bit integers. Positive values
-move right and down. The server injects relative XTEST motion by default.
+The server advertises `relativePointer` when its X server has XTEST and it isn't
+read-only. The Mac can then send `mr,dx,dy` instead of absolute coordinates. Both
+deltas are signed 16-bit integers. Positive values move right and down. The server
+injects relative XTEST motion by default.
 
 A nested display viewer can receive unclipped movement directly by setting the
 X11 property `_VOXL_RELATIVE_MOTION` (CARDINAL, format 32, value 1) on its focus

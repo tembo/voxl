@@ -459,7 +459,7 @@ pub fn spawn(
     _display: Option<String>,
     clipboard: Option<super::desktop::ClipboardHandle>,
     _px_per_notch: f64,
-) -> Result<mpsc::Sender<InputEvent>, String> {
+) -> Result<(mpsc::Sender<InputEvent>, bool), String> {
     let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
     if src.is_null() {
         return Err("CGEventSourceCreate failed".into());
@@ -508,7 +508,8 @@ pub fn spawn(
             }
         })
         .unwrap();
-    Ok(tx)
+    // No relative motion here.
+    Ok((tx, false))
 }
 
 #[cfg(test)]
