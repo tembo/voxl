@@ -143,7 +143,7 @@ final class AppModel {
     }
 
     private func save() {
-        do { try store.save(library) } catch { NSLog("voxl Desktop: couldn't save the machine list: %@", "\(error)") }
+        do { try store.save(library) } catch { NSLog("voxl: couldn't save the machine list: %@", "\(error)") }
     }
 }
 

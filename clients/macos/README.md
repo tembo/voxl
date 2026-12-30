@@ -1,12 +1,12 @@
-# voxl Desktop for macOS
+# voxl for macOS
 
 A native Mac app for voxl: every machine is a tab, one keystroke away. Swift, AppKit and
 SwiftUI, VideoToolbox and Metal; no web views and no dependencies. It needs macOS 15 and
 speaks the same WebSocket protocol as the browser client, so any voxl server works.
 
 ```sh
-./build.sh                     # makes "build/voxl Desktop.app" (built with Xcode 27; needs Swift 6)
-open "build/voxl Desktop.app"
+./build.sh                     # makes "build/voxl.app" (built with Xcode 27; needs Swift 6)
+open "build/voxl.app"
 cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 ```
 

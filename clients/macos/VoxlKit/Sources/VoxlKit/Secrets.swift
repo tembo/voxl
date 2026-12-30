@@ -68,7 +68,7 @@ public struct Keychain: SecretStore {
         if status == errSecItemNotFound {
             var q = query(id)
             q[kSecValueData] = Data(password.utf8)
-            q[kSecAttrLabel] = "voxl Desktop"
+            q[kSecAttrLabel] = "voxl"
             status = calls.add(q as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw KeychainError(.save, status) }
