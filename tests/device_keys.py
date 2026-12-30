@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory(prefix='voxl-devices-') as tmp, ExitStack() as 
                              input=secret, capture_output=True, text=True, check=True)
         return int(out.stdout)
 
-    xvfb = start(['Xvfb', '-displayfd', '1', '-screen', '0', '640x480x24', '-nolisten', 'tcp'],
+    xvfb = start(['Xvfb', '-displayfd', '1', '-screen', '0', '640x480x24', '-nolisten', 'tcp', '-noreset'],
                  stdout=subprocess.PIPE)
     env['DISPLAY'] = ':' + xvfb.stdout.readline().decode().strip()
 

@@ -124,6 +124,35 @@ pub struct Store {
     hook: Option<tests::Hook>,
 }
 
+/// Why the devices couldn't be read or changed.
+#[derive(Debug)]
+pub enum Error {
+    /// Other processes kept the lock for too long. Nothing was changed.
+    Locked(PathBuf),
+    Other(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Locked(path) => write!(f, "{} stays locked", path.display()),
+            Error::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<String> for Error {
+    fn from(why: String) -> Self {
+        Error::Other(why)
+    }
+}
+
+impl From<Error> for String {
+    fn from(e: Error) -> Self {
+        e.to_string()
+    }
+}
+
 /// Held while changing the file; released when dropped, or by the system if voxl dies.
 struct Lock {
     #[cfg(unix)]
@@ -158,21 +187,29 @@ impl Store {
         self.dir.join("voxl-devices.json")
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.dir.join("voxl-devices.lock")
+    }
+
     /// The paired devices; none if there's no file.
-    pub fn load(&self) -> Result<Vec<Device>, String> {
-        let lock = self.dir.join("voxl-devices.lock");
+    pub fn load(&self) -> Result<Vec<Device>, Error> {
+        let lock = self.lock_path();
         let end = Instant::now() + LOCK_TIMEOUT;
         loop {
             let devices = self.load_locked()?;
             // Windows can show no file for a moment while it's replaced, which mustn't pass
             // for no devices: there, that only counts if nobody is changing the file.
-            if cfg!(not(windows)) || !devices.is_empty() || !lock.exists() {
+            if cfg!(not(windows)) || !devices.is_empty() {
                 return Ok(devices);
             }
-            match try_lock(&lock) {
-                Ok(Some(_lock)) => return self.load_locked(),
-                _ if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
-                _ => return Err(format!("{} stays locked", lock.display())),
+            let known = lock.try_exists();
+            if !known.map_err(|e| format!("{}: {e}", lock.display()))? {
+                return Ok(devices);
+            }
+            match self.try_lock()? {
+                Some(_lock) => return Ok(self.load_locked()?),
+                None if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+                None => return Err(Error::Locked(lock)),
             }
         }
     }
@@ -228,9 +265,10 @@ impl Store {
     /// returns `Some`. An error, from the file or from `change`, leaves the file alone.
     fn update<T>(
         &self,
+        lock: Lock,
         change: impl FnOnce(&mut Vec<Device>) -> Result<Option<T>, String>,
     ) -> Result<Option<T>, String> {
-        self.update_if(change, || true)
+        self.update_if(lock, change, || true)
     }
 
     /// Like [`Self::update`], but once everything is ready asks `commit` whether to go
@@ -238,10 +276,10 @@ impl Store {
     /// `commit` said yes can also mean that it has.
     fn update_if<T>(
         &self,
+        _lock: Lock,
         change: impl FnOnce(&mut Vec<Device>) -> Result<Option<T>, String>,
         commit: impl FnOnce() -> bool,
     ) -> Result<Option<T>, String> {
-        let _lock = self.lock()?;
         let mut devices = self.load_locked()?;
         let Some(result) = change(&mut devices)? else {
             return Ok(None);
@@ -291,48 +329,56 @@ impl Store {
         Ok(true)
     }
 
-    fn lock(&self) -> Result<Lock, String> {
-        let path = self.dir.join("voxl-devices.lock");
+    /// The lock, or `None` while another process has it.
+    fn try_lock(&self) -> Result<Option<Lock>, String> {
+        let path = self.lock_path();
+        try_lock(&path).map_err(|e| format!("locking {}: {e}", path.display()))
+    }
+
+    /// The lock, waiting for it if need be.
+    fn lock(&self) -> Result<Lock, Error> {
         let end = Instant::now() + LOCK_TIMEOUT;
         loop {
-            match try_lock(&path) {
-                Ok(Some(lock)) => return Ok(lock),
-                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
-                Ok(None) => return Err(format!("{} stays locked", path.display())),
-                Err(e) => return Err(format!("locking {}: {e}", path.display())),
+            match self.try_lock()? {
+                Some(lock) => return Ok(lock),
+                None if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+                None => return Err(Error::Locked(self.lock_path())),
             }
         }
     }
 
     /// Removes the device with this ID, else the only one with this name.
-    pub fn remove(&self, which: &str) -> Result<Device, String> {
+    pub fn remove(&self, which: &str) -> Result<Device, Error> {
         // Without devices there may be no directory to lock in.
         if self.load()?.is_empty() {
-            return Err("there are no paired devices".into());
+            return Err("there are no paired devices".to_string().into());
         }
-        let removed = self.update(|devices| {
+        let removed = self.update(self.lock()?, |devices| {
             let i = pick(devices, which)?;
             Ok(Some(devices.remove(i)))
         })?;
         Ok(removed.expect("pick found one"))
     }
 
-    /// Whether some process is changing the file right now.
-    pub fn busy(&self) -> bool {
-        matches!(try_lock(&self.dir.join("voxl-devices.lock")), Ok(None))
-    }
-
-    /// Notes that a device was used, unless that's been noted lately or it's gone.
-    pub fn touch(&self, id: &str) -> Result<(), String> {
+    /// Notes that these devices were used, in one write, except where that's been noted
+    /// lately or the device is gone. That can wait and a removal can't, so this never waits
+    /// for the lock: it returns false, having done nothing, if another process has it.
+    pub fn touch(&self, ids: &[&str]) -> Result<bool, String> {
+        let Some(lock) = self.try_lock()? else {
+            return Ok(false);
+        };
         let now = now();
-        self.update(|devices| {
-            let Some(d) = devices.iter_mut().find(|d| d.id == id && d.stale(now)) else {
-                return Ok(None);
-            };
-            d.last_used = Some(now);
-            Ok(Some(()))
-        })
-        .map(|_| ())
+        self.update(lock, |devices| {
+            let mut noted = None;
+            for d in devices.iter_mut() {
+                if d.stale(now) && ids.contains(&d.id.as_str()) {
+                    d.last_used = Some(now);
+                    noted = Some(());
+                }
+            }
+            Ok(noted)
+        })?;
+        Ok(true)
     }
 
     /// Adds a device with this key ([`new_key`]), which isn't kept anywhere. Returns `None`
@@ -342,10 +388,10 @@ impl Store {
         name: &str,
         key: &str,
         commit: impl FnOnce() -> bool,
-    ) -> Result<Option<Device>, String> {
+    ) -> Result<Option<Device>, Error> {
         const MAX_DEVICES: usize = 256;
         make_private_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        let hash = key_hash(key).ok_or("that isn't a device key")?;
+        let hash = key_hash(key).ok_or("that isn't a device key".to_string())?;
         let add = |devices: &mut Vec<Device>| {
             if devices.len() >= MAX_DEVICES {
                 return Err("too many paired devices".into());
@@ -366,7 +412,7 @@ impl Store {
             devices.push(device.clone());
             Ok(Some(device))
         };
-        self.update_if(add, commit)
+        Ok(self.update_if(self.lock()?, add, commit)?)
     }
 }
 
@@ -637,7 +683,7 @@ pub(crate) mod tests {
         }
 
         /// Adds a device with a new key, and returns both.
-        pub(crate) fn add(&self, name: &str) -> Result<(Device, String), String> {
+        pub(crate) fn add(&self, name: &str) -> Result<(Device, String), Error> {
             add(&self.0, name)
         }
 
@@ -660,7 +706,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn add(store: &Store, name: &str) -> Result<(Device, String), String> {
+    fn add(store: &Store, name: &str) -> Result<(Device, String), Error> {
         let key = new_key()?;
         Ok((store.add(name, &key, || true)?.expect("added"), key))
     }
@@ -705,7 +751,7 @@ pub(crate) mod tests {
         // Named after another device's ID.
         let (d, _) = store.add(&a.id).unwrap();
 
-        let e = store.remove("Mac").err().unwrap();
+        let e = store.remove("Mac").err().unwrap().to_string();
         assert!(e.contains(&a.id) && e.contains(&b.id) && !e.contains(&c.id));
         assert!(store.remove("Nobody").is_err());
         assert_eq!(store.load().unwrap().len(), 4);
@@ -721,18 +767,18 @@ pub(crate) mod tests {
         let store = Temp::new();
         let (a, _) = store.add("a").unwrap();
         let (b, _) = store.add("b").unwrap();
-        store.touch(&a.id).unwrap();
+        store.touch(&[&a.id]).unwrap();
         let used = store.load().unwrap()[0].last_used.unwrap();
         assert!(!store.load().unwrap()[0].stale(used + LAST_USED_EVERY - 1));
         assert!(store.load().unwrap()[0].stale(used + LAST_USED_EVERY));
         let before = std::fs::metadata(store.path()).unwrap().modified().unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        store.touch(&a.id).unwrap();
+        store.touch(&[&a.id]).unwrap();
         let after = std::fs::metadata(store.path()).unwrap().modified().unwrap();
         assert_eq!(before, after, "written again at once");
 
         store.remove(&b.id).unwrap();
-        store.touch(&b.id).unwrap();
+        store.touch(&[&b.id]).unwrap();
         assert_eq!(ids(&store), [a.id]);
     }
 
@@ -763,10 +809,11 @@ pub(crate) mod tests {
             // In place, so the permissions stay.
             std::fs::write(store.path(), &bad).unwrap();
             let e = store.load().err().expect("a damaged file was accepted");
+            let e = e.to_string();
             assert!(!e.contains(hash.as_str()), "a hash in the error");
             assert!(store.add("b").is_err());
             assert!(store.remove(&a.id).is_err());
-            assert!(store.touch(&a.id).is_err());
+            assert!(store.touch(&[&a.id]).is_err());
             assert_eq!(std::fs::read_to_string(store.path()).unwrap(), bad);
         }
         std::fs::write(store.path(), &good).unwrap();
@@ -827,14 +874,51 @@ pub(crate) mod tests {
         assert!(ids(&store).is_empty());
     }
 
+    #[test]
+    fn a_lock_held_too_long_is_told_apart_from_one_that_fails() {
+        let store = Temp::new();
+        let (d, _) = store.add("a").unwrap();
+        let held = store.hold();
+        assert!(matches!(store.remove(&d.id), Err(Error::Locked(_))));
+        drop(held);
+        // Can't be opened as a file, whoever has it.
+        std::fs::remove_file(store.lock_path()).unwrap();
+        std::fs::create_dir(store.lock_path()).unwrap();
+        let start = Instant::now();
+        assert!(matches!(store.remove(&d.id), Err(Error::Other(_))));
+        assert!(store.touch(&[&d.id]).is_err());
+        // Without the file, Windows asks the lock whether there really is none.
+        #[cfg(windows)]
+        {
+            std::fs::remove_file(store.path()).unwrap();
+            assert!(matches!(store.load(), Err(Error::Other(_))));
+        }
+        assert!(start.elapsed() < LOCK_TIMEOUT / 2, "waited for it");
+    }
+
+    #[test]
+    fn noting_the_last_use_never_waits_for_the_lock() {
+        let store = Temp::new();
+        let (a, _) = store.add("a").unwrap();
+        let (b, _) = store.add("b").unwrap();
+        let held = store.hold();
+        let start = Instant::now();
+        assert!(!store.touch(&[&a.id]).unwrap());
+        assert!(start.elapsed() < LOCK_TIMEOUT / 2, "waited for it");
+        drop(held);
+        assert!(store.touch(&[&a.id, &b.id, &b.id]).unwrap());
+        let devices = store.load().unwrap();
+        assert!(devices.iter().all(|d| d.last_used.is_some()));
+    }
+
     /// Makes a change, again if it couldn't get the lock in time: the workers below each take
     /// it back the moment they let go, so on a slow disk one can miss out for seconds. That
     /// error means nothing was changed; any other fails the test.
-    fn patiently<T>(change: impl Fn() -> Result<T, String>) -> T {
+    fn patiently<T>(change: impl Fn() -> Result<T, Error>) -> T {
         let end = Instant::now() + Duration::from_secs(60);
         loop {
             match change() {
-                Err(e) if e.ends_with("stays locked") && Instant::now() < end => {}
+                Err(Error::Locked(_)) if Instant::now() < end => {}
                 result => return result.unwrap(),
             }
         }
@@ -851,13 +935,20 @@ pub(crate) mod tests {
             hook: None,
         };
         let me = std::process::id();
+        // Until it gets the lock, or this would hardly ever do anything.
+        let touch = |id: &str| {
+            patiently(|| match store.touch(&[id])? {
+                true => Ok(()),
+                false => Err(Error::Locked(store.lock_path())),
+            })
+        };
         for i in 0..10 {
             let (d, _) = patiently(|| add(&store, &format!("{me} {i}")));
-            patiently(|| store.touch(&d.id));
+            touch(&d.id);
             if i % 2 == 0 {
                 patiently(|| store.remove(&d.id));
                 // As a server that read the file before the removal would.
-                patiently(|| store.touch(&d.id));
+                touch(&d.id);
             }
         }
     }

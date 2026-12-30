@@ -89,7 +89,7 @@ impl Devices {
     fn load(&self) -> Vec<Device> {
         let (devices, problem) = match self.store.load() {
             Ok(d) => (d, None),
-            Err(e) => (Vec::new(), Some(e)),
+            Err(e) => (Vec::new(), Some(e.to_string())),
         };
         let mut logged = self.problem.lock();
         if *logged != problem {
@@ -113,7 +113,7 @@ impl Devices {
         tokio::task::spawn_blocking(move || {
             let devices = this.load();
             let device = find(&devices, &hash)?;
-            this.touch(device);
+            this.touch(&[device]);
             Some(session)
         })
         .await
@@ -137,7 +137,8 @@ impl Devices {
         }
     }
 
-    /// Reads the file again and revokes the sessions of devices that aren't in it.
+    /// Reads the file again and revokes the sessions of devices that aren't in it. Only then
+    /// notes the use of the others.
     pub fn reload(&self) {
         // Sessions opened from here on read the file for themselves.
         let open: Vec<(u64, KeyHash)> = self
@@ -147,29 +148,29 @@ impl Devices {
             .map(|(id, l)| (*id, l.hash))
             .collect();
         let devices = self.load();
+        let mut used = Vec::new();
         for (id, hash) in open {
             match find(&devices, &hash) {
-                Some(device) => self.touch(device),
+                Some(device) => used.push(device),
                 None => drop(self.live.lock().remove(&id)),
             }
         }
+        self.touch(&used);
     }
 
-    /// Writes a device's last-used time if the one on file is old. That can wait and a removal
-    /// can't, so it's left for later while anyone is changing the file.
-    fn touch(&self, device: &Device) {
-        if !device.stale(now()) || self.touch_after.lock().is_some_and(|t| Instant::now() < t) {
+    /// Writes the last-used times of those devices whose time on file is old. If the file is
+    /// being changed, that's left for the next request or reload.
+    fn touch(&self, used: &[&Device]) {
+        let now = now();
+        let due = used.iter().filter(|d| d.stale(now));
+        let due: Vec<&str> = due.map(|d| d.id.as_str()).collect();
+        if due.is_empty() || self.touch_after.lock().is_some_and(|t| Instant::now() < t) {
             return;
         }
-        if self.store.busy() {
-            return;
-        }
-        if let Err(e) = self.store.touch(&device.id) {
+        if let Err(e) = self.store.touch(&due) {
             log::warn!("can't note when a device was last used: {e}");
             *self.touch_after.lock() = Some(Instant::now() + Duration::from_secs(300));
         }
-        // Whoever waits for the lock looks every 10 ms: let them in before the next device.
-        std::thread::sleep(Duration::from_millis(20));
     }
 
     /// While devices are connected, reloads every second: that keeps last-used times
@@ -405,6 +406,33 @@ mod tests {
         drop(changing);
         // Not forgotten, though.
         assert!(devices.admit(&key).await.is_some());
+        assert!(store.load().unwrap()[0].last_used.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_removal_comes_before_noting_the_use_of_others() {
+        let (store, devices) = setup();
+        let (_, kept_key) = store.add("Kept").unwrap();
+        let (gone, gone_key) = store.add("Gone").unwrap();
+        let open = |key: &str, n| -> Vec<Session> {
+            let hash = key_hash(key).unwrap();
+            (0..n).map(|_| devices.open(hash)).collect()
+        };
+        // In no particular order, so some of the removed device's are bound to come late.
+        let kept = open(&kept_key, 250);
+        let gone_sessions = open(&gone_key, 20);
+        store.remove(&gone.id).unwrap();
+        let reloading = devices.clone();
+        let reload = tokio::task::spawn_blocking(move || reloading.reload());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for s in &gone_sessions {
+                s.revoked().await;
+            }
+        })
+        .await
+        .expect("still signed in");
+        reload.await.unwrap();
+        assert_eq!(devices.live.lock().len(), kept.len());
         assert!(store.load().unwrap()[0].last_used.is_some());
     }
 
