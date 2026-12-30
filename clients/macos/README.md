@@ -51,8 +51,9 @@ to a certificate of yours to avoid that.
 - `r` (release all) lets go of every viewer's keys and buttons, so a tab only sends it while
   it holds some itself.
 - While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab
-  and ⌃⌘F. Everything else goes to the machine, including ⌘W. On Linux and Windows
-  machines the left ⌘ is Control and the right ⌘ is Super.
+  and ⌃⌘F. Everything else goes to the machine, including ⌘W, and ⌘K in a machine's own
+  window, which has no switcher. On Linux and Windows machines the left ⌘ is Control and the
+  right ⌘ is Super.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
   remote clipboard and pastes it. Use left ⌘⇧V in Linux terminals. Control shortcuts use
   the remote clipboard directly. The app does not sync the Mac clipboard in the background.
