@@ -106,7 +106,7 @@ extension CertificateChange {
 
     var explanation: String {
         trusted == nil
-            ? "“\(host)” uses a certificate it made itself. voxl Desktop will remember it and warn you if it changes."
+            ? "“\(host)” uses a certificate it made itself. voxl will remember it and warn you if it changes."
             : "“\(host)” no longer has the certificate you trusted. Continue only if you know why it changed."
     }
 }

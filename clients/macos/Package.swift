@@ -1,7 +1,7 @@
 // swift-tools-version:6.0
 import PackageDescription
 
-// The app. Everything without a window lives in VoxlKit/. `./build.sh` makes Voxl.app.
+// The app. Everything without a window lives in VoxlKit/. `./build.sh` makes voxl.app.
 let package = Package(
     name: "Voxl",
     platforms: [.macOS(.v15)],

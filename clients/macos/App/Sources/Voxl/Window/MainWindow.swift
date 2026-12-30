@@ -72,7 +72,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     /// Brings the window in line with the machines, now and whenever one of them changes.
     private func refresh() {
         withObservationTracking {
-            title = model.selected?.machine.name ?? "voxl Desktop"
+            title = model.selected?.machine.name ?? "voxl"
             fillSwitcher()
             showVideo()
             fit()
