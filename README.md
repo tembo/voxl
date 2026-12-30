@@ -228,17 +228,17 @@ it checks the file, every second while a device is connected. Data already sent,
 drop under way, may still finish. The password and other devices aren't affected. With
 `--enable-basic-auth=false` there's no sign-in, so removing a device doesn't keep it out.
 
-A device key gives the same access
-as the password, within flags such as `--read-only`. It's only accepted as
-`Authorization: Bearer <key>`, never in a link, and only over HTTPS or from the same machine.
+A device key gives the same access as the password, within flags such as `--read-only`.
+It's only accepted as `Authorization: Bearer <key>`, never in a link, and only over
+HTTPS or from the same machine.
 
 voxl keeps the devices in `voxl-devices.json`, beside the certificate `--tls` makes (see
-[HTTPS](#https)), with the SHA-256 of each key rather than the key. If the file is damaged,
-voxl logs an error and accepts no device key until that's fixed. On Linux and macOS it does
-the same if another user owns the file, has access to it or can write to its directory.
-Windows has no such check: the file gets its folder's permissions, so a custom
-`VOXL_TLS_DIR` there must be a folder with private permissions. Run the commands as the user voxl runs as, and with the same `VOXL_TLS_DIR` if you
-set one.
+[HTTPS](#https)), with the SHA-256 of each key rather than the key. If the file is
+damaged, voxl logs an error and accepts no device key until that's fixed. On Linux and
+macOS it does the same if another user owns the file, has access to it or can write to
+its directory. Windows has no such check: the file gets its folder's permissions, so a
+custom `VOXL_TLS_DIR` there must be a folder with private permissions. Run the commands
+as the user voxl runs as, and with the same `VOXL_TLS_DIR` if you set one.
 
 ### Hosts and origins
 
