@@ -197,6 +197,7 @@ final class MachineSession: Identifiable {
             onStreamEnd: view.renderer.end, onFrame: view.renderer.show)
         self.connection = connection
         view.send = { [weak connection] in connection?.send($0) }
+        view.sendClipboardImage = { [weak connection] in connection?.sendClipboardImage($0) }
         events = Task { [weak self] in
             for await event in connection.events { self?.handle(event) }
         }
@@ -210,6 +211,7 @@ final class MachineSession: Identifiable {
     func stop() {
         view.releaseKeys()
         view.send = nil
+        view.sendClipboardImage = nil
         events?.cancel()
         if let connection { Task { await connection.stop() } }
         connection = nil

@@ -7,6 +7,8 @@ final class StreamView: NSView {
     let renderer = StreamRenderer()
     /// Sends to the machine; nil while there's no connection.
     var send: ((Command) -> Void)?
+    var sendClipboardImage: ((Data) -> Void)?
+    var pasteboard: NSPasteboard = .general
     /// Whether the machine takes input: only while it's the one on screen, uncovered.
     var acceptsInput = false {
         didSet {
@@ -214,6 +216,36 @@ final class StreamView: NSView {
         return flags == .command && key.count == 1 && "123456789tkqhm,".contains(key)
     }
 
+    /// Only an explicit paste into the focused stream may read the Mac clipboard.
+    @objc func paste(_ sender: Any?) {
+        paste(shift: false)
+    }
+
+    private func paste(shift: Bool) {
+        guard acceptsInput, window?.firstResponder === self, let hello, !hello.readOnly, let send else { return }
+        if let text = pasteboard.string(forType: .string), !text.isEmpty {
+            send(.clipboard(text))
+        } else if let sendClipboardImage, pasteboard.availableType(from: [.fileURL]) == nil,
+                  let png = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff).flatMap({
+                      NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:])
+                  }), !png.isEmpty {
+            sendClipboardImage(png)
+        } else {
+            // Never paste stale remote text when the Mac clipboard format is unsupported.
+            NSSound.beep()
+            return
+        }
+        // The menu can invoke Paste without a physical Command key. Restore held keys
+        // after the tap and never wait for a Command-modified key-up from AppKit.
+        let modifier = Keysym.modifier(.command, right: false, remoteOS: hello.os)
+        let needsCommand = held.keysym(of: 55) == nil && !(hello.os == "macos" && held.keysym(of: 54) != nil)
+        if needsCommand { send(.key(modifier, down: true)) }
+        let v = Keysym.character(shift ? "V" : "v")
+        send(.key(v, down: true))
+        send(.key(v, down: false))
+        if needsCommand { send(.key(modifier, down: false)) }
+    }
+
     override func keyDown(with e: NSEvent) {
         guard acceptsInput else { return }
         syncModifiers(e.modifierFlags)
@@ -224,6 +256,13 @@ final class StreamView: NSView {
         let shortcut = !e.modifierFlags.isDisjoint(with: [.command, .control])
         let typed = e.characters(byApplyingModifiers: e.modifierFlags.intersection([.shift, .capsLock])) ?? ""
         guard let keysym = Keysym.key(code: e.keyCode, characters: typed, shortcut: shortcut) else { return }
+        let flags = e.modifierFlags.intersection([.command, .control, .option, .shift])
+        if (flags == .command || flags == [.command, .shift]),
+           (keysym == Keysym.character("v") || keysym == Keysym.character("V")),
+           hello?.os == "macos" || held.keysym(of: 54) == nil {
+            if !e.isARepeat { paste(shift: flags.contains(.shift)) }
+            return
+        }
         // Down already if its key up got lost: then this repeats it.
         send(held.press(e.keyCode, as: keysym) ?? .key(keysym, down: true))
     }

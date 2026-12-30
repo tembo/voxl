@@ -144,10 +144,19 @@ public actor MachineConnection {
 
     /// Sends a command, in the order called. Dropped while there's no connection.
     public nonisolated func send(_ command: Command) {
+        send(Data(command.text.utf8), opcode: .text)
+    }
+
+    /// Client clipboard image frame, as in web/src/protocol.ts.
+    public nonisolated func sendClipboardImage(_ png: Data) {
+        send(Data([0x11]) + png, opcode: .binary)
+    }
+
+    private nonisolated func send(_ data: Data, opcode: NWProtocolWebSocket.Opcode) {
         guard let socket = open.withLock({ $0 }) else { return }
         let context = NWConnection.ContentContext(
-            identifier: "command", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
-        socket.send(content: Data(command.text.utf8), contentContext: context, completion: .idempotent)
+            identifier: "command", metadata: [NWProtocolWebSocket.Metadata(opcode: opcode)])
+        socket.send(content: data, contentContext: context, completion: .idempotent)
     }
 
     // MARK: Connecting
