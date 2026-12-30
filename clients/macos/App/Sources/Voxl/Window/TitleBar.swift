@@ -1,11 +1,21 @@
 import AppKit
+import Observation
 import VoxlProtocol
+
+/// What a window's content has to know about full screen.
+@MainActor @Observable
+final class FullScreen {
+    /// The desktop fills the screen, with the title bar hidden above it.
+    fileprivate(set) var isOn = false
+    /// How far that bar reaches down over the desktop while it shows.
+    fileprivate(set) var covered: CGFloat = 0
+}
 
 /// What the window looks like: black, with the title bar above the content. In full screen
 /// the content has all of it, and the bar shows over that when BarReveal says so.
 @MainActor
 final class ChromeView: NSView {
-    private let model: AppModel
+    private let fullScreen: FullScreen
     private let titleBar: TitleBar
     private let content: NSView
     private var reveal = BarReveal()
@@ -13,8 +23,8 @@ final class ChromeView: NSView {
     /// Runs while the bar shows or is about to: over the menu bar there are no mouse events.
     private var timer: Timer?
 
-    init(model: AppModel, titleBar: TitleBar, content: NSView) {
-        self.model = model
+    init(fullScreen: FullScreen, titleBar: TitleBar, content: NSView) {
+        self.fullScreen = fullScreen
         self.titleBar = titleBar
         self.content = content
         super.init(frame: .zero)
@@ -26,10 +36,16 @@ final class ChromeView: NSView {
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // Closed in full screen: this ends the event monitor and the timer.
+        if window == nil { setFullScreen(false) }
+    }
+
     override func layout() {
         super.layout()
         let isFullScreen = window?.styleMask.contains(.fullScreen) == true
-        if model.isFullScreen != isFullScreen { setFullScreen(isFullScreen) }
+        if fullScreen.isOn != isFullScreen { setFullScreen(isFullScreen) }
         // The view around this one too: AppKit dims all of that while a sheet is open.
         superview?.wantsLayer = true
         for layer in [layer, superview?.layer] {
@@ -49,7 +65,7 @@ final class ChromeView: NSView {
 
     /// Shows the title bar if it's hidden.
     func showBar() {
-        guard model.isFullScreen else { return }
+        guard fullScreen.isOn else { return }
         reveal.show()
         barChanged()
     }
@@ -61,8 +77,8 @@ final class ChromeView: NSView {
     }
 
     private func setFullScreen(_ on: Bool) {
-        model.isFullScreen = on
-        model.covered = 0
+        fullScreen.isOn = on
+        fullScreen.covered = 0
         reveal = BarReveal()
         timer?.invalidate()
         timer = nil
@@ -89,7 +105,8 @@ final class ChromeView: NSView {
     private func pointerChanged(isDown: Bool = false) {
         guard let window, let screen = window.screen else { return }
         let pointer = NSEvent.mouseLocation, frame = window.frame
-        let isInside = NSMouseInRect(pointer, screen.frame, false) && (frame.minX...frame.maxX).contains(pointer.x)
+        // In another space there's another window under the pointer.
+        let isInside = window.isOnActiveSpace && NSMouseInRect(pointer, screen.frame, false) && (frame.minX...frame.maxX).contains(pointer.x)
         let wasShown = reveal.isShown
         reveal.update(
             depth: isInside ? frame.maxY - pointer.y : nil, bar: barDepth,
@@ -101,7 +118,7 @@ final class ChromeView: NSView {
 
     private func barChanged() {
         let isShown = reveal.isShown
-        model.covered = isShown ? barDepth : 0
+        fullScreen.covered = isShown ? barDepth : 0
         needsLayout = true
         titleBar.isHidden = false
         if NSApp.presentationOptions.contains(.fullScreen) { NSApp.presentationOptions = Self.presentation(showsBar: isShown) }
@@ -117,7 +134,7 @@ final class ChromeView: NSView {
         } completionHandler: { [weak self] in
             MainActor.assumeIsolated {
                 // Unless it's back by now, or full screen is over.
-                guard let self, self.model.isFullScreen, !self.reveal.isShown else { return }
+                guard let self, self.fullScreen.isOn, !self.reveal.isShown else { return }
                 self.titleBar.isHidden = true
                 self.needsLayout = true
             }
@@ -139,7 +156,8 @@ final class ChromeView: NSView {
     }
 }
 
-/// The top row: the traffic lights, the machine switcher and the tabs. It drags the window.
+/// The top row: the traffic lights, the machine switcher and the tabs, or the name of the one
+/// machine in the window. It drags the window.
 @MainActor
 final class TitleBar: NSView {
     static let height: CGFloat = 40
@@ -149,31 +167,37 @@ final class TitleBar: NSView {
 
     private let lights: [NSButton]
     private let symbols = LightSymbols()
-    private let switcher: NSPopUpButton
-    private let tabs: TabStrip
-    private let expand = BarButton("", "")
+    private let content: Content
     private var dragOffset: NSPoint?
 
-    init(switcher: NSPopUpButton, tabs: TabStrip) {
-        self.switcher = switcher
-        self.tabs = tabs
+    enum Content {
+        case tabs(TabStrip, switcher: NSPopUpButton)
+        case machine(MachineLabel)
+    }
+
+    init(_ content: Content) {
+        self.content = content
         let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
         lights = [.closeButton, .miniaturizeButton, .zoomButton].compactMap { NSWindow.standardWindowButton($0, for: style) }
         super.init(frame: .zero)
-        if #available(macOS 26, *) {
-            switcher.bezelStyle = .glass
-            switcher.borderShape = .capsule
-        } else {
-            switcher.bezelStyle = .toolbar
-        }
-        switcher.toolTip = "Switch machine"
-        switcher.setAccessibilityLabel("Machine")
         // Hides what's below it in full screen.
         wantsLayer = true
         layer?.backgroundColor = .black
-        // The View menu's action, and like that for whichever window has the keyboard.
-        expand.action = #selector(NSWindow.toggleFullScreen(_:))
-        (lights + [symbols, switcher, tabs, expand]).forEach(addSubview)
+        (lights + [symbols]).forEach(addSubview)
+        switch content {
+        case .tabs(let tabs, let switcher):
+            if #available(macOS 26, *) {
+                switcher.bezelStyle = .glass
+                switcher.borderShape = .capsule
+            } else {
+                switcher.bezelStyle = .toolbar
+            }
+            switcher.toolTip = "Switch machine"
+            switcher.setAccessibilityLabel("Machine")
+            [switcher, tabs].forEach(addSubview)
+        case .machine(let label):
+            addSubview(label)
+        }
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
@@ -186,29 +210,24 @@ final class TitleBar: NSView {
         for (i, light) in lights.enumerated() { centre(light, x: Self.lightsX + CGFloat(i) * Self.lightsStep, size: light.frame.size) }
         symbols.frame = lights.reduce(.null) { $0.union($1.frame) }
         let left = Self.lightsX + 3 * Self.lightsStep + 7
+        guard case .tabs(let tabs, let switcher) = content else {
+            if case .machine(let label) = content { label.frame = NSRect(x: 0, y: 0, width: bounds.width, height: Self.height) }
+            return
+        }
         centre(switcher, x: left, size: NSSize(width: min(switcher.fittingSize.width, 200), height: 24))
         let tabsX = switcher.frame.maxX + MachineView.margin
         // Leave room to drag the window even when every tab can be reordered.
         let dragSpace: CGFloat = 80
         centre(tabs, x: tabsX, size: NSSize(width: max(bounds.width - dragSpace - tabsX, 0), height: TabStrip.height))
-        centre(expand, x: bounds.width - MachineView.margin - TabStrip.height, size: NSSize(width: TabStrip.height, height: TabStrip.height))
-    }
-
-    /// The button at the end. In full screen it's a way out, so it stays without a desktop too.
-    func showExpand(isLive: Bool, isFullScreen: Bool) {
-        expand.isHidden = !isLive && !isFullScreen
-        if isFullScreen {
-            expand.show("arrow.down.right.and.arrow.up.left", "Exit Full Screen")
-        } else {
-            expand.show("arrow.up.left.and.arrow.down.right", "Enter Full Screen")
-        }
     }
 
     /// The system greys out what's in a window's title bar while another one is in front.
     func setActive(_ isActive: Bool) {
-        switcher.alphaValue = isActive ? 1 : 0.4
+        switch content {
+        case .tabs(_, let switcher): switcher.alphaValue = isActive ? 1 : 0.4
+        case .machine(let label): label.isActive = isActive
+        }
         symbols.isActive = isActive
-        expand.isInActiveWindow = isActive
     }
 
     override var mouseDownCanMoveWindow: Bool { false }
@@ -239,6 +258,51 @@ final class TitleBar: NSView {
 
     override func mouseUp(with event: NSEvent) {
         dragOffset = nil
+    }
+}
+
+/// In a machine's own window: its name, and a button that makes it a tab again.
+@MainActor
+final class MachineLabel: NSView {
+    private let name = NSTextField(labelWithString: "")
+    private let putBack = BarButton("arrow.down.right.and.arrow.up.left", "Put Back as Tab")
+    var isActive = true {
+        didSet {
+            name.textColor = NSColor(white: isActive ? 0.88 : 0.365, alpha: 1)
+            putBack.isInActiveWindow = isActive
+        }
+    }
+
+    init(target: AnyObject, action: Selector) {
+        super.init(frame: .zero)
+        name.font = .systemFont(ofSize: 13, weight: .medium)
+        name.textColor = NSColor(white: 0.88, alpha: 1)
+        name.alignment = .center
+        name.lineBreakMode = .byTruncatingTail
+        putBack.target = target
+        putBack.action = action
+        [name, putBack].forEach(addSubview)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
+
+    func show(_ title: String) { name.stringValue = title }
+
+    /// The lights are below this.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit?.isDescendant(of: putBack) == true ? hit : nil
+    }
+
+    override func layout() {
+        super.layout()
+        // As far from both ends, so that the name is in the middle of the window.
+        let side: CGFloat = 96, height = name.intrinsicContentSize.height
+        name.frame = NSRect(
+            x: side, y: ((bounds.height - height) / 2).rounded(), width: max(bounds.width - 2 * side, 0), height: height)
+        let size = TabStrip.height
+        putBack.frame = NSRect(
+            x: bounds.width - MachineView.margin - size, y: (bounds.height - size) / 2, width: size, height: size)
     }
 }
 

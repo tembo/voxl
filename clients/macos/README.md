@@ -33,13 +33,17 @@ to a certificate of yours to avoid that.
   shape. The shadow, the edge line and the traffic lights are still the system's.
 - The window keeps the shape of the selected machine's desktop, also while it's resized, so
   the margin stays thin. In full screen or tiled, a different shape leaves black beside it.
-- The button at the end of the title bar is View → Enter Full Screen (⌃⌘F). The desktop then
-  has the whole screen. Resting the pointer on the top edge for 0.4 seconds brings the title
-  bar and the menu bar down over it (`BarReveal`). Passing over the edge, clicking on it or
-  dragging to it is for the machine. macOS can only hold the menu bar back together with the
-  Dock, so the Dock stays away too until the bar shows.
+- The button on a tab, there while the pointer is over it, moves the machine to a window of
+  its own, in full screen. Closing that window makes it a tab again, in its old place. The
+  connection goes on through both: `Library` keeps the machine among the tabs and only notes
+  that it's `expanded`. That note isn't saved, so the next launch has it as a tab.
+- In full screen (⌃⌘F in any window) the desktop has the whole screen. Resting the pointer on
+  the top edge for 0.4 seconds brings the title bar and the menu bar down over it
+  (`BarReveal`). Passing over the edge, clicking on it or dragging to it is for the machine.
+  macOS can only hold the menu bar back together with the Dock, so the Dock stays away too
+  until the bar shows.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
-  when they're shown. Closing a tab disconnects; the machine stays in the switcher.
+  when they're shown. So does a machine whose window is covered, minimised or in another space. Closing a tab disconnects; the machine stays in the switcher.
 - Each hello and each `v,1` starts a new `VideoStream`. The mouse and keyboard work once a
   picture of the current one is on screen. If the hello or that picture takes over 10
   seconds, the app reconnects. A hidden tab only waits for the hello.

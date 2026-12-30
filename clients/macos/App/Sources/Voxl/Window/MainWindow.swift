@@ -3,7 +3,8 @@ import SwiftUI
 import VoxlKit
 
 /// The window: one row with the traffic lights, the machine switcher and the tabs, and the
-/// selected machine's desktop below it.
+/// selected machine's desktop below it. A machine can also have a window of its own, which is
+/// this one with the machine's name for a title bar.
 ///
 /// A titled window always gets the system's corner radius, so this one is borderless and
 /// draws its own shape (ChromeView). The shadow, edge line and traffic lights are still the
@@ -14,19 +15,29 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     static let cornerRadius: CGFloat = 11
 
     private let model: AppModel
+    /// The one machine in this window; nil in the main window.
+    let machine: UUID?
+    /// Brings a machine to the front, in whichever window it is.
+    let show: (UUID) -> Void
+    let fullScreen = FullScreen()
+    /// A closed machine's window has no machine, even when that gets another window.
+    private var isClosed = false
+    private var machineLabel: MachineLabel?
     /// Pulls down: near the top of the screen, a pop-up's menu would run off it.
     private let switcher = NSPopUpButton(frame: .zero, pullsDown: true)
     private let chrome = NSViewController()
     private var titleBar: TitleBar?
-    /// The frame to go back to after full screen.
+    /// The frame to go back to after full screen, from just before it to just after.
     private var windowedFrame: NSRect?
     /// The desktop the window was last sized for, and the width it got.
     private var fitted: (desktop: CGSize, width: CGFloat)?
     /// The width the user chose, for when a tall desktop's window had to be narrower.
     private var chosenWidth: CGFloat = 0
 
-    init(model: AppModel) {
+    init(model: AppModel, machine: UUID? = nil, show: @escaping (UUID) -> Void) {
         self.model = model
+        self.machine = machine
+        self.show = show
         let size = NSSize(width: 1200, height: 748)
         super.init(
             contentRect: NSRect(origin: .zero, size: size),
@@ -47,19 +58,42 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         let host = NSHostingController(rootView: MachineView(model: model, window: self))
         host.sizingOptions = []
         chrome.addChild(host)
-        let titleBar = TitleBar(switcher: switcher, tabs: TabStrip(model: model, window: self))
+        if machine != nil { machineLabel = MachineLabel(target: self, action: #selector(putBack)) }
+        let titleBar = TitleBar(
+            machineLabel.map(TitleBar.Content.machine) ?? .tabs(TabStrip(model: model, window: self), switcher: switcher))
         self.titleBar = titleBar
-        chrome.view = ChromeView(model: model, titleBar: titleBar, content: host.view)
+        chrome.view = ChromeView(fullScreen: fullScreen, titleBar: titleBar, content: host.view)
         contentViewController = chrome
         setContentSize(size)
-        // A window without the system's frame isn't moved back onto a screen by AppKit.
-        if !setFrameUsingName("machine") || screen == nil { center() }
-        setFrameAutosaveName("machine")
+        if machine == nil {
+            // A window without the system's frame isn't moved back onto a screen by AppKit.
+            if !setFrameUsingName("machine") || screen == nil { center() }
+            setFrameAutosaveName("machine")
+        }
         refresh()
     }
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    /// The machines in this window. Each is in one window only.
+    var sessions: [MachineSession] { machine == nil ? model.tabs : model.expanded.filter { $0.id == machine && !isClosed } }
+    /// The one it shows.
+    var session: MachineSession? { machine == nil ? model.selected : sessions.first }
+
+    /// Where a machine's window that comes out of this one goes: a step down from it, and as
+    /// wide as the user made it.
+    var frameForMachine: NSRect {
+        var frame = windowedFrame ?? frame
+        frame.size.width = max(frame.width, chosenWidth)
+        return frame.offsetBy(dx: 24, dy: -24)
+    }
+
+    @objc private func putBack() {
+        guard let machine else { return }
+        model.putBack(machine)
+        show(machine)
+    }
 
     /// Opens the switcher's menu, as a click would.
     func openSwitcher() {
@@ -74,11 +108,11 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
     /// Brings the window in line with the machines, now and whenever one of them changes.
     private func refresh() {
+        guard !isClosed else { return }
         withObservationTracking {
-            title = model.selected?.machine.name ?? "voxl"
-            fillSwitcher()
+            title = session?.machine.name ?? "voxl"
+            if let machineLabel { machineLabel.show(title) } else { fillSwitcher() }
             showVideo()
-            titleBar?.showExpand(isLive: model.selected?.isLive == true, isFullScreen: model.isFullScreen)
             fit()
         } onChange: { [weak self] in
             Task { @MainActor in self?.refresh() }
@@ -87,7 +121,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
     /// Only the tab on screen gets video: not in a covered or minimised window either.
     private func showVideo() {
-        for tab in model.tabs { tab.setVisible(tab === model.selected && occlusionState.contains(.visible)) }
+        for tab in sessions { tab.setVisible(tab === session && occlusionState.contains(.visible)) }
     }
 
     // MARK: Size
@@ -95,7 +129,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     /// The window size, up to `limit`, that leaves only the thin margin around the desktop.
     /// Goes by the width, unless the desktop would be too tall for the limit.
     private func size(width: CGFloat, limit: NSSize) -> NSSize {
-        guard let desktop = model.selected?.desktop, desktop.width > 0, desktop.height > 0 else { return frame.size }
+        guard let desktop = session?.desktop, desktop.width > 0, desktop.height > 0 else { return frame.size }
         let aspect = desktop.width / desktop.height
         let sides = 2 * MachineView.margin, rest = TitleBar.height + MachineView.margin
         let width = max(min(width, limit.width), contentMinSize.width)
@@ -106,10 +140,12 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     }
 
     /// Gives the window the shape of its desktop, so there are no bars beside it. Only when
-    /// the desktop changed: otherwise the size is the user's, or a tile's.
-    private func fit() {
-        guard let session = model.selected, session.isLive, session.desktop.width > 0,
-              !styleMask.contains(.fullScreen), let screen = screen?.visibleFrame
+    /// the desktop changed: otherwise the size is the user's, or a tile's. Not while a full
+    /// screen space is in front of the window: there's no Dock then to leave room for.
+    func fit() {
+        guard let session, session.isLive, session.desktop.width > 0,
+              windowedFrame == nil, isVisible,
+              isOnActiveSpace || !NSApp.currentSystemPresentationOptions.contains(.fullScreen), let screen = screen?.visibleFrame
         else { return }
         let old = frame
         if let fitted, fitted.desktop == session.desktop { return }
@@ -125,7 +161,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
     /// Resizing keeps the desktop's shape. Dragging the top or bottom edge goes by the height.
     func windowWillResize(_ sender: NSWindow, to size: NSSize) -> NSSize {
-        guard inLiveResize, model.selected?.isLive == true, let screen = screen?.visibleFrame.size else { return size }
+        guard inLiveResize, session?.isLive == true, let screen = screen?.visibleFrame.size else { return size }
         let byHeight = size.width == frame.width
         return self.size(
             width: byHeight ? screen.width : size.width,
@@ -134,7 +170,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
     /// The green button's zoom: as large as the screen allows, in the desktop's shape.
     func windowWillUseStandardFrame(_ sender: NSWindow, defaultFrame: NSRect) -> NSRect {
-        guard model.selected?.isLive == true else { return defaultFrame }
+        guard session?.isLive == true else { return defaultFrame }
         let size = size(width: defaultFrame.width, limit: defaultFrame.size)
         return NSRect(
             x: defaultFrame.midX - size.width / 2, y: defaultFrame.maxY - size.height, width: size.width, height: size.height)
@@ -149,9 +185,16 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         _ window: NSWindow, willUseFullScreenPresentationOptions options: NSApplication.PresentationOptions
     ) -> NSApplication.PresentationOptions { ChromeView.presentation(showsBar: false) }
     func windowWillEnterFullScreen(_ notification: Notification) { windowedFrame = frame }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { windowedFrame = nil }
+    func windowWillClose(_ notification: Notification) {
+        guard let machine, !isClosed else { return }
+        isClosed = true
+        model.putBack(machine)
+    }
     func windowDidExitFullScreen(_ notification: Notification) {
         // AppKit goes back to the size before fit(), if the user never resized since.
         if let windowedFrame { setFrame(windowedFrame, display: true) }
+        windowedFrame = nil
         fit()
     }
 
@@ -163,7 +206,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         let sheet = NSHostingController(rootView: AnyView(EmptyView()))
         sheet.rootView = AnyView(MachineEditor(model: model, existing: machine) { [weak self, weak sheet] saved in
             if let sheet { host.dismiss(sheet) }
-            if let saved { self?.model.select(saved) }
+            if let saved { self?.show(saved) }
         })
         host.presentAsSheet(sheet)
     }
@@ -196,7 +239,8 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         let menu = NSMenu()
         // A pull-down shows its first item as the button.
         let selected = model.selected
-        let current = NSMenuItem(title: selected?.machine.name ?? "No Machine", action: nil, keyEquivalent: "")
+        let none = model.expanded.isEmpty ? "No Machine" : "Choose Machine"
+        let current = NSMenuItem(title: selected?.machine.name ?? none, action: nil, keyEquivalent: "")
         current.image = selected?.state.dot
         menu.addItem(current)
         for machine in model.machines {
@@ -218,7 +262,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     }
 
     @objc private func choose(_ item: NSMenuItem) {
-        if let id = item.representedObject as? UUID { model.select(id) }
+        if let id = item.representedObject as? UUID { show(id) }
     }
 
     @objc private func addMachine() { edit(nil) }

@@ -17,6 +17,9 @@ final class StreamView: NSView {
             window?.invalidateCursorRects(for: self)
         }
     }
+    /// Whether this window has the keyboard. While another app does there's no such window, and
+    /// scrolling works as it does everywhere.
+    private var isInUse: Bool { acceptsInput && (NSApp.keyWindow == nil || window?.isKeyWindow == true) }
     /// How far the title bar reaches down over the window. The pointer is the bar's there.
     var covered: CGFloat = 0 {
         didSet { if covered != oldValue { window?.invalidateCursorRects(for: self) } }
@@ -150,7 +153,8 @@ final class StreamView: NSView {
     }
 
     private func button(_ e: NSEvent, down: Bool) {
-        guard acceptsInput else { return }
+        // The right button also reaches a window behind the one in use.
+        guard down ? isInUse : acceptsInput else { return }
         move(e)
         // Mac numbers: left, right, middle, back, forward. X's: 1, 3, 2, 8, 9.
         let numbers = [1, 3, 2, 8, 9]
@@ -175,7 +179,7 @@ final class StreamView: NSView {
     override func otherMouseUp(with e: NSEvent) { button(e, down: false) }
 
     override func scrollWheel(with e: NSEvent) {
-        guard acceptsInput, let fit else { return }
+        guard isInUse, let fit else { return }
         move(e)
         // AppKit's positive delta moves the content down, voxl's scrolls down. A wheel
         // without precise deltas counts lines.
@@ -188,6 +192,7 @@ final class StreamView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        releaseKeys()
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         if let keyUps { NSEvent.removeMonitor(keyUps) }
         keyUps = nil
@@ -219,7 +224,7 @@ final class StreamView: NSView {
     /// Shortcuts that switch machines or run the app stay here; every other one goes to the
     /// machine, before the menus see it.
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
-        guard acceptsInput, e.type == .keyDown, window?.firstResponder === self, !Self.belongsToApp(e) else { return false }
+        guard isInUse, e.type == .keyDown, window?.firstResponder === self, !Self.belongsToApp(e) else { return false }
         keyDown(with: e)
         return true
     }
