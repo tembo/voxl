@@ -76,9 +76,14 @@ the key: don't log or show it. The same goes for the nonces and the code.
 | `500`  | `internal`        | voxl couldn't make or store the key; its terminal says why. This attempt is over, see below                             |
 
 After a `410`, start again from `/pair/start` with a **new** nonce when the user clicks Pair
-again. The same goes for a `500`; after one from `confirm`, pairing has closed too. The key may
-work even so, if storing it failed at the last moment, so forget it and don't offer Done. The
-terminal says that it's unconfirmed and how to remove the device.
+again. The same goes for a `500`; after one from `confirm`, pairing has closed too, and the
+terminal says which of these it was:
+
+- Storing the key failed before it could take effect: nothing was paired.
+- Storing it failed or hung at the last moment: it's unconfirmed, and the key may work even so.
+  The terminal says how to remove the device.
+
+The `500` is the same for both, and so is what to do: forget the key and don't offer Done.
 
 A `401` or `404` without this JSON means pairing isn't open: ask the user to run
 `voxl pair`.
@@ -199,14 +204,20 @@ nothing is stored, and `confirm` answers as if pairing were closed. From there o
 cancelled, although the key only works once the file is replaced. That normally takes
 milliseconds, and then the terminal says `Paired.`, even after Ctrl-C.
 
-Nobody waits forever for a disk that hangs at that point:
+Nobody waits forever for a disk that hangs. If pairing is cancelled before that point, `confirm`
+is answered within about a second, even if voxl is still busy storing. A new `voxl pair` can
+start meanwhile. If the old write still blocks the file 5 seconds after the new `confirm`, that
+one answers `500`, and nothing was paired. After that point:
 
-- After 5 seconds the terminal says that it's unconfirmed whether the device was paired, and
-  `confirm` answers `500`.
+- After about 5 seconds the terminal says that it's unconfirmed whether the device was paired, and
+  `confirm` answers `500`. If the file turns out to be replaced just as the time runs out, it
+  says `Paired.`, which is true.
 - After Ctrl-C, `voxl pair` waits up to 3 seconds for voxl to say how it ended, then says that
   it's unconfirmed.
 - voxl puts off exiting for up to 2 seconds to finish. If that isn't enough, or voxl is killed,
-  the terminal says that it's unconfirmed, and `confirm` may get no answer at all.
+  the terminal says that it's unconfirmed.
+
+If voxl exits, `confirm` may get no answer at all, whenever that happens.
 
 **Settling an unconfirmed result.** The Mac forgets the key, whatever happened, so all that's
 left is to remove the device if it was stored. Run `voxl devices` on voxl's machine, and if it's

@@ -60,6 +60,8 @@ const COLLECT_WITHIN: Duration = Duration::from_secs(30);
 /// How long putting the key's new devices file in place may take before the terminal is told
 /// that the outcome is unconfirmed. It normally takes milliseconds, and on Windows up to half
 /// a second if something else has the file open. As long as others wait for the file's lock.
+/// Approximate: it's applied when something next looks, several times a second. If the file is
+/// in place by then after all, the terminal says so, which is true.
 const COMMIT_WITHIN: Duration = Duration::from_secs(5);
 /// How long voxl puts off exiting to finish that and tell the terminal. Short, as whatever
 /// stops voxl may kill it if it takes long.
@@ -445,6 +447,9 @@ struct Slot {
     /// The request whose key was still being put in place when its window was given up. Until
     /// that returns, the devices file is locked and nothing else can be paired.
     stuck: Option<String>,
+    /// Requests whose window closed before their key was put in place, so that it never will
+    /// be, while storing it hasn't returned yet.
+    cancelled: Vec<String>,
     /// Commands that haven't gone yet, having heard how it ended or not.
     commands: usize,
 }
@@ -546,10 +551,12 @@ impl Pairing {
         })
     }
 
-    fn close(open: &mut Option<Window>, why: &str) {
-        if let Some(w) = open.take_if(|w| !w.committing()) {
+    fn close(open: &mut Slot, why: &str) {
+        if let Some(w) = open.window.take_if(|w| !w.committing()) {
             log::info!("pairing closed: {why}");
             let _ = w.events.send(Event::Closed { why: why.into() });
+            let storing = w.current.filter(|c| matches!(c.stage, Stage::Storing));
+            open.cancelled.extend(storing.map(|c| c.id));
         }
     }
 
@@ -577,7 +584,7 @@ impl Pairing {
             Self::abandon(open, "storing the device takes too long");
         }
         if let Some(why) = open.window.as_mut().and_then(|w| w.tick(now)) {
-            Self::close(&mut open.window, why);
+            Self::close(open, why);
         }
     }
 
@@ -589,7 +596,7 @@ impl Pairing {
         let result = f(open.window.as_mut().ok_or(Fail::Closed)?, now);
         if matches!(result, Err(Fail::TooMany)) {
             let why = "too many requests; something on your network may be interfering";
-            Self::close(&mut open.window, why);
+            Self::close(&mut open, why);
             return Err(Fail::Closed);
         }
         result
@@ -599,7 +606,7 @@ impl Pairing {
     /// place and for the terminal to hear how it ended.
     pub async fn shut_down(&self) {
         let end = Instant::now() + EXIT_WITHIN;
-        Self::close(&mut self.open.lock().window, "voxl is shutting down");
+        Self::close(&mut self.open.lock(), "voxl is shutting down");
         while self.open.lock().commands > 0 && Instant::now() < end {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -609,12 +616,15 @@ impl Pairing {
         );
     }
 
-    /// Whether the terminal was told that this request's outcome is unconfirmed, while its key
-    /// is still being put in place.
-    fn is_stuck(&self, id: &str) -> bool {
+    /// How this request ended for the terminal, if storing its key hasn't returned yet.
+    fn ended(&self, id: &str) -> Option<Fail> {
         let mut open = self.open.lock();
         self.tick(&mut open, Instant::now());
-        open.stuck.as_deref().is_some_and(|stuck| same(stuck, id))
+        if open.stuck.as_deref().is_some_and(|stuck| same(stuck, id)) {
+            return Some(Fail::Internal);
+        }
+        let cancelled = open.cancelled.iter().any(|c| same(c, id));
+        cancelled.then_some(Fail::Closed)
     }
 
     fn is_open(&self) -> bool {
@@ -716,8 +726,9 @@ impl Drop for Storing<'_> {
             .as_ref()
             .is_some_and(|w| w.serial == self.serial)
         {
-            Pairing::close(&mut open.window, why);
+            Pairing::close(&mut open, why);
         }
+        open.cancelled.retain(|id| id != self.id);
     }
 }
 
@@ -762,7 +773,7 @@ impl Open {
             .as_ref()
             .is_some_and(|w| w.serial == self.serial)
         {
-            Pairing::close(&mut open.window, why);
+            Pairing::close(&mut open, why);
         }
     }
 }
@@ -969,8 +980,7 @@ async fn handle(pairing: &Arc<Pairing>, path: &str, body: &[u8]) -> Result<Value
             loop {
                 match tokio::time::timeout(Duration::from_millis(250), &mut stored).await {
                     Ok(result) => break result.map_err(|_| Fail::Internal)??,
-                    Err(_) if pairing.is_stuck(&r.pairing) => return Err(Fail::Internal),
-                    Err(_) => {}
+                    Err(_) => pairing.ended(&r.pairing).map_or(Ok(()), Err)?,
                 }
             }
             Ok(json!({ "status": "paired" }))
@@ -1153,7 +1163,7 @@ pub(crate) mod tests {
                 open.window.as_mut().unwrap().until = Instant::now();
                 p.tick(&mut open, Instant::now());
             },
-            |p, _| Pairing::close(&mut p.open.lock().window, "voxl is shutting down"),
+            |p, _| Pairing::close(&mut p.open.lock(), "voxl is shutting down"),
         ];
         for end in ends {
             let store = Temp::new();
@@ -1264,7 +1274,8 @@ pub(crate) mod tests {
                 assert_eq!(device(&store, &key).is_some(), in_place);
                 // Another voxl pair is told at once, not when its device can't be stored.
                 assert!(pairing.open().is_err());
-                assert!(!pairing.is_open() && pairing.is_stuck(&id));
+                assert!(!pairing.is_open());
+                assert_eq!(pairing.ended(&id), Some(Fail::Internal));
 
                 go_on.send(()).unwrap();
                 assert_eq!(confirm.join().unwrap(), Err(Fail::Internal));
@@ -1518,6 +1529,53 @@ pub(crate) mod tests {
         assert_eq!(post(tls, "/pair/start", "", &start).await, 409);
         drop(open);
         assert_eq!(post(tls, "/pair/start", "", &start).await, 401);
+    }
+
+    /// Whatever ends pairing before the key takes effect, the client doesn't wait for the disk.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_confirm_is_answered_though_the_disk_hangs() {
+        for end in ["Ctrl-C", "time limit", "exit"] {
+            let store = Temp::new();
+            store.add("Other").unwrap();
+            let (pairing, reached, go_on) = hanging(&store, Step::Writing);
+            let to = serve(&pairing, true).await;
+            let confirm = |id: &str, key: &str| {
+                let body = json!({ "pairing": id, "key": key }).to_string();
+                tokio::spawn(async move { post(to, "/pair/confirm", "", &body).await })
+            };
+            let (open, mut events, id, key) = approved(&pairing);
+            let old = confirm(&id, &key);
+            let reached = tokio::task::spawn_blocking(move || {
+                reached.recv().unwrap();
+                reached
+            });
+            let reached = reached.await.unwrap();
+            match end {
+                "Ctrl-C" => drop(open),
+                "time limit" => {
+                    pairing.open.lock().window.as_mut().unwrap().until = Instant::now();
+                }
+                _ => tokio::join!(pairing.shut_down(), async { drop(open) }).0,
+            }
+            // The old request isn't mistaken for the next one, which is open already.
+            let (_open, mut later, id, new) = approved(&pairing);
+            assert!(matches!(next(&mut events), Some(Event::Closed { .. })));
+            let status = tokio::time::timeout(secs(2), old).await;
+            assert_eq!(status.expect("still waiting").unwrap(), 401, "{end}");
+
+            // The next one's key waits for the old write to let go of the file.
+            let paired = confirm(&id, &new);
+            go_on.send(()).unwrap();
+            tokio::task::spawn_blocking(move || reached.recv().unwrap())
+                .await
+                .unwrap();
+            assert!(device(&store, &key).is_none(), "{end}");
+            go_on.send(()).unwrap();
+            assert_eq!(paired.await.unwrap(), 200, "{end}");
+            assert!(matches!(next(&mut later), Some(Event::Paired { .. })));
+            assert!(device(&store, &key).is_none() && device(&store, &new).is_some());
+            assert!(pairing.open.lock().cancelled.is_empty());
+        }
     }
 
     #[tokio::test]
