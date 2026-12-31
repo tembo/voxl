@@ -77,7 +77,7 @@ import VoxlKit
         icon.menuNeedsUpdate(icon.menu)
         icon.menuNeedsUpdate(icon.menu)
         #expect(icon.menu.items.map { $0.isSeparatorItem ? "-" : $0.title } == [
-            "open", "other", "up", "down", "-", "Add Machine…", "-", "Open voxl", "Quit voxl",
+            "open", "other", "up", "down", "-", "Add Machine…", "Open voxl", "Quit voxl",
         ])
         #expect(icon.menu.items.prefix(4).map { $0.representedObject as? UUID } == machines.map(\.id))
     }

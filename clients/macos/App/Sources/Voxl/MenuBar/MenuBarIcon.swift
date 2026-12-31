@@ -78,7 +78,6 @@ final class MenuBarIcon: NSObject, NSMenuDelegate, NSMenuItemValidation {
         }
         if !model.machines.isEmpty { menu.addItem(.separator()) }
         menu.addItem(makeItem("Add Machine…", #selector(addMachine)))
-        menu.addItem(.separator())
         menu.addItem(makeItem("Open voxl", #selector(openApp)))
         let quit = NSMenuItem(title: "Quit voxl", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp

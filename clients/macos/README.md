@@ -48,6 +48,11 @@ to a certificate of yours to avoid that.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
   when they're shown. So does a machine whose window is covered, minimised or in another
   space. Closing a tab disconnects; the machine stays in the switcher.
+- The menu bar icon (`MenuBarIcon`, **View → Show in Menu Bar**) keeps voxl running after the
+  last window closes. The tabs stay connected, without video. A machine that isn't open is
+  asked for `/healthz` while the icon's menu is open, and at no other time: without a
+  password, and never over a WebSocket, which would turn a Mac's display on. Without the icon,
+  closing the last window quits.
 - Each hello and each `v,1` starts a new `VideoStream`. The mouse and keyboard work once a
   picture of the current one is on screen. If the hello or that picture takes over 10
   seconds, the app reconnects. A hidden tab only waits for the hello.

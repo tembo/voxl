@@ -102,7 +102,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// Brings voxl forward from wherever it is, with a machine or with the main window as it is.
     private func open(_ id: UUID?) {
         NSApp.unhide(nil)
-        NSApp.activate()
+        // Plain activate() does nothing for a choice made in the icon's menu with the keyboard.
+        NSApp.activate(ignoringOtherApps: true)
         if let id { show(id) } else { window.makeKeyAndOrderFront(nil) }
         // A window that was closed missed changes to the displays and to its desktop's size.
         settleWindows()
