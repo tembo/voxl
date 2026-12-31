@@ -35,21 +35,28 @@ import VoxlProtocol
     private var sentImages: [Data] = []
 
     init() {
+        _ = NSApplication.shared
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
             styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         window.contentView = view
         window.makeFirstResponder(view)
         view.pasteboard = pasteboard
-        view.clipboardClock = { [unowned self] in now }
-        view.clipboardWindowState = { [unowned self] in keyState }
-        view.send = { [unowned self] in sent.append($0) }
-        view.sendClipboardImage = { [unowned self] in sentImages.append($0) }
+        view.clipboardClock = { [weak self] in self?.now ?? .now }
+        view.clipboardWindowState = { [weak self] in self?.keyState ?? (false, true) }
+        view.send = { [weak self] in self?.sent.append($0) }
+        view.sendClipboardImage = { [weak self] in self?.sentImages.append($0) }
         view.show(Self.hello)
         view.acceptsInput = true
     }
 
     private func finish() {
+        view.clipboardWindowState = nil
+        view.clipboardClock = { .now }
+        view.send = nil
+        view.sendClipboardImage = nil
+        window.contentView = nil
         window.orderOut(nil)
         pasteboard.releaseGlobally()
     }
