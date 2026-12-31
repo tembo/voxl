@@ -202,6 +202,20 @@ import VoxlProtocol
         try await until { !self.servers[0].hasVideo && !self.servers[1].hasVideo }
     }
 
+    @Test func closingTheWindowEndsItAndItsPreviews() async throws {
+        defer { finish() }
+        _ = open()
+        try await until { self.servers[0].hasVideo && self.servers[1].hasVideo }
+        window.close()
+        // What the system tells a closed window.
+        window.isCovered = true
+        #expect(!window.overview.isOpen && window.chromeView?.overlay == nil)
+        try await until { !self.servers[0].hasVideo && !self.servers[1].hasVideo }
+        let sent = servers.map(\.texts)
+        try await Task.sleep(for: PreviewPacer.rest + .milliseconds(300))
+        #expect(servers.map(\.texts) == sent && servers.map(\.connections) == [1, 1, 0])
+    }
+
     @Test func aRemovedOrClosedMachineChangesTheTilesAndNotTheSelection() async throws {
         defer { finish() }
         let grid = open()

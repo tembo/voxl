@@ -41,6 +41,20 @@ public enum ServerProbe {
         }
     }
 
+    /// What keeps voxl from answering on a machine, or nil if it does answer. Asks for the public
+    /// health check only, without a password, and never opens a socket: that would turn a Mac's
+    /// display on (server.rs `handle_socket`).
+    public static func problem(with machine: Machine) async -> ConnectionState? {
+        let r = await get(machine.url.appending(path: "healthz"), pinned: machine.certificate, timeout: 5)
+        if let unknown = r.certificate { return .unknownCertificate(unknown) }
+        switch r.status {
+        case 200 where r.body.trimmingCharacters(in: .whitespacesAndNewlines) == "ok": return nil
+        case 403: return .refused(r.body)
+        case .some: return .notRunning
+        case nil: return r.connectionRefused ? .notRunning : .unreachable
+        }
+    }
+
     /// Why a socket that failed to open did: Network.framework doesn't report the HTTP
     /// status of a refused handshake, so ask for a page that needs the password too.
     static func diagnose(_ url: URL, password: String, certificate: String?) async -> Diagnosis {

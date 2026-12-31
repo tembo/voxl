@@ -20,6 +20,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private lazy var window = MainWindow(model: model) { [unowned self] in show($0) }
     /// The windows of the machines that have one of their own.
     private var machineWindows: [UUID: MainWindow] = [:]
+    private(set) lazy var menuBar = MenuBarIcon(
+        model: model, open: { [unowned self] in open($0) }, add: { [unowned self] in open(nil); window.edit(nil) })
     /// The one in front, also while it has a sheet.
     private var front: MainWindow {
         let key = NSApp.keyWindow
@@ -36,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
         updateWindows()
+        menuBar.update()
         NotificationCenter.default.addObserver(
             self, selector: #selector(settleWindows), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -43,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if !window.isVisible { window.makeKeyAndOrderFront(nil) }
+        if !window.isVisible { open(nil) }
         return true
     }
 
@@ -97,7 +100,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         window.makeKeyAndOrderFront(nil)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// Brings voxl forward from wherever it is, with a machine or with the main window as it is.
+    private func open(_ id: UUID?) {
+        NSApp.unhide(nil)
+        // Plain activate() does nothing for a choice made in the icon's menu with the keyboard.
+        NSApp.activate(ignoringOtherApps: true)
+        if let id { show(id) } else { window.makeKeyAndOrderFront(nil) }
+        // A window that was closed missed changes to the displays and to its desktop's size.
+        settleWindows()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !menuBar.isOn }
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     // MARK: Menus
@@ -150,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             .separator(),
             item("Sharpen Upscaled Video", #selector(toggleSharpening), "u", [.command, .control]),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
+            menuBar.makeToggle(),
         ])
         menu("Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
@@ -162,7 +176,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return main
     }
 
+    /// Every window is closed, and the menu bar icon keeps voxl running.
+    private var isWindowless: Bool { front === window && !window.isVisible && !window.isMiniaturized }
+
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        // What's left opens the window. The rest would change tabs nobody sees.
+        if isWindowless, ![
+            #selector(addMachine), #selector(showSwitcher), #selector(showAllMachines), #selector(selectTab(_:)),
+        ].contains(item.action) {
+            return false
+        }
         // These are for the machine on screen, and in the overview that's all of them.
         if window.overview.isOpen, front === window, let action = item.action, [
             #selector(editMachine), #selector(reconnect), #selector(removeMachine), #selector(toggleSharpening), #selector(closeTab),
@@ -189,13 +212,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
-    @objc private func addMachine() { front.edit(nil) }
+    @objc private func addMachine() {
+        if isWindowless { open(nil) }
+        front.edit(nil)
+    }
     @objc private func editMachine() { (front.session?.machine).map { front.edit($0) } }
     @objc private func removeMachine() { (front.session?.machine).map(front.confirmRemoval) }
-    @objc private func showSwitcher() { window.openSwitcher() }
+    @objc private func showSwitcher() {
+        if isWindowless { open(nil) }
+        window.openSwitcher()
+    }
     @objc private func toggleSharpening() { front.session?.toggleSharpening() }
     @objc private func reconnect() { front.session?.retry() }
-    @objc private func showAllMachines() { window.overview.toggle(from: front) }
+    @objc private func showAllMachines() {
+        if isWindowless { open(nil) }
+        window.overview.toggle(from: front)
+    }
     @objc private func showNextTab() { selectTab(offset: 1) }
     @objc private func showPreviousTab() { selectTab(offset: -1) }
     private func selectTab(offset: Int) {
