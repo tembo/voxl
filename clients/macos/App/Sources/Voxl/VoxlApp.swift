@@ -143,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
         ])
         menu("View", [
+            item("Sharpen Upscaled Video", #selector(toggleSharpening), "u", [.command, .control]),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
         ])
         menu("Window", [
@@ -159,6 +160,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(editMachine), #selector(reconnect), #selector(removeMachine): return front.session != nil
+        case #selector(toggleSharpening):
+            item.state = front.session?.sharpenVideo == true ? .on : .off
+            return front.session?.isLive == true
         case #selector(closeTab):
             item.title = front.machine == nil ? "Close Tab" : "Close Window"
             return true
@@ -179,6 +183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc private func editMachine() { (front.session?.machine).map { front.edit($0) } }
     @objc private func removeMachine() { (front.session?.machine).map(front.confirmRemoval) }
     @objc private func showSwitcher() { window.openSwitcher() }
+    @objc private func toggleSharpening() { front.session?.toggleSharpening() }
     @objc private func reconnect() { front.session?.retry() }
     @objc private func showNextTab() { model.selectTab(offset: 1) }
     @objc private func showPreviousTab() { model.selectTab(offset: -1) }
