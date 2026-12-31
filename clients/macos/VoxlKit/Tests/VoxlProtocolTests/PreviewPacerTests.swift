@@ -21,9 +21,11 @@ import Testing
         #expect(frames(at: [0, 151, 168, 185] + (3...40).map { $0 * 500 }) == nil, "a blinking cursor")
     }
 
-    @Test func aMovingOneRestsAfterItsSecondPicture() {
-        #expect(frames(at: [0, 16, 33]) == 1)
-        #expect(frames(at: [0, 16, 33], parts: 3) == 1)
+    @Test func aMovingOneRestsOnceItsPictureIsWhole() {
+        let video = (0..<60).map { $0 * 16 }
+        #expect(frames(at: video) == 13)
+        #expect(frames(at: video, parts: 3) == 13)
+        #expect(frames(at: (0..<60).map { $0 * 100 }) == 4)
     }
 
     @Test func aStillOneThatStartsToMoveRests() {

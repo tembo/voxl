@@ -1,14 +1,16 @@
 /// Decides when the video of a machine in the overview takes a rest. A still desktop sends
 /// nothing, so its video can stay on and shows the next change at once. One that moves would
-/// cost as much as on the whole screen, so its video goes off after a couple of pictures and
-/// on again after `rest`, with one keyframe.
+/// cost as much as on the whole screen, so its video goes off after a moment and on again after
+/// `rest`, with one keyframe.
 public struct PreviewPacer: Sendable {
     public typealias Instant = ContinuousClock.Instant
-    public static let rest: Duration = .seconds(1)
-    /// The server sharpens a still picture with three more (`--paintover-burst`), from 150 ms
-    /// after it. A second one before that is movement.
-    static let motion: Duration = .milliseconds(100)
+    public static let rest: Duration = .seconds(2)
+    /// More than the four of a still desktop: the first, and three that sharpen it from 150 ms
+    /// on (the server's `--paintover-burst`).
     static let perSecond = 5
+    /// The server squeezes the first picture of a stream, and may leave out its lower part.
+    /// The rest of it comes within this time, also while something moves.
+    static let settling: Duration = .milliseconds(200)
 
     private var first: Instant?
     private var recent: [Instant] = []
@@ -28,6 +30,6 @@ public struct PreviewPacer: Sendable {
             first = now
             return false
         }
-        return first.duration(to: now) < Self.motion || recent.count >= Self.perSecond
+        return recent.count >= Self.perSecond && first.duration(to: now) >= Self.settling
     }
 }

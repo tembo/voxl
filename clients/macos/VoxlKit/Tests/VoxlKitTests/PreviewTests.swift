@@ -81,6 +81,14 @@ import VoxlProtocol
         return connection
     }
 
+    /// A quarter of a second of something moving.
+    private func move(_ server: Server) async throws {
+        for i in 1...10 {
+            server.sendFrame(UInt8(i))
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
     private func wait(_ what: Comment, for condition: () -> Bool) async throws {
         for _ in 0..<500 {
             if condition() { return }
@@ -108,18 +116,16 @@ import VoxlProtocol
         let connection = await connect(try await server.machine())
         await connection.setPreview(true)
         try await wait("no video") { server.video.last == true }
-        server.sendFrame(1)
-        server.sendFrame(2)
+        try await move(server)
         try await wait("no rest") { server.video.last == false }
         let count = server.video.count
         try await wait("no second picture") { server.video.count == count + 1 && server.video.last == true }
-        server.sendFrame(3)
-        server.sendFrame(4)
+        try await move(server)
         try await wait("no second rest") { server.video.last == false }
         // Closed during a rest: that doesn't end with video.
         await connection.setPreview(false)
         let closed = server.video
-        try await Task.sleep(for: .milliseconds(1500))
+        try await Task.sleep(for: PreviewPacer.rest + .milliseconds(500))
         #expect(server.video == closed)
         await connection.stop()
     }
@@ -142,8 +148,7 @@ import VoxlProtocol
         await connection.setVideo(true)
         try await wait("no video") { server.video.last == true }
         let before = server.video
-        for i in 1...20 { server.sendFrame(UInt8(i)) }
-        try await Task.sleep(for: .milliseconds(1300))
+        for _ in 1...3 { try await move(server) }
         await connection.setPreview(false)
         try await Task.sleep(for: .milliseconds(200))
         #expect(server.video == before)

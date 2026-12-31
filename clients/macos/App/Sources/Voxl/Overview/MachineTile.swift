@@ -59,6 +59,7 @@ final class MachineTile: NSView {
         for label in [name, status] {
             label.alignment = .center
             label.lineBreakMode = .byTruncatingTail
+            label.allowsExpansionToolTips = true
         }
         [name, status, dot].forEach(addSubview)
         setAccessibilityElement(true)
@@ -82,7 +83,6 @@ final class MachineTile: NSView {
         name.stringValue = machine.name
         status.stringValue = state == .connected && hasOwnWindow ? "In Its Own Window" : state.label
         dot.image = state.dot
-        toolTip = machine.name
         setAccessibilityLabel("\(machine.name), \(status.stringValue)")
         CATransaction.begin()
         CATransaction.setDisableActions(true)
