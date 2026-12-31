@@ -112,7 +112,8 @@ final class MachineTile: NSView {
         CATransaction.commit()
         updateDrawable()
         let y = picture.maxY + 9, size = dot.image?.size ?? .zero, gap: CGFloat = 5
-        let width = min(name.intrinsicContentSize.width.rounded(.up), max(bounds.width - size.width - gap, 0))
+        // A label needs a little more than its text.
+        let width = min(name.intrinsicContentSize.width.rounded(.up) + 4, max(bounds.width - size.width - gap, 0))
         let x = ((bounds.width - width - size.width - gap) / 2).rounded()
         dot.frame = NSRect(x: x, y: y + ((16 - size.height) / 2).rounded(), width: size.width, height: size.height)
         name.frame = NSRect(x: x + size.width + gap, y: y, width: width, height: 16)

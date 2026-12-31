@@ -36,6 +36,7 @@ final class OverviewGrid: NSView {
         layer?.backgroundColor = .black
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
         scroll.automaticallyAdjustsContentInsets = false
         scroll.documentView = content
