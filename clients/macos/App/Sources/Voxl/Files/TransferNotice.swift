@@ -5,6 +5,8 @@ import VoxlKit
 struct TransferNotice: View {
     let transfers: Transfers
     let directions: Set<Transfers.Direction>
+    /// Leaves more of a small window to the name.
+    var isCompact = false
 
     var body: some View {
         if let job = transfers.current(directions) {
@@ -13,7 +15,7 @@ struct TransferNotice: View {
                 switch job.phase {
                 case .waiting, .running:
                     Text(title(job)).lineLimit(1).truncationMode(.middle)
-                    TransferProgress(job: job)
+                    TransferProgress(job: job, isCompact: isCompact)
                 case .done(let message, let file):
                     Text(message).lineLimit(3).fixedSize(horizontal: false, vertical: true)
                     if let file {
@@ -50,14 +52,15 @@ struct TransferNotice: View {
 /// Looks at the numbers a few times a second, however fast they change.
 private struct TransferProgress: View {
     let job: Transfers.Job
+    let isCompact: Bool
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.25)) { _ in
             let done = job.meter.done.formatted(.byteCount(style: .file))
             HStack(spacing: 10) {
                 if job.phase == .running, let fraction = job.meter.fraction, let total = job.meter.total {
-                    ProgressView(value: fraction).frame(width: 110)
-                    Text("\(Int(fraction * 100))% of \(total.formatted(.byteCount(style: .file)))")
+                    ProgressView(value: fraction).frame(width: isCompact ? 60 : 110)
+                    Text("\(Int(fraction * 100))%" + (isCompact ? "" : " of \(total.formatted(.byteCount(style: .file)))"))
                 } else {
                     ProgressView().controlSize(.small)
                     if job.phase == .running { Text(done) }

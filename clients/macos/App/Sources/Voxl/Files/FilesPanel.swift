@@ -187,7 +187,7 @@ final class FilesPanel: NSPanel, NSWindowDelegate, NSTableViewDataSource, NSTabl
         if session !== new {
             session = new
             fill([], isCutShort: false)
-            notice.rootView = AnyView(new.map { TransferNotice(transfers: $0.transfers, directions: [.download]) })
+            notice.rootView = AnyView(new.map { TransferNotice(transfers: $0.transfers, directions: [.download], isCompact: true) })
         }
         title = new.map { "Files on \($0.machine.name)" } ?? "Files"
         updateControls()
