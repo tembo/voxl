@@ -18,6 +18,16 @@ final class ChromeView: NSView {
     private let fullScreen: FullScreen
     private let titleBar: TitleBar
     private let content: NSView
+    /// The overview, over the content.
+    var overlay: NSView? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            if let overlay { addSubview(overlay, positioned: .below, relativeTo: titleBar) }
+            needsLayout = true
+        }
+    }
+    /// While the overlay covers all of it. A hidden view gets no input and isn't there for VoiceOver.
+    var hidesContent = false { didSet { content.isHidden = hidesContent } }
     private var reveal = BarReveal()
     private var mouse: Any?
     /// Runs while the bar shows or is about to: over the menu bar there are no mouse events.
@@ -57,6 +67,7 @@ final class ChromeView: NSView {
         // While it's hidden it's above the window: a sheet dims all but the lights, even hidden ones.
         titleBar.frame = NSRect(x: 0, y: bounds.height - (titleBar.isHidden ? 0 : bar), width: bounds.width, height: bar)
         content.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height - (isFullScreen ? 0 : bar))
+        overlay?.frame = content.frame
         // The shadow follows the shape, once that's been drawn.
         DispatchQueue.main.async { [weak self] in self?.window?.invalidateShadow() }
     }

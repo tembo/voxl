@@ -25,8 +25,9 @@ struct MachineView: View {
             ForEach(window.sessions) { session in
                 let isShown = session === selected && session.isLive
                 StreamHost(
-                    view: session.view, hasKeyboard: session === selected && session.state == .connected,
-                    takesInput: session === selected && session.takesInput, covered: window.fullScreen.covered)
+                    view: session.view,
+                    hasKeyboard: session === selected && session.state == .connected && !model.isShowingAll,
+                    takesInput: session === selected && session.takesInput && !model.isShowingAll, covered: window.fullScreen.covered)
                     .clipShape(shape)
                     .overlay { shape.strokeBorder(hairline, lineWidth: 1).allowsHitTesting(false) }
                     .overlay(alignment: .top) {

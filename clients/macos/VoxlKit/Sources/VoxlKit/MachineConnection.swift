@@ -74,6 +74,10 @@ public actor MachineConnection {
     private var attempt = 0
     private var retry: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
+    private var wantsPreview = false
+    /// Set while video is on for the overview alone.
+    private var preview: PreviewPacer?
+    private var rest: Task<Void, Never>?
 
     /// `onStream` is called before any frame of that stream, `onStreamEnd` when its video stops
     /// or the connection is gone. `onFrame` is called on the decoder's queue with the stripes
@@ -128,11 +132,47 @@ public actor MachineConnection {
     public func setVideo(_ on: Bool) {
         guard wantsVideo != on else { return }
         wantsVideo = on
+        endPreview()
         if hello != nil {
             if on { startStream() } else { endStream() }
         }
         send(.video(on))
+        startPreview()
         if on, state == .unreachable || state == .notRunning || state == .reconnecting { retryNow() }
+    }
+
+    /// A machine in the overview gets a picture now and then, unless it's on screen anyway.
+    /// No picture is not a lost connection here: connecting again would turn on the display of
+    /// a Mac that sleeps. For the same reason a lost one isn't tried again any sooner.
+    public func setPreview(_ on: Bool) {
+        guard wantsPreview != on else { return }
+        wantsPreview = on
+        if on { return startPreview() }
+        if preview != nil { send(.video(false)) }
+        endPreview()
+    }
+
+    private func startPreview() {
+        guard wantsPreview, !wantsVideo, hello != nil, preview == nil else { return }
+        preview = PreviewPacer()
+        startStream()
+        send(.video(true))
+    }
+
+    /// The stream isn't ended: its last picture may still be on its way to the display.
+    private func endPreview() {
+        rest?.cancel()
+        preview = nil
+    }
+
+    private func restPreview() {
+        endPreview()
+        send(.video(false))
+        rest = Task { [weak self] in
+            try? await Task.sleep(for: PreviewPacer.rest)
+            guard !Task.isCancelled else { return }
+            await self?.startPreview()
+        }
     }
 
     /// A picture of this stream is on screen.
@@ -260,12 +300,15 @@ public actor MachineConnection {
         case .hello(let hello):
             self.hello = hello
             publish.yield(.hello(hello))
+            endPreview()
             startStream()
             set(.connected)
+            startPreview()
         case .ping(let stamp):
             send(.pong(stamp))
         case .video(let packet):
-            if wantsVideo { decoder.decode(packet) }
+            if wantsVideo || preview != nil { decoder.decode(packet) }
+            if preview?.received(frame: packet.frame, parts: packet.parts) == true { restPreview() }
         case .cursor(let image):
             publish.yield(.cursor(image))
         case .close:
@@ -301,6 +344,7 @@ public actor MachineConnection {
     // MARK: Losing it
 
     private func drop() {
+        endPreview()
         endStream()
         hello = nil
         open.withLock { $0 = nil }

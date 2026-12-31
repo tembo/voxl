@@ -16,7 +16,7 @@ enum VoxlApp {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
-    private let model = AppModel()
+    private let model: AppModel
     private lazy var window = MainWindow(model: model) { [unowned self] in show($0) }
     /// The windows of the machines that have one of their own.
     private var machineWindows: [UUID: MainWindow] = [:]
@@ -25,6 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let key = NSApp.keyWindow
         return (key?.sheetParent ?? key) as? MainWindow ?? NSApp.mainWindow as? MainWindow ?? window
     }
+
+    init(model: AppModel = AppModel()) { self.model = model }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -89,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// Brings a machine to the front: its own window, or its tab in the main one.
     private func show(_ id: UUID) {
+        defer { window.overview.leave() }
         if let own = machineWindows[id], model.library.expanded.contains(id) { return own.makeKeyAndOrderFront(nil) }
         model.select(id)
         window.makeKeyAndOrderFront(nil)
@@ -143,6 +146,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
         ])
         menu("View", [
+            item("Show All Machines", #selector(showAllMachines), "\\", [.command, .shift]),
+            .separator(),
             item("Sharpen Upscaled Video", #selector(toggleSharpening), "u", [.command, .control]),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
         ])
@@ -158,7 +163,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        // These are for the machine on screen, and in the overview that's all of them.
+        if window.overview.isOpen, front === window, let action = item.action, [
+            #selector(editMachine), #selector(reconnect), #selector(removeMachine), #selector(toggleSharpening), #selector(closeTab),
+        ].contains(action) { return false }
         switch item.action {
+        case #selector(showAllMachines): return !model.machines.isEmpty
         case #selector(editMachine), #selector(reconnect), #selector(removeMachine): return front.session != nil
         case #selector(toggleSharpening):
             item.state = front.session?.sharpenVideo == true ? .on : .off
@@ -185,8 +195,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc private func showSwitcher() { window.openSwitcher() }
     @objc private func toggleSharpening() { front.session?.toggleSharpening() }
     @objc private func reconnect() { front.session?.retry() }
-    @objc private func showNextTab() { model.selectTab(offset: 1) }
-    @objc private func showPreviousTab() { model.selectTab(offset: -1) }
+    @objc private func showAllMachines() { window.overview.toggle(from: front) }
+    @objc private func showNextTab() { selectTab(offset: 1) }
+    @objc private func showPreviousTab() { selectTab(offset: -1) }
+    private func selectTab(offset: Int) {
+        model.selectTab(offset: offset)
+        window.overview.leave()
+    }
     @objc private func selectTab(_ sender: NSMenuItem) {
         if model.tabs.indices.contains(sender.tag - 1) { show(model.tabs[sender.tag - 1].id) }
     }

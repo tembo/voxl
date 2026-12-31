@@ -124,7 +124,10 @@ final class TabStrip: NSView {
 
     // MARK: What the tabs do
 
-    fileprivate func select(_ tab: TabButton) { model.select(tab.id) }
+    fileprivate func select(_ tab: TabButton) {
+        model.select(tab.id)
+        mainWindow.overview.leave()
+    }
     fileprivate func expand(_ tab: TabButton) { model.expand(tab.id) }
     fileprivate func close(_ tab: TabButton) { mainWindow.closeTab(tab.id) }
     fileprivate func closeOthers(_ tab: TabButton) {
@@ -136,10 +139,11 @@ final class TabStrip: NSView {
     fileprivate func press(_ tab: TabButton, _ event: NSEvent) {
         // A lone tab has nowhere to move. Let the title bar handle dragging and double-clicks.
         guard hasOthers else {
+            mainWindow.overview.leave()
             superview?.mouseDown(with: event)
             return
         }
-        model.select(tab.id)
+        select(tab)
         drag = (tab, tab.frame.minX, event.locationInWindow.x, false)
     }
 
