@@ -10,6 +10,8 @@ final class AppModel {
     private(set) var sessions: [UUID: MachineSession] = [:]
     /// The overview is open: no machine in any window gets the mouse or keyboard.
     var isShowingAll = false
+    /// The Files panel is open.
+    var isShowingFiles = false
 
     @ObservationIgnored private let store: MachineStore
     @ObservationIgnored let secrets: any SecretStore
@@ -170,6 +172,10 @@ final class MachineSession: Identifiable {
     /// The desktop's size in pixels, once known.
     private(set) var desktop = CGSize(width: 16, height: 10)
 
+    /// What the machine does with files, once it's connected; nil if nothing.
+    private(set) var fileAccess: FileAccess?
+    let transfers = Transfers()
+
     @ObservationIgnored let view = StreamView()
     @ObservationIgnored var onPlatform: ((String) -> Void)?
     /// Reads the password again and connects.
@@ -221,6 +227,7 @@ final class MachineSession: Identifiable {
             machine: machine, password: password, onStream: view.renderer.begin,
             onStreamEnd: view.renderer.end, onFrame: view.renderer.show)
         self.connection = connection
+        transfers.connect(FileClient(access: MachineAccess(machine: machine, password: password)))
         view.send = { [weak connection] in connection?.send($0) }
         view.sendClipboardImage = { [weak connection] in connection?.sendClipboardImage($0) }
         events = Task { [weak self] in
@@ -235,6 +242,8 @@ final class MachineSession: Identifiable {
     }
 
     func stop() {
+        transfers.stop()
+        fileAccess = nil
         view.releaseKeys()
         view.send = nil
         view.sendClipboardImage = nil
@@ -274,6 +283,8 @@ final class MachineSession: Identifiable {
     private func enter(_ new: ConnectionState) {
         state = new
         if new != .connected { readiness.disconnected() }
+        // Its password or certificate isn't good any more, for files either.
+        if new.needsUser { transfers.stop(because: "The machine is no longer connected.") }
     }
 
     private func handle(_ event: MachineConnection.Event) {
@@ -285,6 +296,8 @@ final class MachineSession: Identifiable {
             readiness.began(stream)
         case .hello(let hello):
             view.show(hello)
+            fileAccess = hello.files
+            transfers.connected(hello)
             desktop = CGSize(width: hello.width, height: hello.height)
             if let os = hello.os { onPlatform?(os) }
         case .cursor(let image):

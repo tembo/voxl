@@ -27,12 +27,14 @@ final class DropHost: NSView {
 
     /// Nil if the drop is refused.
     private func access(for info: any NSDraggingInfo) -> FileAccess? {
-        guard isShown, let session, session.takesInput, let access = session.fileAccess, access.upload,
-              info.draggingSourceOperationMask.contains(.copy),
-              // Files from the Files panel are on the machine already.
-              !(info.draggingSource is FilesTable)
-        else { return nil }
-        return access
+        guard let session, Self.accepts(info, session.fileAccess, takesInput: isShown && session.takesInput) else { return nil }
+        return session.fileAccess
+    }
+
+    static func accepts(_ info: any NSDraggingInfo, _ access: FileAccess?, takesInput: Bool) -> Bool {
+        takesInput && access?.upload == true && info.draggingSourceOperationMask.contains(.copy)
+            // Files from the Files panel are on the machine already.
+            && !(info.draggingSource is FilesTable)
     }
 
     private func point(_ info: any NSDraggingInfo) -> (x: Int, y: Int)? {

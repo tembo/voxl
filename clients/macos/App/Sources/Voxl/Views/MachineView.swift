@@ -25,7 +25,7 @@ struct MachineView: View {
             ForEach(window.sessions) { session in
                 let isShown = session === selected && session.isLive
                 StreamHost(
-                    view: session.view,
+                    session: session,
                     hasKeyboard: session === selected && session.state == .connected && !model.isShowingAll,
                     takesInput: session === selected && session.takesInput && !model.isShowingAll, covered: window.fullScreen.covered)
                     .clipShape(shape)
@@ -43,6 +43,7 @@ struct MachineView: View {
             }
             if let selected {
                 if !selected.isLive { StateView(session: selected, model: model).id(selected.id) }
+                TransferOverlay(session: selected, model: model)
             } else if !model.expanded.isEmpty {
                 ContentUnavailableView {
                     Label("Open in Another Window", systemImage: "macwindow.on.rectangle")
@@ -73,7 +74,8 @@ struct MachineView: View {
 /// Puts a machine's stream view in the window, and gives it the mouse and keyboard while
 /// it's selected and shows the machine as it is now.
 private struct StreamHost: NSViewRepresentable {
-    let view: StreamView
+    let session: MachineSession
+    private var view: StreamView { session.view }
     /// From when it's connected, so that keys pressed before there's a picture go nowhere
     /// instead of making the window beep.
     let hasKeyboard: Bool
@@ -83,17 +85,19 @@ private struct StreamHost: NSViewRepresentable {
 
     /// In a view of this window's own: a machine that moves to another window takes only the
     /// stream view with it, whichever window SwiftUI updates first.
-    func makeNSView(context: Context) -> NSView {
-        let host = NSView()
+    func makeNSView(context: Context) -> DropHost {
+        let host = DropHost()
         view.frame = host.bounds
         view.autoresizingMask = [.width, .height]
         host.addSubview(view)
         return host
     }
 
-    func updateNSView(_ host: NSView, context: Context) {
+    func updateNSView(_ host: DropHost, context: Context) {
         view.acceptsInput = takesInput
         view.covered = covered
+        host.session = session
+        host.isShown = takesInput
         // After this update: the window isn't set on the first one.
         DispatchQueue.main.async {
             guard let window = view.window, view.superview === host else { return }

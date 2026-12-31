@@ -47,6 +47,7 @@ final class FilesPanel: NSPanel, NSWindowDelegate, NSTableViewDataSource, NSTabl
         up.target = self
         up.action = #selector(goUp)
         up.bezelStyle = .accessoryBarAction
+        up.setContentHuggingPriority(.required, for: .horizontal)
         up.toolTip = "Enclosing Folder (⌘↑)"
         place.lineBreakMode = .byTruncatingMiddle
         place.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
@@ -106,10 +107,9 @@ final class FilesPanel: NSPanel, NSWindowDelegate, NSTableViewDataSource, NSTabl
             message.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
             message.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
             message.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            download.topAnchor.constraint(greaterThanOrEqualTo: scroll.bottomAnchor, constant: 10),
+            download.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 10),
             download.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
             download.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
-            notice.topAnchor.constraint(greaterThanOrEqualTo: scroll.bottomAnchor, constant: 8),
             notice.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
             notice.trailingAnchor.constraint(lessThanOrEqualTo: download.leadingAnchor, constant: -12),
             notice.centerYAnchor.constraint(equalTo: download.centerYAnchor),
@@ -133,9 +133,10 @@ final class FilesPanel: NSPanel, NSWindowDelegate, NSTableViewDataSource, NSTabl
         refresh()
         // Also finds what the machine's own apps save meanwhile.
         loading = Task { [weak self] in
+            await self?.load()
             while !Task.isCancelled {
-                await self?.load()
                 try? await Task.sleep(for: .seconds(3))
+                if self?.occlusionState.contains(.visible) == true { await self?.load() }
             }
         }
     }
@@ -213,7 +214,7 @@ final class FilesPanel: NSPanel, NSWindowDelegate, NSTableViewDataSource, NSTabl
     // MARK: Contents
 
     private func load() async {
-        guard isVisible, occlusionState.contains(.visible), let session, session.state == .connected,
+        guard isVisible, let session, session.state == .connected,
               let access = session.fileAccess, access.upload || access.download
         else { return }
         let folder = folder

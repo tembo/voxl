@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var machineWindows: [UUID: MainWindow] = [:]
     private(set) lazy var menuBar = MenuBarIcon(
         model: model, open: { [unowned self] in open($0) }, add: { [unowned self] in open(nil); window.edit(nil) })
+    private lazy var files = FilesPanel(model: model) { [unowned self] in front }
     /// The one in front, also while it has a sheet.
     private var front: MainWindow {
         let key = NSApp.keyWindow
@@ -111,6 +112,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !menuBar.isOn }
+    /// Nothing is left of a download that isn't whole. voxl throws away a part of an upload.
+    func applicationWillTerminate(_ notification: Notification) {
+        model.sessions.values.forEach { $0.transfers.stop() }
+        ScratchFolder.removeAll()
+    }
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     // MARK: Menus
@@ -160,6 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         ])
         menu("View", [
             item("Show All Machines", #selector(showAllMachines), "\\", [.command, .shift]),
+            item("Show Files", #selector(showFiles), "l", [.command, .control]),
             .separator(),
             item("Sharpen Upscaled Video", #selector(toggleSharpening), "u", [.command, .control]),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
@@ -189,6 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // These are for the machine on screen, and in the overview that's all of them.
         if window.overview.isOpen, front === window, let action = item.action, [
             #selector(editMachine), #selector(reconnect), #selector(removeMachine), #selector(toggleSharpening), #selector(closeTab),
+            #selector(showFiles),
         ].contains(action) { return false }
         switch item.action {
         case #selector(showAllMachines): return !model.machines.isEmpty
@@ -196,6 +204,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(toggleSharpening):
             item.state = front.session?.sharpenVideo == true ? .on : .off
             return front.session?.isLive == true
+        case #selector(showFiles):
+            item.title = files.isVisible ? "Hide Files" : "Show Files"
+            return files.isVisible || front.session?.fileAccess != nil
         case #selector(closeTab):
             item.title = front.machine == nil ? "Close Tab" : "Close Window"
             return true
@@ -228,6 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if isWindowless { open(nil) }
         window.overview.toggle(from: front)
     }
+    @objc private func showFiles() { files.toggle() }
     @objc private func showNextTab() { selectTab(offset: 1) }
     @objc private func showPreviousTab() { selectTab(offset: -1) }
     private func selectTab(offset: Int) {
