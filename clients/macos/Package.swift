@@ -14,6 +14,7 @@ let package = Package(
                 .product(name: "VoxlProtocol", package: "VoxlKit"),
             ],
             path: "App/Sources/Voxl"
-        )
+        ),
+        .testTarget(name: "VoxlTests", dependencies: ["Voxl"], path: "App/Tests/VoxlTests"),
     ]
 )
