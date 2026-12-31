@@ -45,7 +45,9 @@ public enum ServerMessage: Equatable, Sendable {
         case 0x01: return VideoPacket(message: binary).map(ServerMessage.video)
         case 0x02: return .audio(binary.dropFirst())
         case 0x03: return CursorImage(message: binary).map(ServerMessage.cursor)
-        case 0x04: return .clipboardImage(binary.dropFirst())
+        case 0x04:
+            let png = binary.dropFirst()
+            return png.isEmpty ? nil : .clipboardImage(png)
         default: return nil
         }
     }

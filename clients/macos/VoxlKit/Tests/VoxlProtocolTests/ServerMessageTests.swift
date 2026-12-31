@@ -40,10 +40,20 @@ import Testing
     }
 
     @Test func unknownAndBrokenTextIsIgnored() {
-        for text in ["", "{", "[]", #"{"t":"later"}"#, #"{"t":"hello"}"#, #"{"t":"ping"}"#] {
+        for text in ["", "{", "[]", #"{"t":"later"}"#, #"{"t":"hello"}"#, #"{"t":"ping"}"#, #"{"t":"clip"}"#] {
             #expect(ServerMessage.parse(text: text) == nil)
         }
         #expect(ServerMessage.parse(text: #"{"t":"close","reason":"stalled"}"#) == .close)
+    }
+
+    @Test func clipboardTextAndImage() {
+        #expect(ServerMessage.parse(text: #"{"t":"clip","d":"hello, 世界\n📝"}"#) == .clipboard("hello, 世界\n📝"))
+        #expect(ServerMessage.parse(binary: Data([0x04])) == nil, "empty image payload")
+        let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let message = Data([0x04]) + png
+        for m in [message, (Data([9, 9]) + message).dropFirst(2)] {
+            #expect(ServerMessage.parse(binary: m) == .clipboardImage(png))
+        }
     }
 
     @Test func videoHeader() throws {

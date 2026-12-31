@@ -9,11 +9,15 @@ final class StreamView: NSView {
     var send: ((Command) -> Void)?
     var sendClipboardImage: ((Data) -> Void)?
     var pasteboard: NSPasteboard = .general
+    var clipboardClock: () -> ContinuousClock.Instant = { .now }
+    /// Test hook for AppKit key-window state when running without an activated app.
+    var clipboardWindowState: (() -> (isKey: Bool, otherIsKey: Bool))?
     /// Whether the machine takes input: only while it's the one on screen, uncovered.
     var acceptsInput = false {
         didSet {
             guard acceptsInput != oldValue else { return }
             if !acceptsInput { releaseKeys() }
+            updateClipboardFocus()
             window?.invalidateCursorRects(for: self)
         }
     }
@@ -29,6 +33,7 @@ final class StreamView: NSView {
 
     private var hello: Hello?
     private var held = HeldInput()
+    private var clipboard = RemoteClipboardGate()
     private var cursor = NSCursor.arrow
     private var cursorImage: CursorImage?
     private var lastMove: (x: Int, y: Int)?
@@ -193,17 +198,30 @@ final class StreamView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         releaseKeys()
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         if let keyUps { NSEvent.removeMonitor(keyUps) }
         keyUps = nil
+        updateClipboardFocus()
         guard let window else { return }
         NotificationCenter.default.addObserver(
-            self, selector: #selector(releaseKeys), name: NSWindow.didResignKeyNotification, object: window)
+            self, selector: #selector(windowDidBecomeKey), name: NSWindow.didBecomeKeyNotification, object: window)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowDidResignKey), name: NSWindow.didResignKeyNotification, object: window)
         // AppKit doesn't deliver the key up of a key released while Command is held.
         keyUps = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] e in
             if e.modifierFlags.contains(.command) { self?.keyUp(with: e) }
             return e
         }
+    }
+
+    @objc private func windowDidBecomeKey() {
+        updateClipboardFocus()
+    }
+
+    @objc private func windowDidResignKey() {
+        releaseKeys()
+        updateClipboardFocus()
     }
 
     override func resignFirstResponder() -> Bool {
@@ -239,6 +257,45 @@ final class StreamView: NSView {
         return flags == .command && key.count == 1 && "123456789tkqhm,".contains(key)
     }
 
+    private func currentWindowKeyState() -> (isKey: Bool, otherIsKey: Bool) {
+        if let clipboardWindowState { return clipboardWindowState() }
+        guard let window else { return (false, true) }
+        let isKey = window.isKeyWindow
+        let otherIsKey = NSApp.keyWindow != nil && NSApp.keyWindow !== window
+        return (isKey, otherIsKey)
+    }
+
+    func updateClipboardFocus() {
+        let state = currentWindowKeyState()
+        let focused = acceptsInput && state.isKey
+        let allowGrace = !state.isKey && !state.otherIsKey
+        clipboard.setFocused(
+            focused, allowGrace: allowGrace, pasteboardChangeCount: pasteboard.changeCount, now: clipboardClock())
+    }
+
+    func resetClipboard() {
+        clipboard.reset()
+    }
+
+    /// Writes text or a PNG image received from the remote desktop to the Mac pasteboard when
+    /// this machine is focused (or was just left for another Mac app).
+    @discardableResult
+    func receiveClipboard(_ item: ClipboardItem) -> Bool {
+        let state = currentWindowKeyState()
+        let focused = acceptsInput && state.isKey
+        guard clipboard.shouldApply(
+            item, isFocused: focused, otherWindowIsKey: state.otherIsKey,
+            pasteboardChangeCount: pasteboard.changeCount, now: clipboardClock()
+        ) else { return false }
+        pasteboard.clearContents()
+        let ok: Bool = switch item {
+        case .text(let text): pasteboard.setString(text, forType: .string)
+        case .png(let png): pasteboard.setData(png, forType: .png)
+        }
+        if ok { clipboard.noteWritten(item, pasteboardChangeCount: pasteboard.changeCount) }
+        return ok
+    }
+
     /// Only an explicit paste into the focused stream may read the Mac clipboard.
     @objc func paste(_ sender: Any?) {
         paste(shift: false)
@@ -246,12 +303,15 @@ final class StreamView: NSView {
 
     private func paste(shift: Bool) {
         guard acceptsInput, window?.firstResponder === self, let hello, !hello.readOnly, let send else { return }
+        let changeCount = pasteboard.changeCount
         if let text = pasteboard.string(forType: .string), !text.isEmpty {
+            clipboard.noteSent(.text(text), pasteboardChangeCount: changeCount)
             send(.clipboard(text))
         } else if let sendClipboardImage, pasteboard.availableType(from: [.fileURL]) == nil,
                   let png = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff).flatMap({
                       NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:])
                   }), !png.isEmpty {
+            clipboard.noteSent(.png(png), pasteboardChangeCount: changeCount)
             sendClipboardImage(png)
         } else {
             // Never paste stale remote text when the Mac clipboard format is unsupported.

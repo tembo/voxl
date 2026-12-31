@@ -245,6 +245,7 @@ final class MachineSession: Identifiable {
         transfers.stop()
         fileAccess = nil
         view.releaseKeys()
+        view.resetClipboard()
         view.send = nil
         view.sendClipboardImage = nil
         events?.cancel()
@@ -282,7 +283,10 @@ final class MachineSession: Identifiable {
 
     private func enter(_ new: ConnectionState) {
         state = new
-        if new != .connected { readiness.disconnected() }
+        if new != .connected {
+            readiness.disconnected()
+            view.resetClipboard()
+        }
         // Its password or certificate isn't good any more, for files either.
         if new.needsUser { transfers.stop(because: "The machine is no longer connected.") }
     }
@@ -302,6 +306,8 @@ final class MachineSession: Identifiable {
             if let os = hello.os { onPlatform?(os) }
         case .cursor(let image):
             view.setCursor(image)
+        case .clipboard(let item):
+            view.receiveClipboard(item)
         }
     }
 }
