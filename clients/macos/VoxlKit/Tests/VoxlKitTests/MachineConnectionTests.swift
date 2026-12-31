@@ -8,7 +8,7 @@ import VoxlProtocol
 /// Connections to a stand-in server on this Mac.
 @Suite struct MachineConnectionTests {
     /// Accepts WebSockets on a free loopback port and sends each a hello, or nothing.
-    private final class Server: Sendable {
+    final class Server: Sendable {
         private struct State {
             var sockets: [NWConnection] = []
             var texts: [String] = []

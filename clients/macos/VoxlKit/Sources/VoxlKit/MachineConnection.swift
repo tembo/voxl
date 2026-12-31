@@ -125,14 +125,20 @@ public actor MachineConnection {
     }
 
     /// Only a machine on screen gets video; the server stops capturing for the others.
-    public func setVideo(_ on: Bool) {
+    /// Turning it on tries a lost connection again, unless `retries` is false.
+    public func setVideo(_ on: Bool, retries: Bool = true) {
         guard wantsVideo != on else { return }
         wantsVideo = on
         if hello != nil {
             if on { startStream() } else { endStream() }
         }
         send(.video(on))
-        if on, state == .unreachable || state == .notRunning || state == .reconnecting { retryNow() }
+        if on, retries { retryIfLost() }
+    }
+
+    /// Tries a lost connection again now. One that's still being made is left alone.
+    public func retryIfLost() {
+        if state == .unreachable || state == .notRunning || state == .reconnecting { retryNow() }
     }
 
     /// A picture of this stream is on screen.

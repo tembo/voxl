@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import VoxlKit
+import VoxlProtocol
 
 /// The window: one row with the traffic lights, the machine switcher and the tabs, and the
 /// selected machine's desktop below it. A machine can also have a window of its own, which is
@@ -15,6 +16,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     static let cornerRadius: CGFloat = 11
 
     private let model: AppModel
+    private let windowRetry = WindowRetry()
     /// The one machine in this window; nil in the main window.
     let machine: UUID?
     /// Brings a machine to the front, in whichever window it is.
@@ -121,7 +123,9 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
     /// Only the tab on screen gets video: not in a covered or minimised window either.
     private func showVideo() {
-        for tab in sessions { tab.setVisible(tab === session && occlusionState.contains(.visible)) }
+        let visible = occlusionState.contains(.visible)
+        let appeared = windowRetry.update(isVisible: visible) { [weak self] in self?.session?.retryIfLost() }
+        for tab in sessions { tab.setVisible(tab === session && visible, retries: !appeared) }
     }
 
     // MARK: Size
@@ -201,14 +205,51 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     // MARK: Machines
 
     /// Shows the sheet for a machine, or for a new one.
-    func edit(_ machine: Machine?) {
+    func edit(_ machine: Machine?, draft: MachineDraft? = nil) {
         guard attachedSheet == nil, let host = contentViewController else { return }
         let sheet = NSHostingController(rootView: AnyView(EmptyView()))
-        sheet.rootView = AnyView(MachineEditor(model: model, existing: machine) { [weak self, weak sheet] saved in
+        sheet.rootView = AnyView(MachineEditor(model: model, existing: machine, draft: draft) { [weak self, weak sheet] saved in
             if let sheet { host.dismiss(sheet) }
             if let saved { self?.show(saved) }
         })
         host.presentAsSheet(sheet)
+    }
+
+    func add(_ machine: NearbyMachine) { edit(nil, draft: MachineDraft(address: machine.address, name: machine.name)) }
+
+    /// A link arrived, for this window or another. If that brings this one up, its machine
+    /// doesn't try again because of it.
+    func linkOpened(comesForward: Bool) { windowRetry.linkOpened(comesForward: comesForward) }
+
+    /// Shows the machine a link is for, wherever it is, and asks in this window. Any web page
+    /// can open one, so the link itself never adds or contacts a machine, and a saved one keeps
+    /// its password.
+    func open(_ link: URL) {
+        makeKeyAndOrderFront(nil)
+        guard let address = ServerAddress(link.absoluteString) else { return }
+        model.library.open(
+            address, shown: session?.id, state: { model.sessions[$0]?.state },
+            add: { edit(nil, draft: MachineDraft(address: address, isLink: true)) },
+            ask: ask,
+            select: { [weak self] id in
+                self?.show(id)
+                // Its own window may have been in view all along.
+                self?.model.sessions[id]?.retryIfLost()
+            })
+    }
+
+    private func ask(_ question: LinkQuestion, yes: @escaping @MainActor () -> Void) {
+        guard attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "\(question.connects ? "Connect to" : "Show") “\(question.machine.name)”?"
+        alert.informativeText = question.connects
+            ? "A link asked to open this machine. Its saved password will be used."
+            : "A link asked to switch to this machine’s \(model.library.expanded.contains(question.machine.id) ? "window" : "tab")."
+        alert.addButton(withTitle: question.connects ? "Connect" : "Show")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: self) { answer in
+            if answer == .alertFirstButtonReturn { yes() }
+        }
     }
 
     func confirmRemoval(of machine: Machine) {
@@ -253,7 +294,16 @@ final class MainWindow: NSWindow, NSWindowDelegate {
             item.state = machine.id == selected?.id ? .on : .off
             menu.addItem(item)
         }
-        if !model.machines.isEmpty { menu.addItem(.separator()) }
+        let nearby = model.nearby
+        if !nearby.isEmpty { menu.addItem(.sectionHeader(title: "On This Network")) }
+        for machine in nearby {
+            let item = NSMenuItem(title: machine.name, action: #selector(addNearby(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = machine
+            item.subtitle = machine.address.text
+            menu.addItem(item)
+        }
+        if !model.machines.isEmpty || !nearby.isEmpty { menu.addItem(.separator()) }
         let add = NSMenuItem(title: "Add Machine…", action: #selector(addMachine), keyEquivalent: "")
         add.target = self
         menu.addItem(add)
@@ -263,6 +313,10 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
     @objc private func choose(_ item: NSMenuItem) {
         if let id = item.representedObject as? UUID { show(id) }
+    }
+
+    @objc private func addNearby(_ item: NSMenuItem) {
+        if let machine = item.representedObject as? NearbyMachine { add(machine) }
     }
 
     @objc private func addMachine() { edit(nil) }

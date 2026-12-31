@@ -59,6 +59,25 @@ import Testing
         let v6 = try #require(ServerAddress("fd7a:115c::1"))
         #expect(v6.candidates.first?.absoluteString == "https://[fd7a:115c::1]:6901")
 
+        // The same link for the app: TLS or not is found out by trying.
+        let app = try #require(ServerAddress("voxl://studio.local:6901/?token=s%26cret"))
+        #expect(app.candidates.map(\.absoluteString) == ["https://studio.local:6901", "http://studio.local:6901"])
+        #expect(app.password == "s&cret" && app.text == "studio.local:6901")
+        // What the Address field keeps must still reach the same servers.
+        #expect(ServerAddress(app.text)?.candidates == app.candidates)
+        #expect(ServerAddress(link.text)?.candidates == link.candidates)
+
         for bad in ["", "   ", "ftp://x", "two words", "https://"] { #expect(ServerAddress(bad) == nil, "\(bad)") }
+    }
+
+    @Test func savedMachinesAreRecognised() throws {
+        let nearby = try #require(ServerAddress("Studio.local:6901"))
+        for same in ["https://studio.local:6901", "http://studio.local:6901"] {
+            #expect(nearby.matches(try #require(URL(string: same))))
+        }
+        // Another voxl on the same machine, and another machine.
+        for other in ["https://studio.local:6902", "https://studio.local", "https://pi.local:6901"] {
+            #expect(!nearby.matches(try #require(URL(string: other))))
+        }
     }
 }

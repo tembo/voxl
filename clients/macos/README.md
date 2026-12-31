@@ -7,6 +7,7 @@ speaks the same WebSocket protocol as the browser client, so any voxl server wor
 ```sh
 ./build.sh                     # makes "build/voxl.app" (built with Xcode 27; needs Swift 6)
 open "build/voxl.app"
+swift test                     # the app: launching it with and without a link
 cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 ```
 
@@ -65,6 +66,17 @@ to a certificate of yours to avoid that.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
   remote clipboard and pastes it. Use left ⌘⇧V in Linux terminals. Control shortcuts use
   the remote clipboard directly. The app does not sync the Mac clipboard in the background.
+- Machines started with `voxl --advertise` show up under "On This Network" in the switcher
+  and the add sheet, and as buttons when no tab is open. Anyone on the network can announce
+  a machine, so choosing one only fills in its address. That's an IP address, because voxl
+  doesn't answer to its `.local` name; if it changes, the machine is listed as new.
+- `voxl://host:port/?token=<password>` opens the add sheet filled in. It's voxl's sign-in link
+  with another scheme, and pasting either into Address works too. For a saved machine, the
+  password in it is ignored, and the app asks first unless it's the machine on screen.
+  It asks in a window that's in front of you, also a machine's own.
+  If a link launches the app, the saved tabs stay disconnected until you choose one. If it
+  brings up a hidden window, the app avoids trying a lost connection there again, as far as
+  it can tell in time that a link did it.
 - Passwords are in the Keychain. If it can't be read, the app says so and doesn't connect.
   The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.

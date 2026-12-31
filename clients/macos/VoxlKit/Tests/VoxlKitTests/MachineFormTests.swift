@@ -57,6 +57,20 @@ import VoxlProtocol
         #expect(log.closed == [machine.id])
     }
 
+    /// What a link or a nearby machine fills in has no scheme, so it may turn out unencrypted.
+    @Test func aLinkToAnUnencryptedMachineIsAskedAbout() async throws {
+        let link = try #require(ServerAddress("voxl://10.0.0.9:6901/?token=secret"))
+        let f = form(nil)
+        f.submit(address: link.text, name: "", password: try #require(link.password))
+        await log.answer(.init(url: try #require(link.candidates.last), certificate: nil))
+        #expect(f.question == .unencrypted(host: "10.0.0.9"))
+        #expect(log.saved.isEmpty && log.closed.isEmpty)
+
+        f.confirm()
+        #expect(log.saved.map(\.machine.url.absoluteString) == ["http://10.0.0.9:6901"])
+        #expect(log.saved.map(\.password) == ["secret"])
+    }
+
     @Test func aSleepingMachineWithEncryptionIsSavedAtOnce() async {
         let f = form(machine)
         f.submit(address: "https://10.0.0.2:7000", name: "pi", password: "secret")

@@ -56,11 +56,19 @@ struct MachineView: View {
                 ContentUnavailableView {
                     Label("No Machines Open", systemImage: "display")
                 } description: {
-                    Text(model.machines.isEmpty
+                    Text(!model.nearby.isEmpty
+                        ? "Choose a machine found on this network, or add another."
+                        : model.machines.isEmpty
                         ? "Add a computer running voxl to see its screen here."
                         : "Choose a machine from the toolbar, or add another.")
                 } actions: {
-                    Button("Add Machine…") { window.edit(nil) }
+                    VStack {
+                        // The switcher and the add sheet list all of them.
+                        ForEach(model.nearby.prefix(4)) { machine in
+                            Button(machine.name) { window.add(machine) }
+                        }
+                        Button("Add Machine…") { window.edit(nil) }
+                    }
                 }
             }
         }

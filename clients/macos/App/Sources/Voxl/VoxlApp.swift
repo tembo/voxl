@@ -27,6 +27,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let key = NSApp.keyWindow
         return (key?.sheetParent ?? key) as? MainWindow ?? NSApp.mainWindow as? MainWindow ?? window
     }
+    /// A link that launched the app arrives before `applicationDidFinishLaunching`. Empty if
+    /// it wasn't a valid URL.
+    private var isLaunched = false
+    private var launchLinks: [URL]?
+
+    init(model: AppModel = AppModel()) { self.model = model }
 
     init(model: AppModel = AppModel()) { self.model = model }
 
@@ -34,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSWindow.allowsAutomaticWindowTabbing = false
         NSApp.mainMenu = makeMenu()
-        model.restore()
+        model.restore(connects: launchLinks == nil)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
         updateWindows()
@@ -43,6 +49,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             self, selector: #selector(settleWindows), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(settleWindows), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        model.lookForMachines()
+        isLaunched = true
+        if let link = launchLinks?.first { open(link) }
+        launchLinks = nil
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard isLaunched else { return launchLinks = urls }
+        if let url = urls.first { open(url) }
+    }
+
+    /// Handles a link in a window the user can see: the one in front, or another in this
+    /// space. If there's none, the main window comes forward, unless it's closed.
+    private func open(_ link: URL) {
+        let all = [window] + machineWindows.values
+        let target = ([front] + all).first { $0.isVisible && $0.isOnActiveSpace }
+            ?? all.first { $0.isVisible || $0.isMiniaturized } ?? window
+        // macOS may bring up the others too.
+        for window in all { window.linkOpened(comesForward: window === target) }
+        target.open(link)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -94,8 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// Brings a machine to the front: its own window, or its tab in the main one.
     private func show(_ id: UUID) {
-        if let own = machineWindows[id], model.library.expanded.contains(id) { return own.makeKeyAndOrderFront(nil) }
         model.select(id)
+        if let own = machineWindows[id], model.library.expanded.contains(id) { return own.makeKeyAndOrderFront(nil) }
         window.makeKeyAndOrderFront(nil)
     }
 
