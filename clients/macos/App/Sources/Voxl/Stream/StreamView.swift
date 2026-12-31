@@ -233,7 +233,7 @@ final class StreamView: NSView {
         let flags = e.modifierFlags.intersection([.command, .control, .option, .shift])
         let key = e.charactersIgnoringModifiers ?? ""
         if e.keyCode == 48 { return flags == .control || flags == [.control, .shift] }
-        if flags == [.control, .command] { return key == "f" || key == "u" }
+        if flags == [.control, .command] { return key == "f" || key == "u" || key == "l" }
         // Show All Machines, with or without Shift applied to the backslash.
         if flags == [.command, .shift] { return key == "\\" || key == "|" }
         return flags == .command && key.count == 1 && "123456789tkqhm,".contains(key)

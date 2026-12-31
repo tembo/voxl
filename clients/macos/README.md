@@ -18,9 +18,9 @@ to a certificate of yours to avoid that.
 
 | Path                           |                                                                             |
 | ------------------------------ | --------------------------------------------------------------------------- |
-| `App/Sources/Voxl`             | the app: window, tabs, switcher, drawing and input                          |
-| `VoxlKit/Sources/VoxlKit`      | connections, H.264 decoding, saved machines and passwords; no UI            |
-| `VoxlKit/Sources/VoxlProtocol` | messages, commands, frame assembly and key mapping; plain Swift, also Linux |
+| `App/Sources/Voxl`             | the app: window, tabs, switcher, drawing, input and file transfers          |
+| `VoxlKit/Sources/VoxlKit`      | connections, transfers, H.264 decoding, saved machines and passwords; no UI |
+| `VoxlKit/Sources/VoxlProtocol` | messages, commands, frames, names, key mapping; plain Swift, also Linux     |
 | `VoxlKit/Tests/…/Fixtures`     | sessions recorded from voxl 0.4.1, for the decoder tests                    |
 
 ## Behaviour worth knowing
@@ -69,12 +69,28 @@ to a certificate of yours to avoid that.
 - `r` (release all) lets go of every viewer's keys and buttons, so a tab only sends it while
   it holds some itself.
 - While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab,
-  ⌃⌘F and ⇧⌘\. Everything else goes to the machine, including ⌘W, and ⌘K in a machine's own
-  window, which has no switcher. On Linux and Windows machines the left ⌘ is Control and the
-  right ⌘ is Super.
+  ⌃⌘F, ⌃⌘L and ⇧⌘\. Everything else goes to the machine, including ⌘W, and ⌘K in a
+  machine's own window, which has no switcher. On Linux and Windows machines the left ⌘ is
+  Control and the right ⌘ is Super.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
   remote clipboard and pastes it. Use left ⌘⇧V in Linux terminals. Control shortcuts use
   the remote clipboard directly. The app does not sync the Mac clipboard in the background.
+- Files and folders dropped on a machine's picture are sent to it (`DropHost`, `Transfers`).
+  On Linux/X11 the app under the pointer gets them, and a copy stays in the upload folder. On
+  macOS and Windows, and for folders or more than 256 files, they are only saved in the upload
+  folder. A notice says which it was. Links inside a folder are left out. A drag isn't
+  accepted while the machine is offline or takes no uploads.
+- **View → Show Files** (⌃⌘L) lists the upload folder of the machine in front (`FilesPanel`).
+  Drag items out, or save them to Downloads with the button. Folders come as a zip. A name
+  that's taken is kept: dragging out saves the new file next to it, the button asks first.
+- Each transfer has a connection of its own, so it doesn't hold up the picture or the input.
+  `MachineAccess` is the one place that gives it the password and checks the certificate, by
+  the same rules as the main connection. It isn't URLSession, which can resume a TLS session
+  without showing the certificate again.
+- Names from a machine are cleaned (`LocalName`) before they reach the disk. A download is
+  written to a temporary folder on the same disk, marked as quarantined, and only gets its
+  name once it's whole. It's never opened. Closing the tab or quitting ends its transfers and
+  deletes what they left.
 - Passwords are in the Keychain. If it can't be read, the app says so and doesn't connect.
   The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.
