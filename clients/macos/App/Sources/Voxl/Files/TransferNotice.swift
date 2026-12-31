@@ -27,6 +27,7 @@ struct TransferNotice: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
                     .help(job.isActive ? "Cancel" : "Dismiss")
+                    .accessibilityLabel(job.isActive ? "Cancel" : "Dismiss")
             }
             .font(.callout)
         }

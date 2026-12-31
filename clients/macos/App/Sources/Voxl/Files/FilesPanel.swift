@@ -321,7 +321,8 @@ final class FilesPanel: NSPanel, NSWindowDelegate, NSTableViewDataSource, NSTabl
             cell.textField?.stringValue = file.isFolder ? "–" : file.size.formatted(.byteCount(style: .file))
         default:
             let date = Date(timeIntervalSince1970: file.modified / 1000)
-            cell.textField?.stringValue = date.formatted(date: .abbreviated, time: Calendar.current.isDateInToday(date) ? .shortened : .omitted)
+            cell.textField?.stringValue = Calendar.current.isDateInToday(date)
+                ? date.formatted(date: .omitted, time: .shortened) : date.formatted(date: .abbreviated, time: .omitted)
         }
         return cell
     }

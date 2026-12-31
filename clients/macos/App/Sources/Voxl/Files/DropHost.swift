@@ -90,7 +90,7 @@ final class DropHost: NSView {
 }
 
 /// Files another app writes after they were dropped, such as attachments from Mail.
-private final class PromisedFiles: Sendable {
+final class PromisedFiles: Sendable {
     private let folder: ScratchFolder
     private let results: AsyncThrowingStream<URL, any Error>
     private let expected: Int
@@ -102,7 +102,8 @@ private final class PromisedFiles: Sendable {
         let queue = OperationQueue()
         queue.qualityOfService = .userInitiated
         for receiver in receivers {
-            receiver.receivePromisedFiles(atDestination: folder.url, options: [:], operationQueue: queue) { url, error in
+            receiver.receivePromisedFiles(atDestination: folder.url, options: [:], operationQueue: queue) { @Sendable url, error in
+                // Not on the main thread.
                 if let error { next.finish(throwing: error) } else { next.yield(url) }
             }
         }

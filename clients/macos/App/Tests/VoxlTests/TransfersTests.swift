@@ -118,6 +118,40 @@ import VoxlProtocol
         #expect(result.saved.count == 1 && result.problem == .vanished)
     }
 
+    /// Another app that keeps its promise as AppKit has it: on the queue it's given.
+    private final class Promise: NSFilePromiseReceiver {
+        let place: URL?
+        init(at place: URL? = nil) {
+            self.place = place
+            super.init()
+        }
+        required init?(pasteboardPropertyList: Any, ofType type: NSPasteboard.PasteboardType) { nil }
+        override var fileNames: [String] { ["a.txt"] }
+        override func receivePromisedFiles(
+            atDestination folder: URL, options: [AnyHashable: Any], operationQueue: OperationQueue,
+            reader: @escaping (URL, (any Error)?) -> Void
+        ) {
+            let url = place ?? folder.appending(path: "a.txt")
+            nonisolated(unsafe) let reader = reader
+            operationQueue.addOperation {
+                try? Data("hello".utf8).write(to: url)
+                reader(url, nil)
+            }
+        }
+    }
+
+    @Test func promisedFilesAreTakenFromTheirOwnFolderOnlyAndDeletedAfter() async throws {
+        var promised: PromisedFiles? = try PromisedFiles([Promise()])
+        var result: (urls: [URL], keep: ScratchFolder?)? = try await promised!.files()
+        let url = try #require(result?.urls.first)
+        #expect(try String(contentsOf: url, encoding: .utf8) == "hello" && result?.urls.count == 1)
+        (promised, result) = (nil, nil)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        let elsewhere = try PromisedFiles([Promise(at: folder.appending(path: "private"))])
+        await #expect(throws: TransferProblem.vanished) { _ = try await elsewhere.files() }
+    }
+
     @Test func aPointInTheBlackBesideTheDesktopIsNotOnIt() throws {
         let desktop = CGSize(width: 1000, height: 500), view = CGSize(width: 500, height: 500)
         #expect(DropHost.point(NSPoint(x: 250, y: 60), on: desktop, in: view) == nil)
