@@ -87,8 +87,10 @@ public struct Hello: Decodable, Equatable, Sendable {
     public let os: String?
     /// The server only shows its desktop and ignores input.
     public let readOnly: Bool
+    /// Nil if the server doesn't transfer files.
+    public let files: FileAccess?
 
-    enum CodingKeys: String, CodingKey { case w, h, stripes, os, readOnly }
+    enum CodingKeys: String, CodingKey { case w, h, stripes, os, readOnly, files }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -98,6 +100,8 @@ public struct Hello: Decodable, Equatable, Sendable {
         stripes = listed.isEmpty ? [Stripe(y: 0, height: height)] : listed
         os = try c.decodeIfPresent(String.self, forKey: .os)
         readOnly = try c.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+        let files = try? c.decodeIfPresent(FileAccess.self, forKey: .files)
+        self.files = readOnly ? files?.withoutUploads : files
     }
 }
 
