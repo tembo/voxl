@@ -69,13 +69,19 @@ import VoxlProtocol
         func setPassword(_ password: String, for id: UUID) throws {}
     }
 
+    /// Tests have no running app to tell a window whether it's covered.
+    private final class Window: MainWindow {
+        var isCovered = false { didSet { showVideo() } }
+        override var occlusionState: NSWindow.OcclusionState { isCovered ? [] : .visible }
+    }
+
     private let directory = FileManager.default.temporaryDirectory.appending(path: "voxl-\(UUID())")
     private let secrets = Secrets()
     private let servers: [Server]
     /// `a` and `b` have tabs and `a` is selected; `c` is only saved.
     private let a, b, c: Machine
     private let model: AppModel
-    private var window: MainWindow!
+    private var window: Window!
 
     init() async throws {
         _ = NSApplication.shared
@@ -90,7 +96,7 @@ import VoxlProtocol
         try store.save(library)
         let model = AppModel(store: store, secrets: secrets)
         self.model = model
-        window = MainWindow(model: model) { [weak self] in
+        window = Window(model: model) { [weak self] in
             model.select($0)
             self?.window.overview.leave()
         }
@@ -192,7 +198,7 @@ import VoxlProtocol
 
         _ = open()
         try await until { self.servers[1].hasVideo }
-        window.orderOut(nil)
+        window.isCovered = true
         try await until { !self.servers[0].hasVideo && !self.servers[1].hasVideo }
     }
 

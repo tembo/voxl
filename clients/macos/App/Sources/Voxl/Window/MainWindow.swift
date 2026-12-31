@@ -10,7 +10,7 @@ import VoxlKit
 /// draws its own shape (ChromeView). The shadow, edge line and traffic lights are still the
 /// system's.
 @MainActor
-final class MainWindow: NSWindow, NSWindowDelegate {
+class MainWindow: NSWindow, NSWindowDelegate {
     /// Of the window and of the desktop's frame in it.
     static let cornerRadius: CGFloat = 11
 
