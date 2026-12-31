@@ -48,6 +48,16 @@ to a certificate of yours to avoid that.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
   when they're shown. So does a machine whose window is covered, minimised or in another
   space. Closing a tab disconnects; the machine stays in the switcher.
+- **View → Show All Machines** (⇧⌘\) shows every saved machine as a tile over the window's
+  content (`Overview`). A click or the arrow keys and Return go to one, Escape goes back.
+  While it's open no machine gets any input, and what was held down there is let go of. With
+  every window closed it opens the main one.
+- The tiles' pictures come over the connections the open tabs already have. A machine that
+  isn't open isn't contacted until it's chosen. A still desktop keeps its video on, as it
+  sends nothing then. One that moves gets it for a moment every two seconds
+  (`PreviewPacer`). It all stops when the overview closes or its window is covered. The last
+  picture of a machine is only kept in memory. A preview that brings no picture is no reason
+  to connect again: a new connection would turn a sleeping Mac's display on.
 - The menu bar icon (`MenuBarIcon`, **View → Show in Menu Bar**) keeps voxl running after the
   last window closes. The tabs stay connected, without video. A machine that isn't open is
   asked for `/healthz` while the icon's menu is open, and at no other time: without a
@@ -58,8 +68,8 @@ to a certificate of yours to avoid that.
   seconds, the app reconnects. A hidden tab only waits for the hello.
 - `r` (release all) lets go of every viewer's keys and buttons, so a tab only sends it while
   it holds some itself.
-- While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab
-  and ⌃⌘F. Everything else goes to the machine, including ⌘W, and ⌘K in a machine's own
+- While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab,
+  ⌃⌘F and ⇧⌘\. Everything else goes to the machine, including ⌘W, and ⌘K in a machine's own
   window, which has no switcher. On Linux and Windows machines the left ⌘ is Control and the
   right ⌘ is Super.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the

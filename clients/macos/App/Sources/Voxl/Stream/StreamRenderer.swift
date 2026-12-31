@@ -13,7 +13,20 @@ final class StreamRenderer: Sendable {
         var isScheduled = false
         var sharpen = false
         var onPresented: (@Sendable (_ stream: UInt64) -> Void)?
+        /// The last whole picture of the stream before, until the new one has its first.
+        var last: (stream: VideoStream, picture: [DecodedStripe])?
+        /// The machine's tile in the overview.
+        var tile: Tile?
+        /// The desktop itself is on screen. Only matters while there's a tile.
+        var isShown = false
+
+        var current: (stream: VideoStream, picture: [DecodedStripe])? {
+            if let stream = canvas.stream, let picture = canvas.picture { return (stream, picture) }
+            return last
+        }
     }
+
+    private struct Tile: @unchecked Sendable { let layer: CAMetalLayer }
 
     /// One plane of a stripe for the GPU. `buffer` has to live until it's drawn.
     struct Plane {
@@ -22,7 +35,7 @@ final class StreamRenderer: Sendable {
     }
     typealias MakePlane = @Sendable (CVPixelBuffer, _ plane: Int, MTLPixelFormat, CVMetalTextureCache) -> Plane?
 
-    nonisolated(unsafe) let layer = CAMetalLayer()
+    nonisolated(unsafe) let layer = StreamRenderer.makeLayer()
     private let state = Mutex(State())
     private let queue = DispatchQueue(label: "voxl.render", qos: .userInteractive)
     // Only used on `queue`.
@@ -31,6 +44,11 @@ final class StreamRenderer: Sendable {
 
     init(makePlane: @escaping MakePlane = StreamRenderer.plane) {
         self.makePlane = makePlane
+        CVMetalTextureCacheCreate(nil, nil, Metal.shared.device, nil, &textures)
+    }
+
+    static func makeLayer() -> CAMetalLayer {
+        let layer = CAMetalLayer()
         layer.device = Metal.shared.device
         layer.pixelFormat = .bgra8Unorm
         layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
@@ -38,8 +56,17 @@ final class StreamRenderer: Sendable {
         layer.isOpaque = true
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
         layer.allowsNextDrawableTimeout = true
-        CVMetalTextureCacheCreate(nil, nil, Metal.shared.device, nil, &textures)
+        return layer
     }
+
+    /// Draws the machine in its tile too, and only there while the desktop isn't on screen.
+    @MainActor func setTile(_ layer: CAMetalLayer?) {
+        let tile = layer.map(Tile.init)
+        state.withLock { $0.tile = tile }
+        redraw()
+    }
+
+    func setShown(_ isShown: Bool) { state.withLock { $0.isShown = isShown } }
 
     /// Called for each stream when its first whole picture has been drawn and handed to the display.
     func setOnPresented(_ call: @escaping @Sendable (_ stream: UInt64) -> Void) {
@@ -48,7 +75,12 @@ final class StreamRenderer: Sendable {
 
     /// Video starts over, maybe with another size or other stripes. The picture stays on
     /// screen until the first new one. Any thread.
-    func begin(_ stream: VideoStream) { state.withLock { $0.canvas.begin(stream) } }
+    func begin(_ stream: VideoStream) {
+        state.withLock { s in
+            s.last = s.current
+            s.canvas.begin(stream)
+        }
+    }
 
     /// Video stopped or the connection is gone. The last picture can still be drawn. Any thread.
     func end(stream: UInt64) { state.withLock { $0.canvas.end(stream: stream) } }
@@ -57,6 +89,7 @@ final class StreamRenderer: Sendable {
     func show(stream: UInt64, _ stripes: [DecodedStripe]) {
         state.withLock { s in
             for stripe in stripes { s.canvas.add(stripe, stripe: stripe.index, stream: stream) }
+            if s.canvas.picture != nil { s.last = nil }
         }
         redraw()
     }
@@ -76,13 +109,15 @@ final class StreamRenderer: Sendable {
     }
 
     private func draw() {
-        let hasPicture = state.withLock { s in
-            if s.canvas.picture == nil { s.isScheduled = false }
-            return s.isScheduled
+        let (hasPicture, tile, isShown) = state.withLock { s in
+            if s.current == nil { s.isScheduled = false }
+            return (s.isScheduled, s.tile, s.isShown)
         }
         guard hasPicture else { return }
         // Waits for the display if it's behind, so take the newest frame after this.
-        guard let drawable = layer.nextDrawable() else {
+        let layers = (tile == nil || isShown ? [layer] : []) + (tile.map { [$0.layer] } ?? [])
+        let drawables = layers.compactMap { $0.nextDrawable() }
+        guard !drawables.isEmpty else {
             let stream = state.withLock { s in
                 s.isScheduled = false
                 return s.canvas.stream
@@ -90,35 +125,54 @@ final class StreamRenderer: Sendable {
             if let stream { drew(stream.id, stripes: 0, completed: false) }
             return
         }
-        let (stream, picture, sharpen) = state.withLock { s in
+        let (current, sharpen) = state.withLock { s in
             s.isScheduled = false
-            return (s.canvas.stream, s.canvas.picture, s.sharpen)
+            return (s.current, s.sharpen)
         }
-        guard let stream, let stripes = picture else { return }
-        guard let textures,
-              let fit = DesktopFit(
-                  desktopWidth: stream.width, desktopHeight: stream.height,
-                  viewWidth: Double(drawable.texture.width), viewHeight: Double(drawable.texture.height))
+        guard let (stream, stripes) = current else { return }
+        guard let textures, let commands = Metal.shared.queue.makeCommandBuffer()
         else { return drew(stream.id, stripes: 0, completed: false) }
-
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        guard let commands = Metal.shared.queue.makeCommandBuffer(),
-              let encoder = commands.makeRenderCommandEncoder(descriptor: pass)
-        else { return drew(stream.id, stripes: 0, completed: false) }
-        encoder.setRenderPipelineState(Metal.shared.pipeline)
-        let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
         var held: [CVMetalTexture] = []
-        var drawn = 0
+        var planes: [(DecodedStripe, luma: MTLTexture?, chroma: MTLTexture?)] = []
         for stripe in stripes {
-            let height = CVPixelBufferGetHeight(stripe.pixels)
             guard let luma = makePlane(stripe.pixels, 0, .r8Unorm, textures),
                   let chroma = makePlane(stripe.pixels, 1, .rg8Unorm, textures)
             else { continue }
             held += [luma.buffer, chroma.buffer]
-            if luma.texture != nil, chroma.texture != nil { drawn += 1 }
+            planes.append((stripe, luma.texture, chroma.texture))
+        }
+        for drawable in drawables {
+            guard encode(planes, of: stream, sharpen: sharpen, into: drawable.texture, commands)
+            else { return drew(stream.id, stripes: 0, completed: false) }
+        }
+        let drawn = planes.count { $0.luma != nil && $0.chroma != nil }
+        nonisolated(unsafe) let keep = (held, stripes)
+        commands.addCompletedHandler { [weak self] done in
+            _ = keep
+            self?.drew(stream.id, stripes: drawn, completed: done.status == .completed)
+        }
+        for drawable in drawables { commands.present(drawable) }
+        commands.commit()
+    }
+
+    /// Adds the drawing of a whole picture, scaled to fit the target. False if that's impossible.
+    private func encode(
+        _ planes: [(DecodedStripe, luma: MTLTexture?, chroma: MTLTexture?)], of stream: VideoStream, sharpen: Bool,
+        into target: MTLTexture, _ commands: MTLCommandBuffer
+    ) -> Bool {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        guard let fit = DesktopFit(
+                  desktopWidth: stream.width, desktopHeight: stream.height,
+                  viewWidth: Double(target.width), viewHeight: Double(target.height)),
+              let encoder = commands.makeRenderCommandEncoder(descriptor: pass)
+        else { return false }
+        encoder.setRenderPipelineState(Metal.shared.pipeline)
+        let size = CGSize(width: target.width, height: target.height)
+        for (stripe, luma, chroma) in planes {
+            let height = CVPixelBufferGetHeight(stripe.pixels)
             let scale = fit.height / Double(stream.height)
             var uniforms = Metal.Uniforms(
                 rect: SIMD4(
@@ -130,18 +184,12 @@ final class StreamRenderer: Sendable {
                 sharpen: sharpen && scale > 1 ? 1 : 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Metal.Uniforms>.stride, index: 0)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Metal.Uniforms>.stride, index: 0)
-            encoder.setFragmentTexture(luma.texture, index: 0)
-            encoder.setFragmentTexture(chroma.texture, index: 1)
+            encoder.setFragmentTexture(luma, index: 0)
+            encoder.setFragmentTexture(chroma, index: 1)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
         encoder.endEncoding()
-        nonisolated(unsafe) let keep = (held, stripes)
-        commands.addCompletedHandler { [weak self, drawn] done in
-            _ = keep
-            self?.drew(stream.id, stripes: drawn, completed: done.status == .completed)
-        }
-        commands.present(drawable)
-        commands.commit()
+        return true
     }
 
     /// A draw is over. Until the stream's first whole picture, one that isn't is tried again.

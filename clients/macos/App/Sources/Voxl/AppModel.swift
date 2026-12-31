@@ -8,6 +8,8 @@ import VoxlProtocol
 final class AppModel {
     private(set) var library: Library
     private(set) var sessions: [UUID: MachineSession] = [:]
+    /// The overview is open: no machine in any window gets the mouse or keyboard.
+    var isShowingAll = false
 
     @ObservationIgnored private let store: MachineStore
     @ObservationIgnored let secrets: any SecretStore
@@ -177,6 +179,7 @@ final class MachineSession: Identifiable {
     @ObservationIgnored private var connection: MachineConnection?
     @ObservationIgnored private var events: Task<Void, Never>?
     @ObservationIgnored private var isVisible = false
+    @ObservationIgnored private var isPreviewed = false
 
     nonisolated let id: UUID
 
@@ -223,9 +226,10 @@ final class MachineSession: Identifiable {
         events = Task { [weak self] in
             for await event in connection.events { self?.handle(event) }
         }
-        let visible = isVisible
+        let visible = isVisible, previewed = isPreviewed
         Task {
             await connection.setVideo(visible)
+            await connection.setPreview(previewed)
             await connection.start()
         }
     }
@@ -249,10 +253,18 @@ final class MachineSession: Identifiable {
     func setVisible(_ on: Bool) {
         guard isVisible != on else { return }
         isVisible = on
+        view.renderer.setShown(on)
         // What's on screen when it's shown again is from before.
         readiness.paused()
         if !on { view.releaseKeys() }
         if let connection { Task { await connection.setVideo(on) } }
+    }
+
+    /// In the overview, which shows it now and then even if it isn't visible otherwise.
+    func setPreviewed(_ on: Bool) {
+        guard isPreviewed != on else { return }
+        isPreviewed = on
+        if let connection { Task { await connection.setPreview(on) } }
     }
 
     func retry() {

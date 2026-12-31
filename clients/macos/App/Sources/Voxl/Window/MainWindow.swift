@@ -10,7 +10,7 @@ import VoxlKit
 /// draws its own shape (ChromeView). The shadow, edge line and traffic lights are still the
 /// system's.
 @MainActor
-final class MainWindow: NSWindow, NSWindowDelegate {
+class MainWindow: NSWindow, NSWindowDelegate {
     /// Of the window and of the desktop's frame in it.
     static let cornerRadius: CGFloat = 11
 
@@ -20,12 +20,14 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     /// Brings a machine to the front, in whichever window it is.
     let show: (UUID) -> Void
     let fullScreen = FullScreen()
+    private(set) lazy var overview = Overview(window: self, model: model)
     /// A closed machine's window has no machine, even when that gets another window.
     private var isClosed = false
     private var machineLabel: MachineLabel?
     /// Pulls down: near the top of the screen, a pop-up's menu would run off it.
     private let switcher = NSPopUpButton(frame: .zero, pullsDown: true)
     private let chrome = NSViewController()
+    var chromeView: ChromeView? { chrome.view as? ChromeView }
     private var titleBar: TitleBar?
     /// The frame to go back to after full screen, from just before it to just after.
     private var windowedFrame: NSRect?
@@ -119,9 +121,13 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         }
     }
 
-    /// Only the tab on screen gets video: not in a covered or minimised window either.
-    private func showVideo() {
-        for tab in sessions { tab.setVisible(tab === session && occlusionState.contains(.visible)) }
+    /// Only the tab on screen gets video: not in a covered or minimised window either. In the
+    /// overview every open machine gets some, now and then.
+    func showVideo() {
+        let overview = model.isShowingAll
+        for tab in sessions { tab.setVisible(tab === session && occlusionState.contains(.visible) && !(machine == nil && overview)) }
+        guard machine == nil else { return }
+        for open in model.sessions.values { open.setPreviewed(overview && occlusionState.contains(.visible)) }
     }
 
     // MARK: Size
@@ -143,7 +149,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     /// the desktop changed: otherwise the size is the user's, or a tile's. Not while a full
     /// screen space is in front of the window: there's no Dock then to leave room for.
     func fit() {
-        guard let session, session.isLive, session.desktop.width > 0,
+        guard let session, session.isLive, session.desktop.width > 0, !model.isShowingAll,
               windowedFrame == nil, isVisible,
               isOnActiveSpace || !NSApp.currentSystemPresentationOptions.contains(.fullScreen), let screen = screen?.visibleFrame
         else { return }

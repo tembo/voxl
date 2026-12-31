@@ -170,6 +170,27 @@ import VoxlKit
         #expect(model.tabs.map(\.machine.name) == ["open", "other", "up"])
     }
 
+    @Test func theOverviewOpensTheClosedWindowAndChoosingAMachineLeavesIt() throws {
+        defer { finish() }
+        let (delegate, window) = try launch()
+        // Where the menu bar's commands go.
+        NSApp.delegate = delegate
+        defer { NSApp.delegate = nil }
+        let view = try #require(NSApp.mainMenu?.items.lazy.compactMap(\.submenu).first { $0.title == "View" })
+        let menu = delegate.menuBar.menu
+        for name in ["other", "up", "up"] {
+            window.close()
+            #expect(!window.overview.isOpen)
+            view.update()
+            try perform("Show All Machines", in: view)
+            #expect(window.isVisible && window.overview.isOpen)
+            delegate.menuBar.menuNeedsUpdate(menu)
+            try perform(name, in: menu)
+            #expect(!window.overview.isOpen && window.chromeView?.hidesContent == false)
+            #expect(window.isVisible && model.selected?.machine.name == name)
+        }
+    }
+
     @Test func withoutTheIconTheLastWindowQuitsAndTheSettingIsRemembered() throws {
         defer { finish() }
         let (delegate, window) = try launch()
