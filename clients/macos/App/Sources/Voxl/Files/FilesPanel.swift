@@ -77,8 +77,10 @@ final class FilesPanel: NSPanel, NSWindowDelegate, NSTableViewDataSource, NSTabl
         table.setDraggingSourceOperationMask([], forLocal: true)
         table.setAccessibilityLabel("Files")
         let scroll = NSScrollView()
+        scroll.contentView = FilesClipView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
+        scroll.horizontalScrollElasticity = .none
         scroll.borderType = .noBorder
 
         message.alignment = .center
@@ -240,6 +242,7 @@ final class FilesPanel: NSPanel, NSWindowDelegate, NSTableViewDataSource, NSTabl
         let selected = Set(table.selectedRowIndexes.map { files[$0].name })
         files = new
         table.reloadData()
+        table.sizeToFit()
         table.selectRowIndexes(IndexSet(files.indices.filter { selected.contains(files[$0].name) }), byExtendingSelection: false)
     }
 
@@ -374,6 +377,15 @@ private final class PromisedDownload: NSObject, NSFilePromiseProviderDelegate, S
         Task { @MainActor [file, folder, session] in
             completionHandler(await session.transfers.download(file, in: folder, to: destination))
         }
+    }
+}
+
+/// Only scrolls up and down, so the names always show from their start.
+private final class FilesClipView: NSClipView {
+    override func constrainBoundsRect(_ proposed: NSRect) -> NSRect {
+        var bounds = super.constrainBoundsRect(proposed)
+        bounds.origin.x = 0
+        return bounds
     }
 }
 
