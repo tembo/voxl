@@ -29,6 +29,12 @@ struct MachineView: View {
                     takesInput: session === selected && session.takesInput, covered: window.fullScreen.covered)
                     .clipShape(shape)
                     .overlay { shape.strokeBorder(hairline, lineWidth: 1).allowsHitTesting(false) }
+                    .overlay(alignment: .top) {
+                        if isShown {
+                            SharpeningNotice(enabled: session.sharpenVideo)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .aspectRatio(session.desktop, contentMode: .fit)
                     .opacity(isShown ? 1 : 0)
                     .allowsHitTesting(isShown)
@@ -95,6 +101,32 @@ private struct StreamHost: NSViewRepresentable {
             } else if window.firstResponder === view {
                 window.makeFirstResponder(nil)
             }
+        }
+    }
+}
+
+/// Only show a notice when the user changes the setting.
+private struct SharpeningNotice: View {
+    let enabled: Bool
+    @State private var notice: Bool?
+
+    var body: some View {
+        ZStack {
+            if let notice {
+                Label(notice ? "Upscale sharpening on" : "Upscale sharpening off", systemImage: "display")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.8), in: Capsule())
+                    .padding(.top, 16)
+            }
+        }
+        .onChange(of: enabled) { _, value in notice = value }
+        .task(id: notice) {
+            guard notice != nil else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            withAnimation(.easeOut(duration: 0.15)) { notice = nil }
         }
     }
 }

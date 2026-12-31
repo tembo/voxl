@@ -11,6 +11,7 @@ final class StreamRenderer: Sendable {
     private struct State {
         var canvas = StreamCanvas<DecodedStripe>()
         var isScheduled = false
+        var sharpen = false
         var onPresented: (@Sendable (_ stream: UInt64) -> Void)?
     }
 
@@ -60,6 +61,11 @@ final class StreamRenderer: Sendable {
         redraw()
     }
 
+    func setSharpening(_ enabled: Bool) {
+        state.withLock { $0.sharpen = enabled }
+        redraw()
+    }
+
     /// Draws soon. Frames that arrive meanwhile are drawn together: the newest wins.
     func redraw() {
         let start = state.withLock { s in
@@ -84,9 +90,9 @@ final class StreamRenderer: Sendable {
             if let stream { drew(stream.id, stripes: 0, completed: false) }
             return
         }
-        let (stream, picture) = state.withLock { s in
+        let (stream, picture, sharpen) = state.withLock { s in
             s.isScheduled = false
-            return (s.canvas.stream, s.canvas.picture)
+            return (s.canvas.stream, s.canvas.picture, s.sharpen)
         }
         guard let stream, let stripes = picture else { return }
         guard let textures,
@@ -120,7 +126,8 @@ final class StreamRenderer: Sendable {
                     Float(fit.width / size.width), Float(Double(height) * scale / size.height)),
                 // Averages neighbours when the desktop is shown smaller than it is.
                 spread: scale < 0.99 ? Float(0.25 / scale) : 0,
-                matrix: Self.usesBT709(stripe.pixels) ? 1 : 0)
+                matrix: Self.usesBT709(stripe.pixels) ? 1 : 0,
+                sharpen: sharpen && scale > 1 ? 1 : 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Metal.Uniforms>.stride, index: 0)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Metal.Uniforms>.stride, index: 0)
             encoder.setFragmentTexture(luma.texture, index: 0)
@@ -176,6 +183,7 @@ private struct Metal: @unchecked Sendable {
         var rect: SIMD4<Float>
         var spread: Float
         var matrix: Int32
+        var sharpen: Int32
     }
 
     static let shared = Metal()
@@ -199,7 +207,7 @@ private struct Metal: @unchecked Sendable {
     private static let source = """
     #include <metal_stdlib>
     using namespace metal;
-    struct Uniforms { float4 rect; float spread; int matrix; };
+    struct Uniforms { float4 rect; float spread; int matrix; int sharpen; };
     struct Corner { float4 position [[position]]; float2 uv; };
 
     vertex Corner corner(uint i [[vertex_id]], constant Uniforms &u [[buffer(0)]]) {
@@ -211,12 +219,30 @@ private struct Metal: @unchecked Sendable {
     fragment float4 nv12(Corner in [[stage_in]], constant Uniforms &u [[buffer(0)]],
                          texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]]) {
         constexpr sampler s(filter::linear, address::clamp_to_edge);
-        float2 px = u.spread / float2(luma.get_width(), luma.get_height());
+        float2 texels = float2(luma.get_width(), luma.get_height());
         float y = 0; float2 c = 0;
-        for (int i = 0; i < 4; i++) {
-            float2 uv = in.uv + px * float2(i & 1 ? 1 : -1, i & 2 ? 1 : -1);
-            y += luma.sample(s, uv).r / 4;
-            c += chroma.sample(s, uv).rg / 4;
+        if (u.sharpen) {
+            // Steepen interpolation between source pixels without moving their centers.
+            float2 p = in.uv * texels - 0.5;
+            float2 f = fract(p);
+            float2 uv = (floor(p) + mix(f, f * f * (3.0 - 2.0 * f), 0.65) + 0.5) / texels;
+            float2 stepX = float2(1.0 / texels.x, 0);
+            float2 stepY = float2(0, 1.0 / texels.y);
+            y = luma.sample(s, uv).r;
+            float4 neighbors = float4(luma.sample(s, uv - stepX).r, luma.sample(s, uv + stepX).r,
+                                      luma.sample(s, uv - stepY).r, luma.sample(s, uv + stepY).r);
+            // Limit halos around HUD text. Fade the correction at stripe boundaries.
+            float detail = y - dot(neighbors, float4(0.25));
+            float edge = min(in.uv.y, 1.0 - in.uv.y) * texels.y;
+            y += smoothstep(0.5, 1.5, edge) * clamp(detail * 0.72, -0.045, 0.045);
+            c = chroma.sample(s, in.uv).rg;
+        } else {
+            float2 px = u.spread / texels;
+            for (int i = 0; i < 4; i++) {
+                float2 uv = in.uv + px * float2(i & 1 ? 1 : -1, i & 2 ? 1 : -1);
+                y += luma.sample(s, uv).r / 4;
+                c += chroma.sample(s, uv).rg / 4;
+            }
         }
         y = (y * 255 - 16) / 219;
         c = (c * 255 - 128) / 224;

@@ -42,6 +42,9 @@ to a certificate of yours to avoid that.
   (`BarReveal`). Passing over the edge, clicking on it or dragging to it is for the machine.
   macOS can only hold the menu bar back together with the Dock, so the Dock stays away too
   until the bar shows.
+- **View → Sharpen Upscaled Video** (⌃⌘U) sharpens the picture when voxl enlarges it to
+  fit the display. Sharpening is off by default. Voxl saves the setting per machine. At native
+  size or smaller, the picture stays the same.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
   when they're shown. So does a machine whose window is covered, minimised or in another
   space. Closing a tab disconnects; the machine stays in the switcher.

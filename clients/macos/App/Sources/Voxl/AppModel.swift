@@ -92,6 +92,7 @@ final class AppModel {
     /// Deletes a machine and its password. Changes nothing if the Keychain refuses.
     func remove(_ id: UUID) throws {
         try library.remove(id, in: secrets)
+        UserDefaults.standard.removeObject(forKey: MachineSession.sharpeningKey(id))
         close(id)
         save()
     }
@@ -179,9 +180,21 @@ final class MachineSession: Identifiable {
 
     nonisolated let id: UUID
 
+    static func sharpeningKey(_ id: UUID) -> String { "sharpenVideo." + id.uuidString }
+
+    private(set) var sharpenVideo = false
+
+    func toggleSharpening() {
+        sharpenVideo.toggle()
+        UserDefaults.standard.set(sharpenVideo, forKey: Self.sharpeningKey(id))
+        view.renderer.setSharpening(sharpenVideo)
+    }
+
     init(machine: Machine) {
         self.machine = machine
         id = machine.id
+        sharpenVideo = UserDefaults.standard.bool(forKey: Self.sharpeningKey(id))
+        view.renderer.setSharpening(sharpenVideo)
         view.onPresented = { [weak self] stream in
             guard let self else { return }
             readiness.presented(stream)
