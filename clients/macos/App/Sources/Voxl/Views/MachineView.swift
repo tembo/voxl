@@ -11,22 +11,31 @@ struct MachineView: View {
     static let margin: CGFloat = 8
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: MainWindow.cornerRadius, style: .continuous)
-        let selected = model.selected
+        let isFullScreen = window.fullScreen.isOn
+        let shape = RoundedRectangle(cornerRadius: isFullScreen ? 0 : MainWindow.cornerRadius, style: .continuous)
+        let hairline = isFullScreen ? .clear : Color(nsColor: .separatorColor)
+        let selected = window.session
         ZStack {
             // A message fills the area. A live desktop has its own frame, on the black.
             if selected?.isLive != true {
                 shape.fill(Color(white: 0.075))
-                    .strokeBorder(Self.hairline, lineWidth: 1)
+                    .strokeBorder(hairline, lineWidth: 1)
             }
             // Every tab keeps its view, so a machine's last picture is there at once.
-            ForEach(model.tabs) { session in
+            ForEach(window.sessions) { session in
                 let isShown = session === selected && session.isLive
                 StreamHost(
-                    view: session.view, hasKeyboard: session === selected && session.state == .connected,
-                    takesInput: session === selected && session.takesInput)
+                    session: session,
+                    hasKeyboard: session === selected && session.state == .connected && !model.isShowingAll,
+                    takesInput: session === selected && session.takesInput && !model.isShowingAll, covered: window.fullScreen.covered)
                     .clipShape(shape)
-                    .overlay { shape.strokeBorder(Self.hairline, lineWidth: 1).allowsHitTesting(false) }
+                    .overlay { shape.strokeBorder(hairline, lineWidth: 1).allowsHitTesting(false) }
+                    .overlay(alignment: .top) {
+                        if isShown {
+                            SharpeningNotice(enabled: session.sharpenVideo)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .aspectRatio(session.desktop, contentMode: .fit)
                     .opacity(isShown ? 1 : 0)
                     .allowsHitTesting(isShown)
@@ -34,6 +43,17 @@ struct MachineView: View {
             }
             if let selected {
                 if !selected.isLive { StateView(session: selected, model: model).id(selected.id) }
+                TransferOverlay(session: selected, model: model)
+            } else if !model.expanded.isEmpty {
+                ContentUnavailableView {
+                    Label("Open in Another Window", systemImage: "macwindow.on.rectangle")
+                } description: {
+                    Text("Close a machine’s own window to have it here as a tab again.")
+                } actions: {
+                    ForEach(model.expanded) { session in
+                        Button("Show “\(session.machine.name)”") { window.show(session.id) }
+                    }
+                }
             } else {
                 ContentUnavailableView {
                     Label("No Machines Open", systemImage: "display")
@@ -47,34 +67,73 @@ struct MachineView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding([.horizontal, .bottom], Self.margin)
+        .padding([.horizontal, .bottom], isFullScreen ? 0 : Self.margin)
     }
-
-    private static let hairline = Color(nsColor: .separatorColor)
 }
 
 /// Puts a machine's stream view in the window, and gives it the mouse and keyboard while
 /// it's selected and shows the machine as it is now.
 private struct StreamHost: NSViewRepresentable {
-    let view: StreamView
+    let session: MachineSession
+    private var view: StreamView { session.view }
     /// From when it's connected, so that keys pressed before there's a picture go nowhere
     /// instead of making the window beep.
     let hasKeyboard: Bool
     /// Hidden tabs are still in the window, where AppKit tells them about the mouse.
     let takesInput: Bool
+    let covered: CGFloat
 
-    func makeNSView(context: Context) -> StreamView { view }
+    /// In a view of this window's own: a machine that moves to another window takes only the
+    /// stream view with it, whichever window SwiftUI updates first.
+    func makeNSView(context: Context) -> DropHost {
+        let host = DropHost()
+        view.frame = host.bounds
+        view.autoresizingMask = [.width, .height]
+        host.addSubview(view)
+        return host
+    }
 
-    func updateNSView(_ view: StreamView, context: Context) {
+    func updateNSView(_ host: DropHost, context: Context) {
         view.acceptsInput = takesInput
+        view.covered = covered
+        host.session = session
+        host.isShown = takesInput
         // After this update: the window isn't set on the first one.
         DispatchQueue.main.async {
-            guard let window = view.window else { return }
+            guard let window = view.window, view.superview === host else { return }
             if hasKeyboard {
+                // The overview may have opened since, and has the keyboard then.
+                if (window as? MainWindow)?.model.isShowingAll == true { return }
                 if window.firstResponder !== view { window.makeFirstResponder(view) }
             } else if window.firstResponder === view {
                 window.makeFirstResponder(nil)
             }
+        }
+    }
+}
+
+/// Only show a notice when the user changes the setting.
+private struct SharpeningNotice: View {
+    let enabled: Bool
+    @State private var notice: Bool?
+
+    var body: some View {
+        ZStack {
+            if let notice {
+                Label(notice ? "Upscale sharpening on" : "Upscale sharpening off", systemImage: "display")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.8), in: Capsule())
+                    .padding(.top, 16)
+            }
+        }
+        .onChange(of: enabled) { _, value in notice = value }
+        .task(id: notice) {
+            guard notice != nil else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            withAnimation(.easeOut(duration: 0.15)) { notice = nil }
         }
     }
 }

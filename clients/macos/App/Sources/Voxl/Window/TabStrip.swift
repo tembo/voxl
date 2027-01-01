@@ -12,7 +12,7 @@ final class TabStrip: NSView {
     private let model: AppModel
     private unowned let mainWindow: MainWindow
     private var tabs: [TabButton] = []
-    private let add = AddButton()
+    private let add = BarButton("plus", "Add Machine")
     /// The tab that follows the pointer, and where it was when the drag began.
     private var drag: (tab: TabButton, startX: CGFloat, mouseX: CGFloat, moved: Bool)?
 
@@ -67,6 +67,7 @@ final class TabStrip: NSView {
     @objc private func updateActive() {
         for tab in tabs { tab.isInActiveWindow = mainWindow.isMainWindow }
         add.isInActiveWindow = mainWindow.isMainWindow
+        updateHover()
     }
 
     // MARK: Layout
@@ -99,10 +100,15 @@ final class TabStrip: NSView {
                 if animated, tab.frame.width > 0 { tab.animator().frame = frame(at: i) } else { tab.frame = frame(at: i) }
             }
         }
-        // The pointer may be over another tab now, without having moved.
+        updateHover()
+    }
+
+    /// The pointer may be over another tab now, without having moved, or over a window that
+    /// just opened above this one.
+    private func updateHover() {
         guard let window, drag == nil else { return }
         let mouse = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        for (i, tab) in tabs.enumerated() { tab.isHovered = frame(at: i).contains(mouse) }
+        for (i, tab) in tabs.enumerated() { tab.isHovered = window.isMainWindow && frame(at: i).contains(mouse) }
     }
 
     // MARK: Drawing
@@ -118,7 +124,11 @@ final class TabStrip: NSView {
 
     // MARK: What the tabs do
 
-    fileprivate func select(_ tab: TabButton) { model.select(tab.id) }
+    fileprivate func select(_ tab: TabButton) {
+        model.select(tab.id)
+        mainWindow.overview.leave()
+    }
+    fileprivate func expand(_ tab: TabButton) { model.expand(tab.id) }
     fileprivate func close(_ tab: TabButton) { mainWindow.closeTab(tab.id) }
     fileprivate func closeOthers(_ tab: TabButton) {
         model.select(tab.id)
@@ -129,10 +139,11 @@ final class TabStrip: NSView {
     fileprivate func press(_ tab: TabButton, _ event: NSEvent) {
         // A lone tab has nowhere to move. Let the title bar handle dragging and double-clicks.
         guard hasOthers else {
+            mainWindow.overview.leave()
             superview?.mouseDown(with: event)
             return
         }
-        model.select(tab.id)
+        select(tab)
         drag = (tab, tab.frame.minX, event.locationInWindow.x, false)
     }
 
@@ -166,7 +177,8 @@ final class TabStrip: NSView {
     }
 }
 
-/// One tab: its name, a status dot, and a close button while the pointer is over it.
+/// One tab: its name and a status dot. While the pointer is over it, a close button, and one
+/// that gives it a window of its own in the dot's place.
 @MainActor
 private final class TabButton: NSView, NSMenuItemValidation {
     let id: UUID
@@ -174,6 +186,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
     private let label = NSTextField(labelWithString: "")
     private let dot = NSImageView()
     private let closeButton = NSButton()
+    private let expandButton = NSButton()
     private var isSelected = false
     private var state = ConnectionState.disconnected
 
@@ -181,10 +194,18 @@ private final class TabButton: NSView, NSMenuItemValidation {
         didSet {
             guard isHovered != oldValue else { return }
             closeButton.isHidden = !isHovered
+            expandButton.isHidden = !isHovered
+            dot.isHidden = isHovered
             redraw()
         }
     }
-    var isInActiveWindow = true { didSet { if isInActiveWindow != oldValue { redraw() } } }
+    var isInActiveWindow = true {
+        didSet {
+            guard isInActiveWindow != oldValue else { return }
+            redraw()
+            updateToolTip()
+        }
+    }
     /// Drawn as a shape of its own, with no separator beside it.
     var isFilled: Bool { isSelected || isHovered }
 
@@ -195,18 +216,26 @@ private final class TabButton: NSView, NSMenuItemValidation {
         wantsLayer = true
         label.alignment = .center
         label.lineBreakMode = .byTruncatingTail
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Tab")?
-            .withSymbolConfiguration(.init(pointSize: 9, weight: .regular))
-        closeButton.isBordered = false
-        closeButton.contentTintColor = .secondaryLabelColor
-        closeButton.toolTip = "Close Tab"
-        closeButton.target = self
-        closeButton.action = #selector(closeTab)
-        closeButton.isHidden = true
-        [label, dot, closeButton].forEach(addSubview)
+        for (button, symbol, title, action) in [
+            (closeButton, "xmark", "Close Tab", #selector(closeTab)),
+            (expandButton, "arrow.up.left.and.arrow.down.right", "Open in Full Screen Window", #selector(expandTab)),
+        ] {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+                .withSymbolConfiguration(.init(pointSize: 9, weight: .regular))
+            button.isBordered = false
+            button.contentTintColor = .secondaryLabelColor
+            button.toolTip = title
+            button.setAccessibilityLabel(title)
+            button.target = self
+            button.action = action
+            button.isHidden = true
+        }
+        [label, dot, closeButton, expandButton].forEach(addSubview)
         addTrackingArea(NSTrackingArea(
             rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
         let menu = NSMenu()
+        // VoiceOver can't hover, so the button's action is here too.
+        menu.addItem(withTitle: "Open in Full Screen Window", action: #selector(expandTab), keyEquivalent: "").target = self
         for (title, action) in [("Close Tab", #selector(closeTab)), ("Close Other Tabs", #selector(closeOthers))] {
             menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
         }
@@ -223,12 +252,15 @@ private final class TabButton: NSView, NSMenuItemValidation {
         label.stringValue = session.machine.name
         label.font = .systemFont(ofSize: 11, weight: isSelected ? .medium : .regular)
         state = session.state
-        toolTip = session.machine.name
+        updateToolTip()
         setAccessibilityLabel("\(session.machine.name), \(session.state.label)")
         setAccessibilityValue(isSelected)
         needsLayout = true
         redraw()
     }
+
+    /// None behind another window: it would come up over the one a tab was just expanded into.
+    private func updateToolTip() { toolTip = isInActiveWindow ? label.stringValue : nil }
 
     private func redraw() {
         label.textColor = NSColor(
@@ -241,6 +273,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
     override func layout() {
         super.layout()
         closeButton.frame = NSRect(x: 5, y: 4, width: 16, height: 16)
+        expandButton.frame = NSRect(x: bounds.width - 21, y: 4, width: 16, height: 16)
         let size = dot.image?.size ?? .zero
         dot.frame = NSRect(x: bounds.width - 5 - size.width, y: ((bounds.height - size.height) / 2).rounded(), width: size.width, height: size.height)
         label.frame = NSRect(x: 22, y: 5, width: max(bounds.width - 44, 0), height: 14)
@@ -260,10 +293,10 @@ private final class TabButton: NSView, NSMenuItemValidation {
 
     /// The strip decides whether a drag reorders tabs or moves the window.
     override var mouseDownCanMoveWindow: Bool { false }
-    /// The whole tab is one target, except for the close button.
+    /// The whole tab is one target, except for the buttons.
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        return hit.isDescendant(of: closeButton) ? hit : self
+        return hit is NSButton ? hit : self
     }
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
@@ -277,24 +310,26 @@ private final class TabButton: NSView, NSMenuItemValidation {
         return true
     }
 
+    @objc private func expandTab() { strip.expand(self) }
     @objc private func closeTab() { strip.close(self) }
     @objc private func closeOthers() { strip.closeOthers(self) }
     func validateMenuItem(_ item: NSMenuItem) -> Bool { item.action != #selector(closeOthers) || strip.hasOthers }
 }
 
-/// The + at the end of the tabs: just the symbol, brighter while the pointer is over it.
+/// The + at the end of the tabs, and the button in a machine's own window: just the symbol,
+/// brighter while the pointer is over it.
 @MainActor
-private final class AddButton: NSButton {
+final class BarButton: NSButton {
     var isInActiveWindow = true { didSet { updateColor() } }
     private var isHovered = false { didSet { updateColor() } }
 
-    init() {
+    init(_ symbol: String, _ title: String) {
         super.init(frame: .zero)
         isBordered = false
         // The weight of the tabs' names, a little larger.
-        image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add Machine")?
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
             .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
-        toolTip = "Add Machine"
+        toolTip = title
         addTrackingArea(NSTrackingArea(
             rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
         updateColor()

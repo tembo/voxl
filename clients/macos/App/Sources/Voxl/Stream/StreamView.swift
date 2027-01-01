@@ -9,19 +9,31 @@ final class StreamView: NSView {
     var send: ((Command) -> Void)?
     var sendClipboardImage: ((Data) -> Void)?
     var pasteboard: NSPasteboard = .general
+    var clipboardClock: () -> ContinuousClock.Instant = { .now }
+    /// Test hook for AppKit key-window state when running without an activated app.
+    var clipboardWindowState: (() -> (isKey: Bool, otherIsKey: Bool))?
     /// Whether the machine takes input: only while it's the one on screen, uncovered.
     var acceptsInput = false {
         didSet {
             guard acceptsInput != oldValue else { return }
             if !acceptsInput { releaseKeys() }
+            updateClipboardFocus()
             window?.invalidateCursorRects(for: self)
         }
+    }
+    /// Whether this window has the keyboard. While another app does there's no such window, and
+    /// scrolling works as it does everywhere.
+    private var isInUse: Bool { acceptsInput && (NSApp.keyWindow == nil || window?.isKeyWindow == true) }
+    /// How far the title bar reaches down over the window. The pointer is the bar's there.
+    var covered: CGFloat = 0 {
+        didSet { if covered != oldValue { window?.invalidateCursorRects(for: self) } }
     }
     /// The first picture of a stream is on screen.
     var onPresented: ((_ stream: UInt64) -> Void)?
 
     private var hello: Hello?
     private var held = HeldInput()
+    private var clipboard = RemoteClipboardGate()
     private var cursor = NSCursor.arrow
     private var cursorImage: CursorImage?
     private var lastMove: (x: Int, y: Int)?
@@ -115,7 +127,17 @@ final class StreamView: NSView {
     override func resetCursorRects() {
         guard acceptsInput, let fit else { return }
         let r = NSRect(x: fit.x / scale, y: fit.y / scale, width: fit.width / scale, height: fit.height / scale)
-        addCursorRect(r.intersection(bounds), cursor: cursor)
+        var visible = r.intersection(bounds)
+        let top = min(max(visible.minY, uncoveredY), visible.maxY)
+        visible.size.height = visible.maxY - top
+        visible.origin.y = top
+        addCursorRect(visible, cursor: cursor)
+    }
+
+    /// Where this view comes out from under the title bar.
+    private var uncoveredY: CGFloat {
+        guard covered > 0, let window else { return 0 }
+        return convert(NSPoint(x: 0, y: window.frame.height - covered), from: nil).y
     }
 
     // MARK: Mouse
@@ -136,15 +158,18 @@ final class StreamView: NSView {
     }
 
     private func button(_ e: NSEvent, down: Bool) {
-        guard acceptsInput else { return }
-        move(e)
+        // The right button also reaches a window behind the one in use.
+        guard down ? isInUse : acceptsInput else { return }
         // Mac numbers: left, right, middle, back, forward. X's: 1, 3, 2, 8, 9.
         let numbers = [1, 3, 2, 8, 9]
-        guard numbers.indices.contains(e.buttonNumber) else { return }
-        send(held.button(numbers[e.buttonNumber], down: down))
+        guard numbers.indices.contains(e.buttonNumber), let command = held.button(numbers[e.buttonNumber], down: down) else { return }
+        move(e)
+        send(command)
     }
 
-    override func mouseMoved(with e: NSEvent) { move(e) }
+    override func mouseMoved(with e: NSEvent) {
+        if covered == 0 || convert(e.locationInWindow, from: nil).y >= uncoveredY { move(e) }
+    }
     override func mouseDragged(with e: NSEvent) { move(e) }
     override func rightMouseDragged(with e: NSEvent) { move(e) }
     override func otherMouseDragged(with e: NSEvent) { move(e) }
@@ -159,7 +184,7 @@ final class StreamView: NSView {
     override func otherMouseUp(with e: NSEvent) { button(e, down: false) }
 
     override func scrollWheel(with e: NSEvent) {
-        guard acceptsInput, let fit else { return }
+        guard isInUse, let fit else { return }
         move(e)
         // AppKit's positive delta moves the content down, voxl's scrolls down. A wheel
         // without precise deltas counts lines.
@@ -172,17 +197,31 @@ final class StreamView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        releaseKeys()
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         if let keyUps { NSEvent.removeMonitor(keyUps) }
         keyUps = nil
+        updateClipboardFocus()
         guard let window else { return }
         NotificationCenter.default.addObserver(
-            self, selector: #selector(releaseKeys), name: NSWindow.didResignKeyNotification, object: window)
+            self, selector: #selector(windowDidBecomeKey), name: NSWindow.didBecomeKeyNotification, object: window)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowDidResignKey), name: NSWindow.didResignKeyNotification, object: window)
         // AppKit doesn't deliver the key up of a key released while Command is held.
         keyUps = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] e in
             if e.modifierFlags.contains(.command) { self?.keyUp(with: e) }
             return e
         }
+    }
+
+    @objc private func windowDidBecomeKey() {
+        updateClipboardFocus()
+    }
+
+    @objc private func windowDidResignKey() {
+        releaseKeys()
+        updateClipboardFocus()
     }
 
     override func resignFirstResponder() -> Bool {
@@ -203,7 +242,7 @@ final class StreamView: NSView {
     /// Shortcuts that switch machines or run the app stay here; every other one goes to the
     /// machine, before the menus see it.
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
-        guard acceptsInput, e.type == .keyDown, window?.firstResponder === self, !Self.belongsToApp(e) else { return false }
+        guard isInUse, e.type == .keyDown, window?.firstResponder === self, !Self.belongsToApp(e) else { return false }
         keyDown(with: e)
         return true
     }
@@ -212,8 +251,49 @@ final class StreamView: NSView {
         let flags = e.modifierFlags.intersection([.command, .control, .option, .shift])
         let key = e.charactersIgnoringModifiers ?? ""
         if e.keyCode == 48 { return flags == .control || flags == [.control, .shift] }
-        if flags == [.control, .command] { return key == "f" }
+        if flags == [.control, .command] { return key == "f" || key == "u" || key == "l" }
+        // Show All Machines, with or without Shift applied to the backslash.
+        if flags == [.command, .shift] { return key == "\\" || key == "|" }
         return flags == .command && key.count == 1 && "123456789tkqhm,".contains(key)
+    }
+
+    private func currentWindowKeyState() -> (isKey: Bool, otherIsKey: Bool) {
+        if let clipboardWindowState { return clipboardWindowState() }
+        guard let window else { return (false, true) }
+        let isKey = window.isKeyWindow
+        let otherIsKey = NSApp.keyWindow != nil && NSApp.keyWindow !== window
+        return (isKey, otherIsKey)
+    }
+
+    func updateClipboardFocus() {
+        let state = currentWindowKeyState()
+        let focused = acceptsInput && state.isKey
+        let allowGrace = !state.isKey && !state.otherIsKey
+        clipboard.setFocused(
+            focused, allowGrace: allowGrace, pasteboardChangeCount: pasteboard.changeCount, now: clipboardClock())
+    }
+
+    func resetClipboard() {
+        clipboard.reset()
+    }
+
+    /// Writes text or a PNG image received from the remote desktop to the Mac pasteboard when
+    /// this machine is focused (or was just left for another Mac app).
+    @discardableResult
+    func receiveClipboard(_ item: ClipboardItem) -> Bool {
+        let state = currentWindowKeyState()
+        let focused = acceptsInput && state.isKey
+        guard clipboard.shouldApply(
+            item, isFocused: focused, otherWindowIsKey: state.otherIsKey,
+            pasteboardChangeCount: pasteboard.changeCount, now: clipboardClock()
+        ) else { return false }
+        pasteboard.clearContents()
+        let ok: Bool = switch item {
+        case .text(let text): pasteboard.setString(text, forType: .string)
+        case .png(let png): pasteboard.setData(png, forType: .png)
+        }
+        if ok { clipboard.noteWritten(item, pasteboardChangeCount: pasteboard.changeCount) }
+        return ok
     }
 
     /// Only an explicit paste into the focused stream may read the Mac clipboard.
@@ -223,12 +303,15 @@ final class StreamView: NSView {
 
     private func paste(shift: Bool) {
         guard acceptsInput, window?.firstResponder === self, let hello, !hello.readOnly, let send else { return }
+        let changeCount = pasteboard.changeCount
         if let text = pasteboard.string(forType: .string), !text.isEmpty {
+            clipboard.noteSent(.text(text), pasteboardChangeCount: changeCount)
             send(.clipboard(text))
         } else if let sendClipboardImage, pasteboard.availableType(from: [.fileURL]) == nil,
                   let png = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff).flatMap({
                       NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:])
                   }), !png.isEmpty {
+            clipboard.noteSent(.png(png), pasteboardChangeCount: changeCount)
             sendClipboardImage(png)
         } else {
             // Never paste stale remote text when the Mac clipboard format is unsupported.

@@ -1,39 +1,174 @@
 import AppKit
+import Observation
+import VoxlProtocol
 
-/// What the window looks like: black, with the title bar above the content.
+/// What a window's content has to know about full screen.
+@MainActor @Observable
+final class FullScreen {
+    /// The desktop fills the screen, with the title bar hidden above it.
+    fileprivate(set) var isOn = false
+    /// How far that bar reaches down over the desktop while it shows.
+    fileprivate(set) var covered: CGFloat = 0
+}
+
+/// What the window looks like: black, with the title bar above the content. In full screen
+/// the content has all of it, and the bar shows over that when BarReveal says so.
 @MainActor
 final class ChromeView: NSView {
+    private let fullScreen: FullScreen
     private let titleBar: TitleBar
     private let content: NSView
+    /// The overview, over the content.
+    var overlay: NSView? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            if let overlay { addSubview(overlay, positioned: .below, relativeTo: titleBar) }
+            needsLayout = true
+        }
+    }
+    /// While the overlay covers all of it. A hidden view gets no input and isn't there for VoiceOver.
+    var hidesContent = false { didSet { content.isHidden = hidesContent } }
+    private var reveal = BarReveal()
+    private var mouse: Any?
+    /// Runs while the bar shows or is about to: over the menu bar there are no mouse events.
+    private var timer: Timer?
 
-    init(titleBar: TitleBar, content: NSView) {
+    init(fullScreen: FullScreen, titleBar: TitleBar, content: NSView) {
+        self.fullScreen = fullScreen
         self.titleBar = titleBar
         self.content = content
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = .black
         [content, titleBar].forEach(addSubview)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInActiveApp, .inVisibleRect], owner: self))
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // Closed in full screen: this ends the event monitor and the timer.
+        if window == nil { setFullScreen(false) }
+    }
+
     override func layout() {
         super.layout()
+        let isFullScreen = window?.styleMask.contains(.fullScreen) == true
+        if fullScreen.isOn != isFullScreen { setFullScreen(isFullScreen) }
         // The view around this one too: AppKit dims all of that while a sheet is open.
         superview?.wantsLayer = true
         for layer in [layer, superview?.layer] {
-            layer?.cornerRadius = window?.styleMask.contains(.fullScreen) == true ? 0 : MainWindow.cornerRadius
+            layer?.cornerRadius = isFullScreen ? 0 : MainWindow.cornerRadius
             layer?.cornerCurve = .continuous
             layer?.masksToBounds = true
         }
-        titleBar.frame = NSRect(x: 0, y: bounds.height - TitleBar.height, width: bounds.width, height: TitleBar.height)
-        content.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height - TitleBar.height)
+        let bar = isFullScreen ? barDepth : TitleBar.height
+        // While it's hidden it's above the window: a sheet dims all but the lights, even hidden ones.
+        titleBar.frame = NSRect(x: 0, y: bounds.height - (titleBar.isHidden ? 0 : bar), width: bounds.width, height: bar)
+        content.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height - (isFullScreen ? 0 : bar))
+        overlay?.frame = content.frame
         // The shadow follows the shape, once that's been drawn.
         DispatchQueue.main.async { [weak self] in self?.window?.invalidateShadow() }
     }
+
+    // MARK: Full screen
+
+    /// Shows the title bar if it's hidden.
+    func showBar() {
+        guard fullScreen.isOn else { return }
+        reveal.show()
+        barChanged()
+    }
+
+    /// The menu bar normally drops down as soon as the pointer touches the edge, over the
+    /// remote's own top bar. So it's off until the title bar shows. The Dock has to go with it.
+    static func presentation(showsBar: Bool) -> NSApplication.PresentationOptions {
+        showsBar ? [.fullScreen, .autoHideMenuBar, .autoHideDock] : [.fullScreen, .hideMenuBar, .hideDock]
+    }
+
+    private func setFullScreen(_ on: Bool) {
+        fullScreen.isOn = on
+        fullScreen.covered = 0
+        reveal = BarReveal()
+        timer?.invalidate()
+        timer = nil
+        if let mouse { NSEvent.removeMonitor(mouse) }
+        mouse = !on ? nil : NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            self?.pointerChanged(isDown: event.type != .mouseMoved)
+            return event
+        }
+        titleBar.layer?.removeAllAnimations()
+        titleBar.alphaValue = on ? 0 : 1
+        titleBar.isHidden = on
+    }
+
+    /// Down to the bottom of the title bar, with the menu bar above it.
+    private var barDepth: CGFloat {
+        guard let window, let screen = window.screen else { return TitleBar.height }
+        let menuBar = max(NSApp.mainMenu?.menuBarHeight ?? 0, screen.safeAreaInsets.top)
+        return TitleBar.height + BarReveal.menuBarOverlap(
+            windowTop: window.frame.maxY, screenTop: screen.frame.maxY, menuBar: menuBar)
+    }
+
+    private func pointerChanged(isDown: Bool = false) {
+        guard let window, let screen = window.screen else { return }
+        let pointer = NSEvent.mouseLocation, frame = window.frame
+        // In another space there's another window under the pointer.
+        let isInside = window.isOnActiveSpace && NSMouseInRect(pointer, screen.frame, false) && (frame.minX...frame.maxX).contains(pointer.x)
+        let wasShown = reveal.isShown
+        reveal.update(
+            depth: isInside ? frame.maxY - pointer.y : nil, bar: barDepth,
+            // An open menu runs the loop in this mode.
+            isHeld: isDown || NSEvent.pressedMouseButtons != 0 || RunLoop.main.currentMode == .eventTracking,
+            at: ProcessInfo.processInfo.systemUptime)
+        if reveal.isShown != wasShown { barChanged() } else { watchPointer() }
+    }
+
+    private func barChanged() {
+        let isShown = reveal.isShown
+        fullScreen.covered = isShown ? barDepth : 0
+        needsLayout = true
+        titleBar.isHidden = false
+        if NSApp.presentationOptions.contains(.fullScreen) { NSApp.presentationOptions = Self.presentation(showsBar: isShown) }
+        // The system's own title bar for full screen comes down with the menu bar, over this one.
+        for strip in window?.childWindows ?? [] where !strip.isSheet {
+            strip.contentView?.isHidden = true
+            strip.backgroundColor = .clear
+            strip.ignoresMouseEvents = true
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.15
+            titleBar.animator().alphaValue = isShown ? 1 : 0
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                // Unless it's back by now, or full screen is over.
+                guard let self, self.fullScreen.isOn, !self.reveal.isShown else { return }
+                self.titleBar.isHidden = true
+                self.needsLayout = true
+            }
+        }
+        watchPointer()
+    }
+
+    private func watchPointer() {
+        if reveal.isSettled {
+            timer?.invalidate()
+            timer = nil
+        } else if timer == nil {
+            let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pointerChanged() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        }
+    }
 }
 
-/// The top row: the traffic lights, the machine switcher and the tabs. It drags the window.
+/// The top row: the traffic lights, the machine switcher and the tabs, or the name of the one
+/// machine in the window. It drags the window.
 @MainActor
 final class TitleBar: NSView {
     static let height: CGFloat = 40
@@ -43,25 +178,37 @@ final class TitleBar: NSView {
 
     private let lights: [NSButton]
     private let symbols = LightSymbols()
-    private let switcher: NSPopUpButton
-    private let tabs: TabStrip
+    private let content: Content
     private var dragOffset: NSPoint?
 
-    init(switcher: NSPopUpButton, tabs: TabStrip) {
-        self.switcher = switcher
-        self.tabs = tabs
+    enum Content {
+        case tabs(TabStrip, switcher: NSPopUpButton)
+        case machine(MachineLabel)
+    }
+
+    init(_ content: Content) {
+        self.content = content
         let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
         lights = [.closeButton, .miniaturizeButton, .zoomButton].compactMap { NSWindow.standardWindowButton($0, for: style) }
         super.init(frame: .zero)
-        if #available(macOS 26, *) {
-            switcher.bezelStyle = .glass
-            switcher.borderShape = .capsule
-        } else {
-            switcher.bezelStyle = .toolbar
+        // Hides what's below it in full screen.
+        wantsLayer = true
+        layer?.backgroundColor = .black
+        (lights + [symbols]).forEach(addSubview)
+        switch content {
+        case .tabs(let tabs, let switcher):
+            if #available(macOS 26, *) {
+                switcher.bezelStyle = .glass
+                switcher.borderShape = .capsule
+            } else {
+                switcher.bezelStyle = .toolbar
+            }
+            switcher.toolTip = "Switch machine"
+            switcher.setAccessibilityLabel("Machine")
+            [switcher, tabs].forEach(addSubview)
+        case .machine(let label):
+            addSubview(label)
         }
-        switcher.toolTip = "Switch machine"
-        switcher.setAccessibilityLabel("Machine")
-        (lights + [symbols, switcher, tabs]).forEach(addSubview)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
@@ -69,11 +216,15 @@ final class TitleBar: NSView {
     override func layout() {
         super.layout()
         func centre(_ view: NSView, x: CGFloat, size: NSSize) {
-            view.frame = NSRect(x: x, y: ((bounds.height - size.height) / 2).rounded(), width: size.width, height: size.height)
+            view.frame = NSRect(x: x, y: ((Self.height - size.height) / 2).rounded(), width: size.width, height: size.height)
         }
         for (i, light) in lights.enumerated() { centre(light, x: Self.lightsX + CGFloat(i) * Self.lightsStep, size: light.frame.size) }
         symbols.frame = lights.reduce(.null) { $0.union($1.frame) }
         let left = Self.lightsX + 3 * Self.lightsStep + 7
+        guard case .tabs(let tabs, let switcher) = content else {
+            if case .machine(let label) = content { label.frame = NSRect(x: 0, y: 0, width: bounds.width, height: Self.height) }
+            return
+        }
         centre(switcher, x: left, size: NSSize(width: min(switcher.fittingSize.width, 200), height: 24))
         let tabsX = switcher.frame.maxX + MachineView.margin
         // Leave room to drag the window even when every tab can be reordered.
@@ -83,7 +234,10 @@ final class TitleBar: NSView {
 
     /// The system greys out what's in a window's title bar while another one is in front.
     func setActive(_ isActive: Bool) {
-        switcher.alphaValue = isActive ? 1 : 0.4
+        switch content {
+        case .tabs(_, let switcher): switcher.alphaValue = isActive ? 1 : 0.4
+        case .machine(let label): label.isActive = isActive
+        }
         symbols.isActive = isActive
     }
 
@@ -115,6 +269,51 @@ final class TitleBar: NSView {
 
     override func mouseUp(with event: NSEvent) {
         dragOffset = nil
+    }
+}
+
+/// In a machine's own window: its name, and a button that makes it a tab again.
+@MainActor
+final class MachineLabel: NSView {
+    private let name = NSTextField(labelWithString: "")
+    private let putBack = BarButton("arrow.down.right.and.arrow.up.left", "Put Back as Tab")
+    var isActive = true {
+        didSet {
+            name.textColor = NSColor(white: isActive ? 0.88 : 0.365, alpha: 1)
+            putBack.isInActiveWindow = isActive
+        }
+    }
+
+    init(target: AnyObject, action: Selector) {
+        super.init(frame: .zero)
+        name.font = .systemFont(ofSize: 13, weight: .medium)
+        name.textColor = NSColor(white: 0.88, alpha: 1)
+        name.alignment = .center
+        name.lineBreakMode = .byTruncatingTail
+        putBack.target = target
+        putBack.action = action
+        [name, putBack].forEach(addSubview)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
+
+    func show(_ title: String) { name.stringValue = title }
+
+    /// The lights are below this.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit?.isDescendant(of: putBack) == true ? hit : nil
+    }
+
+    override func layout() {
+        super.layout()
+        // As far from both ends, so that the name is in the middle of the window.
+        let side: CGFloat = 96, height = name.intrinsicContentSize.height
+        name.frame = NSRect(
+            x: side, y: ((bounds.height - height) / 2).rounded(), width: max(bounds.width - 2 * side, 0), height: height)
+        let size = TabStrip.height
+        putBack.frame = NSRect(
+            x: bounds.width - MachineView.margin - size, y: (bounds.height - size) / 2, width: size, height: size)
     }
 }
 

@@ -45,7 +45,9 @@ public enum ServerMessage: Equatable, Sendable {
         case 0x01: return VideoPacket(message: binary).map(ServerMessage.video)
         case 0x02: return .audio(binary.dropFirst())
         case 0x03: return CursorImage(message: binary).map(ServerMessage.cursor)
-        case 0x04: return .clipboardImage(binary.dropFirst())
+        case 0x04:
+            let png = binary.dropFirst()
+            return png.isEmpty ? nil : .clipboardImage(png)
         default: return nil
         }
     }
@@ -87,8 +89,10 @@ public struct Hello: Decodable, Equatable, Sendable {
     public let os: String?
     /// The server only shows its desktop and ignores input.
     public let readOnly: Bool
+    /// Nil if the server doesn't transfer files.
+    public let files: FileAccess?
 
-    enum CodingKeys: String, CodingKey { case w, h, stripes, os, readOnly }
+    enum CodingKeys: String, CodingKey { case w, h, stripes, os, readOnly, files }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -98,6 +102,8 @@ public struct Hello: Decodable, Equatable, Sendable {
         stripes = listed.isEmpty ? [Stripe(y: 0, height: height)] : listed
         os = try c.decodeIfPresent(String.self, forKey: .os)
         readOnly = try c.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+        let files = try? c.decodeIfPresent(FileAccess.self, forKey: .files)
+        self.files = readOnly ? files?.withoutUploads : files
     }
 }
 

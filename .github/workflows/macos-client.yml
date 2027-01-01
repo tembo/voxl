@@ -23,6 +23,10 @@ jobs:
       - name: Test VoxlKit
         run: swift test
         working-directory: clients/macos/VoxlKit
+      # The tests share the app's windows, menus and settings, so never two at a time.
+      - name: Test the app
+        run: swift test --no-parallel
+        working-directory: clients/macos
       - name: Build the app
         run: clients/macos/build.sh
 

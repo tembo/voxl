@@ -8,6 +8,10 @@ import VoxlProtocol
 final class AppModel {
     private(set) var library: Library
     private(set) var sessions: [UUID: MachineSession] = [:]
+    /// The overview is open: no machine in any window gets the mouse or keyboard.
+    var isShowingAll = false
+    /// The Files panel is open.
+    var isShowingFiles = false
 
     @ObservationIgnored private let store: MachineStore
     @ObservationIgnored let secrets: any SecretStore
@@ -24,7 +28,9 @@ final class AppModel {
 
     // MARK: Tabs
 
-    var tabs: [MachineSession] { library.tabs.compactMap { sessions[$0] } }
+    var tabs: [MachineSession] { library.shown.compactMap { sessions[$0] } }
+    /// The machines with a window of their own.
+    var expanded: [MachineSession] { library.expanded.compactMap { sessions[$0] } }
     var selected: MachineSession? { library.selected.flatMap { sessions[$0] } }
 
     /// Reopens the tabs of the last launch.
@@ -35,7 +41,7 @@ final class AppModel {
 
     /// Shows a machine, in a new tab if it isn't open.
     func select(_ id: UUID) {
-        guard library.selected != id || sessions[id] == nil,
+        guard library.selected != id || sessions[id] == nil, !library.expanded.contains(id),
               let machine = library.machines.first(where: { $0.id == id })
         else { return }
         if sessions[id] == nil {
@@ -48,25 +54,32 @@ final class AppModel {
 
     /// Selects the tab this many places further on, going around at the ends.
     func selectTab(offset: Int) {
-        let tabs = library.tabs
+        let tabs = library.shown
         guard let i = tabs.firstIndex(where: { $0 == library.selected }) else { return }
         select(tabs[(i + offset + tabs.count) % tabs.count])
     }
 
     /// Closes the tab and disconnects. The machine stays in the switcher.
     func close(_ id: UUID) {
-        guard let i = library.tabs.firstIndex(of: id) else { return }
-        library.tabs.remove(at: i)
-        if library.selected == id {
-            library.selected = library.tabs.isEmpty ? nil : library.tabs[min(i, library.tabs.count - 1)]
-        }
+        guard library.tabs.contains(id) else { return }
+        library.close(id)
         sessions.removeValue(forKey: id)?.stop()
         save()
     }
 
     func moveTab(_ id: UUID, to index: Int) {
-        guard let i = library.tabs.firstIndex(of: id), i != index, library.tabs.indices.contains(index) else { return }
-        library.tabs.insert(library.tabs.remove(at: i), at: index)
+        library.moveTab(id, to: index)
+        save()
+    }
+
+    /// Moves a machine to a window of its own, or back. Its session goes on as it is.
+    func expand(_ id: UUID) {
+        library.expand(id)
+        save()
+    }
+
+    func putBack(_ id: UUID) {
+        library.putBack(id)
         save()
     }
 
@@ -83,6 +96,7 @@ final class AppModel {
     /// Deletes a machine and its password. Changes nothing if the Keychain refuses.
     func remove(_ id: UUID) throws {
         try library.remove(id, in: secrets)
+        UserDefaults.standard.removeObject(forKey: MachineSession.sharpeningKey(id))
         close(id)
         save()
     }
@@ -158,6 +172,10 @@ final class MachineSession: Identifiable {
     /// The desktop's size in pixels, once known.
     private(set) var desktop = CGSize(width: 16, height: 10)
 
+    /// What the machine does with files, once it's connected; nil if nothing.
+    private(set) var fileAccess: FileAccess?
+    let transfers = Transfers()
+
     @ObservationIgnored let view = StreamView()
     @ObservationIgnored var onPlatform: ((String) -> Void)?
     /// Reads the password again and connects.
@@ -167,12 +185,25 @@ final class MachineSession: Identifiable {
     @ObservationIgnored private var connection: MachineConnection?
     @ObservationIgnored private var events: Task<Void, Never>?
     @ObservationIgnored private var isVisible = false
+    @ObservationIgnored private var isPreviewed = false
 
     nonisolated let id: UUID
+
+    static func sharpeningKey(_ id: UUID) -> String { "sharpenVideo." + id.uuidString }
+
+    private(set) var sharpenVideo = false
+
+    func toggleSharpening() {
+        sharpenVideo.toggle()
+        UserDefaults.standard.set(sharpenVideo, forKey: Self.sharpeningKey(id))
+        view.renderer.setSharpening(sharpenVideo)
+    }
 
     init(machine: Machine) {
         self.machine = machine
         id = machine.id
+        sharpenVideo = UserDefaults.standard.bool(forKey: Self.sharpeningKey(id))
+        view.renderer.setSharpening(sharpenVideo)
         view.onPresented = { [weak self] stream in
             guard let self else { return }
             readiness.presented(stream)
@@ -196,20 +227,25 @@ final class MachineSession: Identifiable {
             machine: machine, password: password, onStream: view.renderer.begin,
             onStreamEnd: view.renderer.end, onFrame: view.renderer.show)
         self.connection = connection
+        transfers.connect(FileClient(access: MachineAccess(machine: machine, password: password)))
         view.send = { [weak connection] in connection?.send($0) }
         view.sendClipboardImage = { [weak connection] in connection?.sendClipboardImage($0) }
         events = Task { [weak self] in
             for await event in connection.events { self?.handle(event) }
         }
-        let visible = isVisible
+        let visible = isVisible, previewed = isPreviewed
         Task {
             await connection.setVideo(visible)
+            await connection.setPreview(previewed)
             await connection.start()
         }
     }
 
     func stop() {
+        transfers.stop()
+        fileAccess = nil
         view.releaseKeys()
+        view.resetClipboard()
         view.send = nil
         view.sendClipboardImage = nil
         events?.cancel()
@@ -227,10 +263,18 @@ final class MachineSession: Identifiable {
     func setVisible(_ on: Bool) {
         guard isVisible != on else { return }
         isVisible = on
+        view.renderer.setShown(on)
         // What's on screen when it's shown again is from before.
         readiness.paused()
         if !on { view.releaseKeys() }
         if let connection { Task { await connection.setVideo(on) } }
+    }
+
+    /// In the overview, which shows it now and then even if it isn't visible otherwise.
+    func setPreviewed(_ on: Bool) {
+        guard isPreviewed != on else { return }
+        isPreviewed = on
+        if let connection { Task { await connection.setPreview(on) } }
     }
 
     func retry() {
@@ -239,7 +283,12 @@ final class MachineSession: Identifiable {
 
     private func enter(_ new: ConnectionState) {
         state = new
-        if new != .connected { readiness.disconnected() }
+        if new != .connected {
+            readiness.disconnected()
+            view.resetClipboard()
+        }
+        // Its password or certificate isn't good any more, for files either.
+        if new.needsUser { transfers.stop(because: "The machine is no longer connected.") }
     }
 
     private func handle(_ event: MachineConnection.Event) {
@@ -251,10 +300,14 @@ final class MachineSession: Identifiable {
             readiness.began(stream)
         case .hello(let hello):
             view.show(hello)
+            fileAccess = hello.files
+            transfers.connected(hello)
             desktop = CGSize(width: hello.width, height: hello.height)
             if let os = hello.os { onPlatform?(os) }
         case .cursor(let image):
             view.setCursor(image)
+        case .clipboard(let item):
+            view.receiveClipboard(item)
         }
     }
 }

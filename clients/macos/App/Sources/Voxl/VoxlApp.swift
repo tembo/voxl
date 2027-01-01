@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import VoxlKit
 
 @main
 @MainActor
@@ -15,8 +16,20 @@ enum VoxlApp {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
-    private let model = AppModel()
-    private lazy var window = MainWindow(model: model)
+    private let model: AppModel
+    private lazy var window = MainWindow(model: model) { [unowned self] in show($0) }
+    /// The windows of the machines that have one of their own.
+    private var machineWindows: [UUID: MainWindow] = [:]
+    private(set) lazy var menuBar = MenuBarIcon(
+        model: model, open: { [unowned self] in open($0) }, add: { [unowned self] in open(nil); window.edit(nil) })
+    private lazy var files = FilesPanel(model: model) { [unowned self] in front }
+    /// The one in front, also while it has a sheet.
+    private var front: MainWindow {
+        let key = NSApp.keyWindow
+        return (key?.sheetParent ?? key) as? MainWindow ?? NSApp.mainWindow as? MainWindow ?? window
+    }
+
+    init(model: AppModel = AppModel()) { self.model = model }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -25,14 +38,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         model.restore()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        updateWindows()
+        menuBar.update()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(settleWindows), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(settleWindows), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        window.makeKeyAndOrderFront(nil)
+        if !window.isVisible { open(nil) }
         return true
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// Opens and closes machines' own windows, now and whenever one is expanded or put back.
+    private func updateWindows() {
+        let expanded = withObservationTracking {
+            model.expanded.map(\.id)
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.updateWindows() }
+        }
+        for (id, old) in machineWindows where !expanded.contains(id) {
+            machineWindows[id] = nil
+            old.close()
+            // The content holds on to its window.
+            old.contentViewController = nil
+        }
+        holdWindows()
+        for id in expanded where machineWindows[id] == nil {
+            let new = MainWindow(model: model, machine: id) { [unowned self] in show($0) }
+            machineWindows[id] = new
+            new.setFrame(new.constrainFrameRect(window.frameForMachine, to: window.screen), display: false)
+            new.makeKeyAndOrderFront(nil)
+            // From a full screen window, macOS opens the new one like that by itself.
+            if !new.styleMask.contains(.fullScreen) { new.toggleFullScreen(nil) }
+        }
+    }
+
+    /// Going to and from a full screen space hides and shows the Dock. AppKit then lays the
+    /// other windows out again, where and as large as they first were, unless they can't be
+    /// moved. The title bar can still drag them. After the last machine is put back, this ends
+    /// once the main window's space is in front again.
+    private func holdWindows() {
+        let hold = !model.expanded.isEmpty || !window.isOnActiveSpace
+        for window in [window] + machineWindows.values { window.isMovable = !hold }
+    }
+
+    /// Another space is in front, the Dock came or went, or a display did.
+    @objc private func settleWindows() {
+        holdWindows()
+        for window in [window] + machineWindows.values where window.isVisible {
+            if window.screen == nil { window.center() }
+            window.fit()
+        }
+    }
+
+    /// Brings a machine to the front: its own window, or its tab in the main one.
+    private func show(_ id: UUID) {
+        defer { window.overview.leave() }
+        if let own = machineWindows[id], model.library.expanded.contains(id) { return own.makeKeyAndOrderFront(nil) }
+        model.select(id)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    /// Brings voxl forward from wherever it is, with a machine or with the main window as it is.
+    private func open(_ id: UUID?) {
+        NSApp.unhide(nil)
+        // Plain activate() does nothing for a choice made in the icon's menu with the keyboard.
+        NSApp.activate(ignoringOtherApps: true)
+        if let id { show(id) } else { window.makeKeyAndOrderFront(nil) }
+        // A window that was closed missed changes to the displays and to its desktop's size.
+        settleWindows()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !menuBar.isOn }
+    /// Nothing is left of a download that isn't whole. voxl throws away a part of an upload.
+    func applicationWillTerminate(_ notification: Notification) {
+        model.sessions.values.forEach { $0.transfers.stop() }
+        ScratchFolder.removeAll()
+    }
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     // MARK: Menus
@@ -81,7 +165,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
         ])
         menu("View", [
+            item("Show All Machines", #selector(showAllMachines), "\\", [.command, .shift]),
+            item("Show Files", #selector(showFiles), "l", [.command, .control]),
+            .separator(),
+            item("Sharpen Upscaled Video", #selector(toggleSharpening), "u", [.command, .control]),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
+            menuBar.makeToggle(),
         ])
         menu("Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
@@ -94,10 +183,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return main
     }
 
+    /// Every window is closed, and the menu bar icon keeps voxl running.
+    private var isWindowless: Bool { front === window && !window.isVisible && !window.isMiniaturized }
+
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        // What's left opens the window. The rest would change tabs nobody sees.
+        if isWindowless, ![
+            #selector(addMachine), #selector(showSwitcher), #selector(showAllMachines), #selector(selectTab(_:)),
+        ].contains(item.action) {
+            return false
+        }
+        // These are for the machine on screen, and in the overview that's all of them.
+        if window.overview.isOpen, front === window, let action = item.action, [
+            #selector(editMachine), #selector(reconnect), #selector(removeMachine), #selector(toggleSharpening), #selector(closeTab),
+            #selector(showFiles),
+        ].contains(action) { return false }
         switch item.action {
-        case #selector(editMachine), #selector(reconnect), #selector(removeMachine): return model.selected != nil
-        case #selector(showNextTab), #selector(showPreviousTab): return model.tabs.count > 1
+        case #selector(showAllMachines): return !model.machines.isEmpty
+        case #selector(editMachine), #selector(reconnect), #selector(removeMachine): return front.session != nil
+        case #selector(toggleSharpening):
+            item.state = front.session?.sharpenVideo == true ? .on : .off
+            return front.session?.isLive == true
+        case #selector(showFiles):
+            item.title = files.isVisible ? "Hide Files" : "Show Files"
+            return files.isVisible || front.session?.fileAccess != nil
+        case #selector(closeTab):
+            item.title = front.machine == nil ? "Close Tab" : "Close Window"
+            return true
+        // A machine's own window has neither tabs nor the switcher.
+        case #selector(showSwitcher): return front.machine == nil
+        case #selector(showNextTab), #selector(showPreviousTab): return front.machine == nil && model.tabs.count > 1
         case #selector(selectTab(_:)):
             let tabs = model.tabs
             let open = tabs.indices.contains(item.tag - 1)
@@ -108,15 +223,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
-    @objc private func addMachine() { window.edit(nil) }
-    @objc private func editMachine() { (model.selected?.machine).map { window.edit($0) } }
-    @objc private func removeMachine() { (model.selected?.machine).map(window.confirmRemoval) }
-    @objc private func showSwitcher() { window.openSwitcher() }
-    @objc private func reconnect() { model.selected?.retry() }
-    @objc private func showNextTab() { model.selectTab(offset: 1) }
-    @objc private func showPreviousTab() { model.selectTab(offset: -1) }
+    @objc private func addMachine() {
+        if isWindowless { open(nil) }
+        front.edit(nil)
+    }
+    @objc private func editMachine() { (front.session?.machine).map { front.edit($0) } }
+    @objc private func removeMachine() { (front.session?.machine).map(front.confirmRemoval) }
+    @objc private func showSwitcher() {
+        if isWindowless { open(nil) }
+        window.openSwitcher()
+    }
+    @objc private func toggleSharpening() { front.session?.toggleSharpening() }
+    @objc private func reconnect() { front.session?.retry() }
+    @objc private func showAllMachines() {
+        if isWindowless { open(nil) }
+        window.overview.toggle(from: front)
+    }
+    @objc private func showFiles() { files.toggle() }
+    @objc private func showNextTab() { selectTab(offset: 1) }
+    @objc private func showPreviousTab() { selectTab(offset: -1) }
+    private func selectTab(offset: Int) {
+        model.selectTab(offset: offset)
+        window.overview.leave()
+    }
     @objc private func selectTab(_ sender: NSMenuItem) {
-        if model.tabs.indices.contains(sender.tag - 1) { model.select(model.tabs[sender.tag - 1].id) }
+        if model.tabs.indices.contains(sender.tag - 1) { show(model.tabs[sender.tag - 1].id) }
     }
 
     @objc private func closeTab() {

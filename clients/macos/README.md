@@ -7,6 +7,7 @@ speaks the same WebSocket protocol as the browser client, so any voxl server wor
 ```sh
 ./build.sh                     # makes "build/voxl.app" (built with Xcode 27; needs Swift 6)
 open "build/voxl.app"
+swift test --no-parallel       # the app's tests share its windows, so one at a time
 cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 ```
 
@@ -18,9 +19,9 @@ to a certificate of yours to avoid that.
 
 | Path                           |                                                                             |
 | ------------------------------ | --------------------------------------------------------------------------- |
-| `App/Sources/Voxl`             | the app: window, tabs, switcher, drawing and input                          |
-| `VoxlKit/Sources/VoxlKit`      | connections, H.264 decoding, saved machines and passwords; no UI            |
-| `VoxlKit/Sources/VoxlProtocol` | messages, commands, frame assembly and key mapping; plain Swift, also Linux |
+| `App/Sources/Voxl`             | the app: window, tabs, switcher, drawing, input and file transfers          |
+| `VoxlKit/Sources/VoxlKit`      | connections, transfers, H.264 decoding, saved machines and passwords; no UI |
+| `VoxlKit/Sources/VoxlProtocol` | messages, commands, frames, names, key mapping; plain Swift, also Linux     |
 | `VoxlKit/Tests/…/Fixtures`     | sessions recorded from voxl 0.4.1, for the decoder tests                    |
 
 ## Behaviour worth knowing
@@ -33,21 +34,71 @@ to a certificate of yours to avoid that.
   shape. The shadow, the edge line and the traffic lights are still the system's.
 - The window keeps the shape of the selected machine's desktop, also while it's resized, so
   the margin stays thin. In full screen or tiled, a different shape leaves black beside it.
+- The button on a tab, there while the pointer is over it, moves the machine to a window of
+  its own, in full screen. Closing that window makes it a tab again, in its old place. The
+  connection goes on through both: `Library` keeps the machine among the tabs and only notes
+  that it's `expanded`. That note isn't saved, so the next launch has it as a tab.
+- In full screen (⌃⌘F in any window) the desktop has the whole screen. Resting the pointer on
+  the top edge for 0.4 seconds brings the title bar and the menu bar down over it
+  (`BarReveal`). Passing over the edge, clicking on it or dragging to it is for the machine.
+  macOS can only hold the menu bar back together with the Dock, so the Dock stays away too
+  until the bar shows.
+- **View → Sharpen Upscaled Video** (⌃⌘U) sharpens the picture when voxl enlarges it to
+  fit the display. Sharpening is off by default. Voxl saves the setting per machine. At native
+  size or smaller, the picture stays the same.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
-  when they're shown. Closing a tab disconnects; the machine stays in the switcher.
-- The visible tab requests desktop audio with `au,1`. The Mac decodes stereo Opus with
-  AVAudioConverter. Hiding the tab sends `au,0` and stops playback.
+  when they're shown. So does a machine whose window is covered, minimised or in another
+  space. Closing a tab disconnects; the machine stays in the switcher.
+- A machine is heard while it's seen: whatever turns its video on or off does the same to its
+  sound, with `au,1` and `au,0`. Machines in windows of their own are all heard while they can
+  be seen. The overview's previews have no sound.
+- **View → Show All Machines** (⇧⌘\) shows every saved machine as a tile over the window's
+  content (`Overview`). A click or the arrow keys and Return go to one, Escape goes back.
+  While it's open no machine gets any input, and what was held down there is let go of. With
+  every window closed it opens the main one.
+- The tiles' pictures come over the connections the open tabs already have. A machine that
+  isn't open isn't contacted until it's chosen. A still desktop keeps its video on, as it
+  sends nothing then. One that moves gets it for a moment every two seconds
+  (`PreviewPacer`). It all stops when the overview closes or its window is covered. The last
+  picture of a machine is only kept in memory. A preview that brings no picture is no reason
+  to connect again: a new connection would turn a sleeping Mac's display on.
+- The menu bar icon (`MenuBarIcon`, **View → Show in Menu Bar**) keeps voxl running after the
+  last window closes. The tabs stay connected, without video. A machine that isn't open is
+  asked for `/healthz` while the icon's menu is open, and at no other time: without a
+  password, and never over a WebSocket, which would turn a Mac's display on. Without the icon,
+  closing the last window quits.
 - Each hello and each `v,1` starts a new `VideoStream`. The mouse and keyboard work once a
   picture of the current one is on screen. If the hello or that picture takes over 10
   seconds, the app reconnects. A hidden tab only waits for the hello.
 - `r` (release all) lets go of every viewer's keys and buttons, so a tab only sends it while
   it holds some itself.
-- While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab
-  and ⌃⌘F. Everything else goes to the machine, including ⌘W. On Linux and Windows
-  machines the left ⌘ is Control and the right ⌘ is Super.
+- While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab,
+  ⌃⌘F, ⌃⌘L and ⇧⌘\. Everything else goes to the machine, including ⌘W, and ⌘K in a
+  machine's own window, which has no switcher. On Linux and Windows machines the left ⌘ is
+  Control and the right ⌘ is Super.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
   remote clipboard and pastes it. Use left ⌘⇧V in Linux terminals. Control shortcuts use
-  the remote clipboard directly. The app does not sync the Mac clipboard in the background.
+  the remote clipboard directly. The app does not read the Mac clipboard in the background.
+- Text or PNG images copied on the remote desktop update the Mac clipboard only while that
+  machine is focused (plus a one-second handoff window if you switch to another Mac app right
+  after copying, as long as the Mac clipboard hasn't changed). Hidden tabs, unfocused
+  windows and the live grid never touch the Mac clipboard.
+- Files and folders dropped on a machine's picture are sent to it (`DropHost`, `Transfers`).
+  On Linux/X11 the app under the pointer gets them, and a copy stays in the upload folder. On
+  macOS and Windows, and for folders or more than 256 files, they are only saved in the upload
+  folder. A notice says which it was. Links inside a folder are left out. A drag isn't
+  accepted while the machine is offline or takes no uploads.
+- **View → Show Files** (⌃⌘L) lists the upload folder of the machine in front (`FilesPanel`).
+  Drag items out, or save them to Downloads with the button. Folders come as a zip. A name
+  that's taken is kept: dragging out saves the new file next to it, the button asks first.
+- Each transfer has a connection of its own, so it doesn't hold up the picture or the input.
+  `MachineAccess` is the one place that gives it the password and checks the certificate, by
+  the same rules as the main connection. It isn't URLSession, which can resume a TLS session
+  without showing the certificate again.
+- Names from a machine are cleaned (`LocalName`) before they reach the disk. A download is
+  written to a temporary folder on the same disk, marked as quarantined, and only gets its
+  name once it's whole. It's never opened. Closing the tab or quitting ends its transfers and
+  deletes what they left.
 - Passwords are in the Keychain. If it can't be read, the app says so and doesn't connect.
   The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.
