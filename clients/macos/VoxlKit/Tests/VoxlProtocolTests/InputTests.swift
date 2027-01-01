@@ -12,6 +12,7 @@ import Testing
         #expect(Command.scroll(dx: 0, dy: -12.34).text == "sp,0.0,-12.3")
         #expect(Command.key(65, down: false).text == "k,65,0")
         #expect(Command.clipboard("hello, 世界\n📝").text == "c,hello, 世界\n📝")
+        #expect(Command.microphone(true).text == "mi,1" && Command.microphone(false).text == "mi,0")
         #expect(Command.keyframe.text == "kf" && Command.releaseAll.text == "r")
     }
 

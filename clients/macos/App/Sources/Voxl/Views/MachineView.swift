@@ -6,6 +6,7 @@ import VoxlKit
 struct MachineView: View {
     let model: AppModel
     let window: MainWindow
+    @State private var microphone: Microphone.Notice?
 
     /// Black to the left, right and bottom of the area.
     static let margin: CGFloat = 8
@@ -34,6 +35,8 @@ struct MachineView: View {
                         if isShown {
                             SharpeningNotice(enabled: session.sharpenVideo)
                                 .allowsHitTesting(false)
+                                // They have the same place.
+                                .opacity(microphone == nil ? 1 : 0)
                         }
                     }
                     .aspectRatio(session.desktop, contentMode: .fit)
@@ -67,6 +70,22 @@ struct MachineView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Over whatever is shown: the machine may be in another tab, or just disconnected.
+        .overlay(alignment: .top) {
+            if let microphone {
+                NoticeLabel(
+                    text: "Microphone " + (microphone.isOn ? "on" : "off") + (microphone.reason.map { ": " + $0 } ?? ""),
+                    symbol: microphone.isOn ? "mic" : "mic.slash")
+                    .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: model.microphone.notice) { _, new in microphone = new }
+        .task(id: microphone) {
+            guard let microphone else { return }
+            // One that comes unasked takes longer to notice and read.
+            do { try await Task.sleep(for: .seconds(microphone.reason == nil ? 2 : 5)) } catch { return }
+            withAnimation(.easeOut(duration: 0.15)) { self.microphone = nil }
+        }
         .padding([.horizontal, .bottom], isFullScreen ? 0 : Self.margin)
     }
 }
@@ -112,6 +131,22 @@ private struct StreamHost: NSViewRepresentable {
     }
 }
 
+/// A short message at the top of the picture.
+private struct NoticeLabel: View {
+    let text: String
+    let symbol: String
+
+    var body: some View {
+        Label(text, systemImage: symbol)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.black.opacity(0.8), in: Capsule())
+            .padding(.top, 16)
+    }
+}
+
 /// Only show a notice when the user changes the setting.
 private struct SharpeningNotice: View {
     let enabled: Bool
@@ -120,13 +155,7 @@ private struct SharpeningNotice: View {
     var body: some View {
         ZStack {
             if let notice {
-                Label(notice ? "Upscale sharpening on" : "Upscale sharpening off", systemImage: "display")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.black.opacity(0.8), in: Capsule())
-                    .padding(.top, 16)
+                NoticeLabel(text: notice ? "Upscale sharpening on" : "Upscale sharpening off", symbol: "display")
             }
         }
         .onChange(of: enabled) { _, value in notice = value }

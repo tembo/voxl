@@ -13,7 +13,8 @@ cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 
 `Package.swift` also opens in Xcode. The default signature is ad hoc, so after a rebuild
 macOS asks before the app may read passwords an earlier build saved. Set `SIGN_IDENTITY`
-to a certificate of yours to avoid that.
+to a certificate of yours to avoid that. The same goes for the microphone: macOS asks again
+after every ad-hoc build that changed.
 
 ## Layout
 
@@ -70,7 +71,7 @@ to a certificate of yours to avoid that.
 - `r` (release all) lets go of every viewer's keys and buttons, so a tab only sends it while
   it holds some itself.
 - While a machine has the keyboard, the app keeps ⌘1–9, ⌘T, ⌘K, ⌘Q, ⌘H, ⌘M, ⌃Tab, ⌃⇧Tab,
-  ⌃⌘F, ⌃⌘L and ⇧⌘\. Everything else goes to the machine, including ⌘W, and ⌘K in a
+  ⌃⌘F, ⌃⌘L, ⌃⌘M and ⇧⌘\. Everything else goes to the machine, including ⌘W, and ⌘K in a
   machine's own window, which has no switcher. On Linux and Windows machines the left ⌘ is
   Control and the right ⌘ is Super.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
@@ -96,9 +97,53 @@ to a certificate of yours to avoid that.
   written to a temporary folder on the same disk, marked as quarantined, and only gets its
   name once it's whole. It's never opened. Closing the tab or quitting ends its transfers and
   deletes what they left.
+- **Machine → Use Microphone** (⌃⌘M) sends this Mac's microphone to the machine in front, if
+  its voxl runs with `--microphone-enabled` (see below). One machine has it at a time
+  (`Microphone`). It stays on in another tab or app, and goes off when the machine
+  disconnects, its tab closes, the Mac sleeps or another client takes it. Only the user turns
+  it on: it isn't saved, and doesn't come back after a reconnect. A notice
+  says when it goes on or off, and why if the user didn't do it.
+- `MicrophoneCapture` sends 20 ms Opus packets and follows the default input device. It
+  doesn't use Apple's voice processing, which turned other sound on the Mac down by 8 dB at
+  its lowest setting. So there is no echo cancellation: use headphones for calls.
 - Passwords are in the Keychain. If it can't be read, the app says so and doesn't connect.
   The machine list is in
   `~/Library/Application Support/Voxl/machines.json`.
 - A self-signed certificate (`--tls`) is shown once, then pinned. If it changes, the app
   shows the old and new fingerprints and asks before it sends the password. It also asks
   before a password goes to an unencrypted address, even one that doesn't answer yet.
+
+## The microphone on a Linux machine
+
+voxl writes the sound to a FIFO. PipeWire or PulseAudio has to offer that FIFO to apps as a
+microphone.
+
+1. Add the microphone. On NixOS with PipeWire (`services.pipewire.pulse.enable = true`):
+
+   ```nix
+   services.pipewire.extraConfig.pipewire-pulse."50-voxl-microphone"."pulse.cmd" = [{
+     cmd = "load-module";
+     args = "module-pipe-source source_name=voxl_microphone file=/tmp/voxl-mic.fifo format=s16le rate=48000 channels=1 source_properties=device.description=voxl-microphone";
+   }];
+   ```
+
+   On other systems with PipeWire, put this in
+   `~/.config/pipewire/pipewire-pulse.conf.d/50-voxl-microphone.conf`:
+
+   ```
+   pulse.cmd = [
+     { cmd = "load-module" args = "module-pipe-source source_name=voxl_microphone file=/tmp/voxl-mic.fifo format=s16le rate=48000 channels=1 source_properties=device.description=voxl-microphone" }
+   ]
+   ```
+
+   With PulseAudio, put `load-module` and the same `args`, without quotes, on a line in
+   `~/.config/pulse/default.pa`, after `.include /etc/pulse/default.pa`.
+
+2. Log in again, or run `systemctl --user restart pipewire-pulse` (not tested).
+3. Run voxl as the same user with `--microphone-enabled`. Its log says
+   `microphone: writing to "/tmp/voxl-mic.fifo"`.
+4. Choose `voxl-microphone` as the input in the app or in GNOME's sound settings (not tested),
+   or run `pactl set-default-source voxl_microphone`.
+
+Tested with PipeWire 1.6.6 and WirePlumber 0.5.14, with the file NixOS makes from step 1, but
+not on a whole NixOS machine with GNOME. With PulseAudio 17 only that the microphone appears.
