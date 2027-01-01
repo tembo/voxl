@@ -72,7 +72,8 @@ export const cmd = {
 	audio: (on: boolean) => `au,${on ? 1 : 0}`,
 	mic: (on: boolean) => `mi,${on ? 1 : 0}`,
 	/** Ask for a desktop of this size (dynamic resolution). */
-	resize: (w: number, h: number) => `sz,${w},${h}`,
+	resize: (w: number, h: number, active = false) =>
+		`sz,${w},${h}${active ? ',1' : ''}`,
 	display: (id: number) => `ds,${id}`,
 	keyframe: 'kf',
 	pong: (sent: number) => `po,${sent}`,
