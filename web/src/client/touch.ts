@@ -1,12 +1,14 @@
 // Touch works like a phone's own browser: tap = click, swipe = scroll, long press =
 // right click, long press then move = left-drag (select text, drag things), pinch =
-// zoom the view in or out. The content follows the fingers: one or two fingers move
-// a zoomed-in view, and scroll the desktop once the view reaches its edge.
+// zoom the view in or out, two-finger double-tap = zoom between fitting the desktop
+// and its actual size. The content follows the fingers: one or two fingers move a
+// zoomed-in view, and scroll the desktop once the view reaches its edge. A drag held
+// near the window's edge moves a zoomed-in view that way.
 //
 // Trackpad mode (the toolbar's trackpad button) makes the screen work like a laptop's
 // trackpad instead: one finger moves the cursor from where it is, farther the faster
 // it moves; tap = click and two-finger tap = right click where the cursor is; press
-// and hold, then move = drag. Two fingers and pinch work as above.
+// and hold, then move = drag. Two-finger swipes and pinch work as above.
 import { cmd } from '../protocol';
 import type { App } from './app';
 import type { Zoom } from './zoom';
@@ -20,6 +22,13 @@ const MULTI_TAP_MS = 400;
 const MULTI_TAP_PX = 24;
 /** Trackpad mode: two fingers lifted this soon after landing, without moving, right click. */
 const TWO_TAP_MS = 300;
+/** A two-finger tap this soon (from the last one lifting to the next landing) and this
+ * close (CSS px, between the fingers' centroids) after the last one zooms. */
+const TWO_TAP_PX = 48;
+/** A drag this close (CSS px) to the window's edge moves a zoomed-in view, up to
+ * EDGE_PAN_SPEED CSS px per ms with the finger at the edge itself. */
+const EDGE_PAN = 32;
+const EDGE_PAN_SPEED = 0.8;
 /** Trackpad mode's pointer acceleration: the cursor moves (1 + ACCEL * speed) times as
  * far across the desktop on screen as the finger, speed in CSS px per ms, at most
  * MAX_GAIN times: slow moves are precise, fast ones cross the screen. */
@@ -71,6 +80,7 @@ export function createTouch(app: App, hooks: Hooks) {
 	let startMid: [number, number] = [0, 0];
 	let startSpread = 0;
 	let lastTap = { x: 0, y: 0, t: -Infinity };
+	let lastTwoTap = { x: 0, y: 0, t: -Infinity };
 	/** Scroll velocity in CSS px per ms, and when it was last measured. */
 	let vel: [number, number] = [0, 0];
 	let velT = 0;
@@ -102,6 +112,45 @@ export function createTouch(app: App, hooks: Hooks) {
 	function stopFling() {
 		cancelAnimationFrame(fling);
 		fling = 0;
+	}
+	/** How far (0 to 1) into the edge band `at` is, signed to move the view away from
+	 * that edge (positive moves the content right or down). */
+	const edgeDepth = (at: number, size: number) =>
+		at < EDGE_PAN
+			? (EDGE_PAN - at) / EDGE_PAN
+			: at > size - EDGE_PAN
+				? -(at - (size - EDGE_PAN)) / EDGE_PAN
+				: 0;
+	/** The dragging finger, while edge panning runs. */
+	let edgeAt: { x: number; y: number } | null = null;
+	let edgePan = 0;
+	/** Pan a zoomed-in view while a drag is held near the window's edge, moving the
+	 * pointer along so the drag follows the desktop under the finger. */
+	function startEdgePan(p: { x: number; y: number }) {
+		edgeAt = p;
+		if (edgePan) return;
+		let t = performance.now();
+		const step = (now: number) => {
+			const dt = Math.min(50, now - t);
+			t = now;
+			const vx = edgeAt ? edgeDepth(edgeAt.x, window.innerWidth) : 0,
+				vy = edgeAt ? edgeDepth(edgeAt.y, window.innerHeight) : 0;
+			if (!edgeAt || mode !== 'drag' || trackpad || (!vx && !vy)) {
+				edgePan = 0;
+				return;
+			}
+			const dx = vx * EDGE_PAN_SPEED * dt,
+				dy = vy * EDGE_PAN_SPEED * dt;
+			const [rx, ry] = hooks.zoom.pan(dx, dy);
+			if (rx !== dx || ry !== dy) hooks.moveTo(edgeAt.x, edgeAt.y);
+			edgePan = requestAnimationFrame(step);
+		};
+		edgePan = requestAnimationFrame(step);
+	}
+	function stopEdgePan() {
+		cancelAnimationFrame(edgePan);
+		edgePan = 0;
+		edgeAt = null;
 	}
 	/** Trackpad mode: where the finger was, and when, at the last cursor move. */
 	let last = { x: 0, y: 0, t: 0 };
@@ -196,7 +245,10 @@ export function createTouch(app: App, hooks: Hooks) {
 			send(cmd.button(1, true));
 		}
 		if (mode === 'move' || (mode === 'drag' && trackpad)) glide(p, e.timeStamp);
-		else if (mode === 'drag') hooks.moveTo(p.x, p.y);
+		else if (mode === 'drag') {
+			hooks.moveTo(p.x, p.y);
+			startEdgePan(p);
+		}
 		if (pts.size < 2 && mode !== 'scroll') return;
 		if (mode === 'two') {
 			// A pinch changes the fingers' gap faster than it moves their centroid
@@ -228,6 +280,7 @@ export function createTouch(app: App, hooks: Hooks) {
 	}
 	function up(e: PointerEvent) {
 		if (!pts.delete(e.pointerId)) return;
+		stopEdgePan();
 		if (mode === 'pending') {
 			clearTimeout(timer);
 			if (trackpad) {
@@ -267,6 +320,22 @@ export function createTouch(app: App, hooks: Hooks) {
 			hooks.point();
 			click(3);
 			mode = 'done';
+		} else if (
+			mode === 'two' &&
+			!trackpad &&
+			pts.size === 1 &&
+			e.timeStamp - twoAt < TWO_TAP_MS
+		) {
+			// A two-finger tap: the second in a row zooms at the first one's centroid.
+			const [x, y] = startMid;
+			if (
+				twoAt - lastTwoTap.t < MULTI_TAP_MS &&
+				Math.hypot(x - lastTwoTap.x, y - lastTwoTap.y) < TWO_TAP_PX
+			) {
+				hooks.zoom.toggle(lastTwoTap.x, lastTwoTap.y);
+				lastTwoTap.t = -Infinity;
+			} else lastTwoTap = { x, y, t: e.timeStamp };
+			mode = 'done';
 		} else if (mode === 'two' || mode === 'scroll' || mode === 'pinch') {
 			if (
 				mode === 'scroll' &&
@@ -281,6 +350,7 @@ export function createTouch(app: App, hooks: Hooks) {
 	}
 	function cancel(e: PointerEvent) {
 		clearTimeout(timer);
+		stopEdgePan();
 		if (mode === 'drag') send(cmd.button(1, false));
 		pts.delete(e.pointerId);
 		mode = pts.size ? 'done' : null;
@@ -289,6 +359,7 @@ export function createTouch(app: App, hooks: Hooks) {
 	function setTrackpad(on: boolean) {
 		trackpad = on;
 		clearTimeout(timer);
+		stopEdgePan();
 		if (mode === 'drag') send(cmd.button(1, false));
 		mode = pts.size ? 'done' : null;
 	}

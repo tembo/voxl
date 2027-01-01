@@ -1,9 +1,11 @@
 // The on-screen keyboard on touch devices: opening and closing it, the row of keys
-// phone keyboards lack, and keeping the spot being typed at in view.
+// phone keyboards lack, and keeping the spot being typed at in view, zoomed in to the
+// desktop's actual size if the view shows it smaller.
 import type { App } from './app';
 import { el } from './app';
 import type { setupKeyboard } from './keyboard';
 import { shiftIntoView } from './viewport';
+import type { Zoom } from './zoom';
 
 /** The page doesn't know where the desktop's text fields are, so it keeps this much
  * around the last tap in view (CSS px). */
@@ -14,7 +16,8 @@ const BELOW_TAP = 40;
 
 export function setupTouchKeyboard(
 	app: App,
-	keys: ReturnType<typeof setupKeyboard>
+	keys: ReturnType<typeof setupKeyboard>,
+	zoom: Zoom
 ) {
 	const { kbd, surface, tools, desk } = app;
 	const row = el('touch-keys');
@@ -27,6 +30,8 @@ export function setupTouchKeyboard(
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
 	let keyboardUp = false;
 	let back: CloseWatcher | undefined;
+	/** zoom.changes() when opening the keyboard zoomed in; null if it didn't. */
+	let zoomedAt: number | null = null;
 
 	function layout() {
 		if (row.hidden) return;
@@ -71,6 +76,7 @@ export function setupTouchKeyboard(
 
 	function open() {
 		if (app.readOnly || !desk.w) return;
+		const opening = row.hidden;
 		row.hidden = false;
 		tools.hidden = true;
 		visible?.disconnect();
@@ -82,12 +88,23 @@ export function setupTouchKeyboard(
 		}
 		// Before focusing: focus is what makes the browser scroll to kbd.
 		layout();
-		if (!keys.focusSoft()) close();
+		if (!keys.focusSoft()) return close();
+		if (opening) zoomToTap();
+	}
+	/** Zoom in on the last tap, so what's typed there can be read. */
+	function zoomToTap() {
+		const box = surface.getBoundingClientRect();
+		const x = box.left + last.x * box.width,
+			y = box.top + last.y * box.height;
+		if (zoom.zoomIn(x, y, layout)) zoomedAt = zoom.changes();
 	}
 	function close() {
 		back?.destroy();
 		back = undefined;
 		keyboardUp = false;
+		// Zoom back out, unless the user zoomed since.
+		if (zoomedAt !== null && zoomedAt === zoom.changes()) zoom.fit();
+		zoomedAt = null;
 		if (!row.hidden) {
 			row.hidden = true;
 			tools.hidden = false;

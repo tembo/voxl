@@ -430,10 +430,13 @@ localhost:
 
 Phones and tablets get touch input: tap to click, swipe to scroll, long press to right
 click, long press then move to drag or select, and pinch to zoom (Reset fits the desktop
-again).
+again). A two-finger double-tap zooms in to the desktop's actual size around the fingers,
+or back out to fit. Holding a drag near the screen's edge moves a zoomed-in view that
+way, and the browser remembers the zoom for the next visit.
 
 The toolbar's keyboard button opens the on-screen keyboard and keeps the spot you last
-tapped in view. The row above it has Esc, Tab, arrows, Copy and a Ctrl key for the next key;
+tapped in view, zoomed in to the desktop's actual size if the view shows it smaller (hiding
+the keyboard zooms back out, unless you zoomed since). The row above it has Esc, Tab, arrows, Copy and a Ctrl key for the next key;
 its last button hides both. In an iframe, Android's Back hides the keyboard and a second
 Back hides the row. After a drag or a double-tap, the toolbar offers Copy, which depends on
 the browser's clipboard permissions.
