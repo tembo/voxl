@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Gdi::{
-    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_FULLSCREEN, DEVMODEW,
+    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_FULLSCREEN, CDS_TYPE, DEVMODEW,
     DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
     ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
 };
@@ -42,6 +42,9 @@ pub struct Screen {
     modes: Vec<DEVMODEW>,
     max: (u32, u32),
     current: (u32, u32),
+    /// Size of the display's own mode, as voxl found it.
+    original: (u32, u32),
+    resized: bool,
 }
 
 unsafe impl Send for Screen {}
@@ -105,6 +108,8 @@ impl Screen {
         );
         Ok(Screen {
             current: size(&cur),
+            original: size(&cur),
+            resized: false,
             device,
             modes,
             max,
@@ -133,14 +138,36 @@ impl Screen {
             .find(|m| size(m) == want)
             .ok_or("no such mode")?;
         m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        self.set(Some(&m), CDS_FULLSCREEN, want)?;
+        self.resized = true;
+        log::info!("display set to {}x{}", want.0, want.1);
+        Ok(())
+    }
+
+    /// Whether the display is in a mode `resize` chose rather than its own.
+    pub fn resized(&self) -> bool {
+        self.resized
+    }
+
+    /// Back to the display's own mode (the registry's, as when voxl exits).
+    pub fn restore(&mut self) -> Result<(), String> {
+        if self.resized {
+            // No mode and no flags: Windows' way back after a temporary change.
+            self.set(None, CDS_TYPE(0), self.original)?;
+            self.resized = false;
+            log::info!("display back to its own mode");
+        }
+        Ok(())
+    }
+
+    fn set(
+        &mut self,
+        mode: Option<*const DEVMODEW>,
+        flags: CDS_TYPE,
+        want: (u32, u32),
+    ) -> Result<(), String> {
         let r = unsafe {
-            ChangeDisplaySettingsExW(
-                PCWSTR(self.device.as_ptr()),
-                Some(&m),
-                None,
-                CDS_FULLSCREEN,
-                None,
-            )
+            ChangeDisplaySettingsExW(PCWSTR(self.device.as_ptr()), mode, None, flags, None)
         };
         if r != DISP_CHANGE_SUCCESSFUL {
             return Err(format!("ChangeDisplaySettingsEx: {}", r.0));
@@ -151,7 +178,6 @@ impl Screen {
             std::thread::sleep(Duration::from_millis(20));
         }
         self.current = want;
-        log::info!("display set to {}x{}", want.0, want.1);
         Ok(())
     }
 }
