@@ -12,7 +12,7 @@ RATE, BEAT, LENGTH = 48000, 0.6, 9.6
 N, TAIL = int(RATE * LENGTH), RATE * 4
 ICON = 12 * BEAT
 rng = np.random.default_rng(7)
-dry, wet, echo, held = (np.zeros((N + TAIL, 2)) for _ in range(4))
+dry, wet, held = (np.zeros((N + TAIL, 2)) for _ in range(3))
 
 
 def hz(name):
@@ -36,91 +36,82 @@ def band(x, low, high):
     return np.fft.irfft(np.fft.rfft(x) / np.sqrt((1 + (low / f) ** 4) * (1 + (f / high) ** 4)), len(x))
 
 
-def pluck(freq, bright):
-    """A muted string: its overtones die sooner than its root. `bright` is from 0 to 1."""
-    t = times(1.1)
-    out = sum(np.sin(2 * np.pi * freq * k * t) * np.exp(-t * (4 + k * (7 - 3 * bright))) / k ** (2.1 - 0.8 * bright) for k in range(1, 9))
-    return out * np.minimum(t / 0.004, 1) * np.minimum((1.1 - t) / 0.1, 1)
-
-
-def pad(freq, seconds, rise, fall, bright):
+def strings(freq, seconds, rise, fall, bright):
+    """Several bowed strings, each a little out of tune and moving a little on its own."""
     t = times(seconds)
-    out = sum(np.sin(2 * np.pi * freq * (1 + d) * k * t + rng.uniform(0, 6.28)) * bright ** (k - 1) / k
-              for d in (-0.0022, 0.0004, 0.0026) for k in range(1, 7))
-    return out / 3 * np.sin(np.clip(t / rise, 0, 1) * np.clip((seconds - t) / fall, 0, 1) * np.pi / 2) ** 2
+    out = np.zeros(len(t))
+    for cents in (-7, -3, 2, 6):
+        drift = 0.0012 * np.sin(2 * np.pi * rng.uniform(3.8, 4.8) * t + rng.uniform(0, 6.28)) * np.minimum(t / 1.2, 1)
+        phase = 2 * np.pi * np.cumsum(freq * 2 ** (cents / 1200) * (1 + drift)) / RATE + rng.uniform(0, 6.28)
+        out += sum(np.sin(k * phase) / k * np.exp(-freq * k / bright) for k in range(1, 13))
+    return out / 4 * np.sin(np.clip(t / rise, 0, 1) * np.clip((seconds - t) / fall, 0, 1) * np.pi / 2) ** 2
 
 
-def kick():
+def piano(freq, seconds=3.5):
+    """A low, felted piano note: overtones a little sharp, and gone before the root."""
+    t = times(seconds)
+    out = sum(np.sin(2 * np.pi * freq * k * np.sqrt(1 + 0.0004 * k * k) * t) * np.exp(-t * (0.9 + 0.8 * k)) / k ** 1.5 for k in range(1, 10))
+    return out * np.minimum(t / 0.008, 1) * np.minimum((seconds - t) / 0.3, 1)
+
+
+def pulse(freq, bright):
+    """A short, damped stroke on a low string."""
     t = times(0.5)
-    body = np.sin(2 * np.pi * (49 * t + 2.6 * (1 - np.exp(-t * 32))))
-    return np.tanh(1.6 * body * np.exp(-t * 9)) * np.minimum(t / 0.003, 1) * np.minimum((0.5 - t) / 0.1, 1)
+    out = sum(np.sin(2 * np.pi * freq * k * t) / k * np.exp(-freq * k / bright) for k in range(1, 12))
+    return out * np.exp(-t * 11) * np.minimum(t / 0.012, 1) * np.minimum((0.5 - t) / 0.1, 1)
 
 
-def brush(decay, low, high):
-    t = times(0.25)
-    return band(rng.standard_normal(len(t)) * np.exp(-t / decay) * np.minimum(t / 0.002, 1), low, high)
+def hit():
+    """A deep drum, far away."""
+    t = times(1.8)
+    body = np.sin(2 * np.pi * (41.2 * t + 1.5 * (1 - np.exp(-t * 18)))) + 0.35 * np.sin(2 * np.pi * (82.4 * t + 1.5 * (1 - np.exp(-t * 18)))) * np.exp(-t * 4)
+    skin = band(rng.standard_normal(len(t)) * np.exp(-t * 28), 60, 420)
+    return (body * np.exp(-t * 3.2) + 1.2 * skin) * np.minimum(t / 0.005, 1) * np.minimum((1.8 - t) / 0.3, 1)
 
 
-# E minor, and never quite settled: the last chord leaves out its third.
+# E minor, low and slow. The top voice only ever goes down, until the icon, where it's an open
+# fifth: neither major nor minor.
 bars = [
-    ("E2", ["G3", "B3", "F#4"], ["E4", "B4", "F#4", "G4", "D5", "B4"]),
-    ("C2", ["G3", "B3", "E4"], ["E4", "B4", "G4", "D5", "E5", "B4"]),
-    ("A2", ["G3", "C4", "E4"], ["E4", "C5", "G4", "B4", "E5", "G5"]),
-    ("E2", ["B3", "E4", "F#4"], []),
+    ("E2", ["E3", "B3"], "B3"),
+    ("C2", ["E3", "G3", "B3"], "A3"),
+    ("A1", ["E3", "A3", "C4"], "G3"),
+    ("E2", ["E3", "B3", "E4"], "E3"),
 ]
-for bar, (root, chord, tune) in enumerate(bars):
+for bar, (root, chord, top) in enumerate(bars):
     start, last = bar * 4 * BEAT, bar == 3
+    long, rise, fall = (2.4, 0.12, 2.0) if last else (2.9, 1.1 if bar == 0 else 0.5, 0.6)
     for i, name in enumerate(chord):
-        rise = 0.05 if last else 0.9 if bar == 0 else 0.35
-        put(held, start, pad(hz(name), 2.4 if last else 2.9, rise, 2.2 if last else 0.6, 0.3 + 0.1 * bar), 0.052, (i - 1) * 0.5)
-    # The bass has overtones, so that it's there on a phone too.
-    put(held, start, pad(hz(root), 2.4 if last else 2.5, 0.03 if last or bar else 0.5, 2.1 if last else 0.3, 0.5), 0.15)
-    # The string, off the beat: sixteenths 0, 3, 6, 8, 11 and 14, opening up as it goes.
-    for i, (name, step) in enumerate(zip(tune, (0, 3, 6, 8, 11, 14))):
-        sound, pan = pluck(hz(name), 0.25 * bar + 0.04 * i), 0.35 * (-1) ** i
-        level = (0.085, 0.11, 0.13)[bar] * (1 if step % 4 == 0 else 0.8)
-        put(dry, start + step * BEAT / 4, sound, level, pan)
-        put(echo, start + step * BEAT / 4, sound, level, -pan)
+        put(held, start, strings(hz(name), long, rise, fall, 500 + 250 * bar), 0.07 + 0.012 * bar, (i - 1) * 0.45)
+    put(held, start, strings(hz(root), long, rise, fall, 420), 0.15)
+    for bus, level in ((dry, 0.10), (wet, 0.10)):
+        put(bus, start, piano(hz(top)), level, 0.12)
+        put(bus, start, piano(hz(top) / 2), level * 0.8, -0.12)
 
-# The beat comes in with the second shot, and leaves the last moment before the icon empty.
-beats = [4, 5, 6, 7, 8, 9, 10]
-for b in beats + [12]:
-    put(dry, b * BEAT, kick(), 0.24 if b != 12 else 0.3)
-for b in np.arange(4, 11, 0.5):
-    put(dry, b * BEAT, brush(0.018 if b % 1 else 0.008, 5000, 11000), 0.05 if b % 1 else 0.022, 0.2)
-for b in (5, 7, 9):
-    put(dry, b * BEAT, brush(0.035, 900, 3200), 0.07, -0.1)
-    put(wet, b * BEAT, brush(0.035, 900, 3200), 0.07, -0.1)
-# A breath that rises into the icon.
-t = times(2 * BEAT)
-put(wet, ICON - 2 * BEAT, band(rng.standard_normal(len(t)), 400, 2600) * (t / t[-1]) ** 3 * np.minimum((t[-1] - t) / 0.02, 1), 0.05)
-for i, name in enumerate(["E4", "B4", "F#5"]):
-    put(dry, ICON + 0.012 * i, pluck(hz(name), 0.6), 0.12, (i - 1) * 0.4)
-    put(wet, ICON + 0.012 * i, pluck(hz(name), 0.6), 0.16, (i - 1) * 0.4)
+# An even pulse under it, nearer with each bar. It stops just before the icon.
+for n in range(4, 22):
+    root = bars[n // 8][0]
+    freq = hz(root) * (2 if root == "A1" else 1)
+    put(dry, n * BEAT / 2, pulse(freq, 300 + 45 * n), (0.05 + 0.006 * n) * (1 if n % 2 == 0 else 0.72))
 
-# What's held gives way to each beat.
-clock = np.arange(N + TAIL) / RATE
-for b in beats:
-    since = clock - b * BEAT
-    held *= (1 - 0.5 * np.where(since >= 0, np.exp(-since / 0.13), np.clip(1 + since / 0.01, 0, 1)))[:, None]
+# One hit for each cut, a light one for the overview and the last for the icon.
+for at, level in ((4 * BEAT, 0.17), (7 * BEAT, 0.14), (9 * BEAT, 0.10), (ICON, 0.24)):
+    put(dry, at, hit(), level)
+    put(wet, at, hit(), level * 0.5)
+# What's under it all swells into the icon.
+t = times(3 * BEAT)
+swell = (t / t[-1]) ** 2.5 * np.minimum((t[-1] - t) / 0.03, 1)
+put(wet, ICON - 3 * BEAT, band(rng.standard_normal(len(t)), 90, 700) * swell, 0.10)
 
-# Echoes three sixteenths apart, each one darker and on the other side.
-for n in range(1, 5):
-    gap = round(n * 0.75 * BEAT * RATE)
-    side = echo if n % 2 else echo[:, ::-1]
-    for c in (0, 1):
-        dry[gap:, c] += band(side[:-gap, c], 200, 3200 / n) * 0.42 ** n
-
-room = times(2.6)
+room = times(3.5)
 size = 2 ** int(np.ceil(np.log2(N + TAIL + len(room))))
 mix = dry + held
 for c in (0, 1):
-    tail = band(rng.standard_normal(len(room)) * np.exp(-room * 2.6) * np.minimum(room / 0.015, 1), 180, 3800)
+    tail = band(rng.standard_normal(len(room)) * np.exp(-room * 1.9) * np.minimum(room / 0.015, 1), 140, 2400)
     tail /= np.sqrt(np.sum(tail ** 2))
     sent = wet[:, c] + 0.35 * dry[:, c] + 0.3 * held[:, c]
     mix[:, c] += 0.55 * np.fft.irfft(np.fft.rfft(sent, size) * np.fft.rfft(tail, size), size)[:N + TAIL]
 
-mix = np.stack([band(mix[:, c], 32, 12000) for c in (0, 1)], 1)[:N]
+mix = np.stack([band(mix[:, c], 30, 7000) for c in (0, 1)], 1)[:N]
 mix *= (np.minimum(np.arange(N) / (0.02 * RATE), 1) * np.sin(np.clip((N - 1 - np.arange(N)) / (0.9 * RATE), 0, 1) * np.pi / 2) ** 2)[:, None]
 mix *= 10 ** (-5 / 20) / np.abs(mix).max()
 with wave.open(sys.argv[1], "wb") as out:
