@@ -1,5 +1,5 @@
 // The quieter film: the same performance as in film.js, seen only from up close. Three held shots
-// at one angle, in black and white, with little in focus. The last one comes flat and sharp as
+// at one angle, with one thing in focus and in full colour. The last one comes flat and sharp as
 // the icon. Every shot plays a stretch of film.js, so `u` is the time over there.
 import * as film from './film.js';
 const { at, lerp, part, smooth, swift } = film;
@@ -13,7 +13,7 @@ const tilt = { pitch: 46, yaw: -21 };
 // overview and the icon are on the beats of music.py: 0.6 s each, four to a bar.
 const shots = [
   // A command, typed and run.
-  { t0: 0, t1: 2.4, from: 0.3, a: [404, 352, 3.15], b: [416, 350, 3.4], sharp: { x: 236, y: 330, w: 330, h: 74 } },
+  { t0: 0, t1: 2.4, from: 0.3, a: [488, 346, 3.15], b: [496, 344, 3.4], sharp: { x: 236, y: 330, w: 330, h: 74 } },
   // Another tab, and with it another machine.
   { t0: 2.4, t1: 4.2, from: 3.1, a: [440, 124, 3.9], b: [448, 120, 4.2], sharp: { x: 304, y: 6, w: 147, h: 28 } },
   // Its model turns, all machines show, and they go into the icon.
@@ -100,43 +100,47 @@ function soften(image, sigma, count, size, next, step) {
 }
 
 const most = 30, blurs = [0];
-for (let b = 0.7; blurs.at(-1) < most; b *= 1.4) blurs.push(Math.min(b, most));
+for (let b = 0.7; blurs.at(-1) < most; b *= 1.5) blurs.push(Math.min(b, most));
 
-/** Done once to the finished mean of a frame: everything gets softer the further it is from what's in
- *  focus, measured on the tilted window, and the colour goes. It ends as the icon comes together,
- *  which has no colour either. */
+/** Done once to the finished mean of a frame: everything gets softer and paler the further it is
+ *  from what's in focus, measured on the tilted window. It ends as the icon comes together. */
 export function develop(seen, t) {
-  const open = 1 - clear(t), colour = part(time(t), at.stack + 0.85, at.stack + 1.05);
-  if (colour === 1) return seen;
-  const count = width * height, grey = new Float32Array(count), n = 3;
-  for (let i = 0, o = 0; i < count; i++, o += n) grey[i] = 0.2126 * seen[o] + 0.7152 * seen[o + 1] + 0.0722 * seen[o + 2];
+  const open = 1 - clear(t);
+  if (open === 0) return seen;
+  const count = width * height, n = 3;
 
   // How soft each pixel is, as a place between two of `blurs`.
-  const [a, b, c, d, e, f] = angle(t), det = a * d - b * c, [left, top, right, bottom] = focus(t), soft = new Float32Array(count);
+  const [a, b, c, d, e, f] = angle(t), det = a * d - b * c, [left, top, right, bottom] = focus(t), soft = new Float32Array(count), colour = new Float32Array(count);
   let softest = 0;
   for (let y = 0, i = 0; y < height; y++) for (let x = 0; x < width; x++, i++) {
     const px = (d * (x + 0.5 - e) - c * (y + 0.5 - f)) / det, py = (a * (y + 0.5 - f) - b * (x + 0.5 - e)) / det;
     const away = Math.hypot(Math.max(left - px, px - right, 0), Math.max(top - py, py - bottom, 0));
     const blur = most * open * smooth(part(away, 0, 680));
+    colour[i] = 1 - 0.45 * blur / most;
     let k = 0;
     while (k < blurs.length - 2 && blurs[k + 1] < blur) k++;
     soft[i] = k + (blur ** 2 - blurs[k] ** 2) / (blurs[k + 1] ** 2 - blurs[k] ** 2);
     if (soft[i] > softest) softest = soft[i];
   }
-  const mean = new Float32Array(count);
-  for (let k = 0; k < softest + 1 && k < blurs.length; k++) {
-    if (k > 0) {
-      const more = Math.sqrt((blurs[k] ** 2 - blurs[k - 1] ** 2) / 3);
-      soften(grey, more, height, width, width, 1);
-      soften(grey, more, width, height, 1, width);
+  const means = [0, 1, 2].map((channel) => {
+    const image = new Float32Array(count), mean = new Float32Array(count);
+    for (let i = 0, o = channel; i < count; i++, o += n) image[i] = seen[o];
+    for (let k = 0; k < softest + 1 && k < blurs.length; k++) {
+      if (k > 0) {
+        const more = Math.sqrt((blurs[k] ** 2 - blurs[k - 1] ** 2) / 3);
+        soften(image, more, height, width, width, 1);
+        soften(image, more, width, height, 1, width);
+      }
+      for (let i = 0; i < count; i++) { const w = 1 - Math.abs(soft[i] - k); if (w > 0) mean[i] += w * image[i]; }
     }
-    for (let i = 0; i < count; i++) { const w = 1 - Math.abs(soft[i] - k); if (w > 0) mean[i] += w * grey[i]; }
-  }
+    return mean;
+  });
   const out = new Float32Array(seen.length);
   for (let i = 0, o = 0; i < count; i++) {
+    const grey = 0.2126 * means[0][i] + 0.7152 * means[1][i] + 0.0722 * means[2][i];
     // A little noise, the same in every frame, keeps the soft parts from showing bands.
     const noise = (grain[i] - 0.5) * open;
-    for (let k = 0; k < n; k++, o++) out[o] = noise + lerp(mean[i], seen[o], colour);
+    for (let k = 0; k < n; k++, o++) out[o] = noise + lerp(grey, means[k][i], colour[i]);
   }
   return out;
 }
