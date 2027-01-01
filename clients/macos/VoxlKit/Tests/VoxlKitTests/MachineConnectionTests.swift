@@ -54,6 +54,13 @@ import VoxlProtocol
             if let last = state.withLock({ $0.sockets.last }) { send(text, over: last) }
         }
 
+        func sendBinary(_ data: Data) {
+            guard let last = state.withLock({ $0.sockets.last }) else { return }
+            let context = NWConnection.ContentContext(
+                identifier: "binary", metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
+            last.send(content: data, contentContext: context, completion: .idempotent)
+        }
+
         private func send(_ text: String, over socket: NWConnection) {
             let context = NWConnection.ContentContext(
                 identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
@@ -201,5 +208,35 @@ import VoxlProtocol
         let second = try #require(await next.next())
         await connection.stop()
         #expect(ended.withLock { $0 } == [first, second])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func remoteClipboardTextAndImageArriveAsEventsInOrder() async throws {
+        let server = try Server(hello: Self.hello)
+        let client = await Client(try await server.machine(), video: true, timeout: .seconds(30))
+        _ = try await client.nextStream()
+
+        let png = Data([
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+            0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+            0x42, 0x60, 0x82,
+        ])
+        server.send(#"{"t":"clip","d":"copied on remote"}"#)
+        server.sendBinary(Data([0x04]) + png)
+
+        var received: [ClipboardItem] = []
+        for await event in client.connection.events {
+            if case .clipboard(let item) = event {
+                received.append(item)
+                if received.count == 2 { break }
+            }
+        }
+        #expect(received == [.text("copied on remote"), .png(png)])
+        await client.connection.stop()
     }
 }

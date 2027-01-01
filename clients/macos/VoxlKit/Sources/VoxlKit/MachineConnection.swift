@@ -40,6 +40,7 @@ public actor MachineConnection {
         /// Video starts over; pictures of earlier streams are out of date.
         case stream(UInt64)
         case cursor(CursorImage)
+        case clipboard(ClipboardItem)
     }
 
     /// State changes and everything but video, in order.
@@ -313,7 +314,11 @@ public actor MachineConnection {
             publish.yield(.cursor(image))
         case .close:
             lost()
-        case .clipboard, .clipboardImage, .audio:
+        case .clipboard(let text):
+            publish.yield(.clipboard(.text(text)))
+        case .clipboardImage(let png):
+            publish.yield(.clipboard(.png(png)))
+        case .audio:
             break  // Not in this version yet.
         }
     }

@@ -74,7 +74,11 @@ to a certificate of yours to avoid that.
   Control and the right ⌘ is Super.
 - With the stream focused, left ⌘V or Edit → Paste sends Mac text or an image to the
   remote clipboard and pastes it. Use left ⌘⇧V in Linux terminals. Control shortcuts use
-  the remote clipboard directly. The app does not sync the Mac clipboard in the background.
+  the remote clipboard directly. The app does not read the Mac clipboard in the background.
+- Text or PNG images copied on the remote desktop update the Mac clipboard only while that
+  machine is focused (plus a one-second handoff window if you switch to another Mac app right
+  after copying, as long as the Mac clipboard hasn't changed). Hidden tabs, unfocused
+  windows and the live grid never touch the Mac clipboard.
 - Files and folders dropped on a machine's picture are sent to it (`DropHost`, `Transfers`).
   On Linux/X11 the app under the pointer gets them, and a copy stays in the upload folder. On
   macOS and Windows, and for folders or more than 256 files, they are only saved in the upload
