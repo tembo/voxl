@@ -98,12 +98,14 @@ import VoxlProtocol
         }
     }
 
-    private func wait(_ what: Comment, for condition: () async -> Bool) async throws {
-        for _ in 0..<500 {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
+    /// Notes when a connection is lost. The server only sees the next one after a probe of five
+    /// seconds, so counting those doesn't show it in time.
+    private final class Losses: Sendable {
+        private let count = Mutex(0)
+        var isEmpty: Bool { count.withLock { $0 == 0 } }
+        init(of client: Client) {
+            Task { for await case .state(.reconnecting) in client.connection.events { count.withLock { $0 += 1 } } }
         }
-        Issue.record(what)
     }
 
     /// Tries `attempt` with a timeout its first steps have to beat. Only a busy Mac is too slow
@@ -116,7 +118,7 @@ import VoxlProtocol
     @Test(.timeLimit(.minutes(1))) func aServerThatSaysNothingIsTriedAgain() async throws {
         let server = try Server(hello: nil)
         let client = await Client(try await server.machine(), video: true, timeout: .milliseconds(300))
-        try await wait("no second try") { server.connections >= 2 }
+        while server.connections < 2 { try await Task.sleep(for: .milliseconds(10)) }
         await client.connection.stop()
     }
 
@@ -133,18 +135,24 @@ import VoxlProtocol
         try await inTime { timeout in
             let server = try Server(hello: Self.hello), machine = try await server.machine()
             let start = ContinuousClock.now
-            let client = await Client(machine, video: false, timeout: timeout)
+            let client = await Client(machine, video: false, timeout: timeout), losses = Losses(of: client)
             let first = try await client.nextStream()
             guard start.duration(to: .now) < timeout else {
                 await client.connection.stop()
                 return false
             }
             try await Task.sleep(for: timeout * 3)
-            #expect(server.connections == 1)
+            #expect(losses.isEmpty)
 
+            let show = ContinuousClock.now
             await client.connection.setVideo(true)
             let shown = try await client.nextStream()
-            #expect(shown.id > first.id, "showing it again starts a stream")
+            let connections = server.connections
+            guard show.duration(to: .now) < timeout else {
+                await client.connection.stop()
+                return false
+            }
+            #expect(connections == 1 && shown.id > first.id, "showing it starts a stream, on the same connection")
             _ = try await client.nextStream()
             #expect(server.connections >= 2, "no picture came, so it's tried again")
             await client.connection.stop()
@@ -156,7 +164,7 @@ import VoxlProtocol
         try await inTime { timeout in
             let server = try Server(hello: Self.hello), machine = try await server.machine()
             let start = ContinuousClock.now
-            let client = await Client(machine, video: true, timeout: timeout)
+            let client = await Client(machine, video: true, timeout: timeout), losses = Losses(of: client)
             let first = try await client.nextStream()
             await client.connection.presented(stream: first.id)
             guard start.duration(to: .now) < timeout else {
@@ -164,7 +172,7 @@ import VoxlProtocol
                 return false
             }
             try await Task.sleep(for: timeout * 3)
-            #expect(server.connections == 1)
+            #expect(losses.isEmpty)
 
             // The desktop is resized, and a picture from before that doesn't count.
             let resize = ContinuousClock.now
@@ -200,33 +208,36 @@ import VoxlProtocol
 
     @Test(.timeLimit(.minutes(1)), arguments: [0, 1])
     func anIncompleteFirstDrawKeepsTheTimeoutArmed(stripes: Int) async throws {
-        try await inTime { timeout in
-            let server = try Server(hello: #"{"t":"hello","w":640,"h":480,"stripes":[[0,240],[240,240]]}"#)
-            let machine = try await server.machine(), start = ContinuousClock.now
-            let client = await Client(machine, video: true, timeout: timeout)
+        let hello = #"{"t":"hello","w":640,"h":480,"stripes":[[0,240],[240,240]]}"#
+        /// What the renderer does when draws are over, each with so many of the two stripes.
+        func draw(_ stream: VideoStream, _ draws: [Int], for client: Client) async {
             var canvas = StreamCanvas<Int>()
-            /// What the renderer does when a draw is over.
-            func draw(_ stream: VideoStream, stripes: Int) async {
-                canvas.begin(stream)
-                for i in 0..<2 { canvas.add(i, stripe: i, stream: stream.id) }
-                if canvas.drew(stream: stream.id, stripes: stripes, completed: true) == .presented {
-                    await client.connection.presented(stream: stream.id)
-                }
+            canvas.begin(stream)
+            for i in 0..<2 { canvas.add(i, stripe: i, stream: stream.id) }
+            for stripes in draws where canvas.drew(stream: stream.id, stripes: stripes, completed: true) == .presented {
+                await client.connection.presented(stream: stream.id)
             }
-            await draw(try await client.nextStream(), stripes: stripes)
-            // Never whole, so the connection is tried again. The next one gets there in time.
-            let second = try await client.nextStream()
-            await draw(second, stripes: stripes)
-            await draw(second, stripes: 2)
-            let connections = server.connections
-            // The first connection used up one timeout, and the second can't have yet.
-            guard start.duration(to: .now) < timeout * 2 else {
+        }
+        // Never whole, so the connection is tried again.
+        let server = try Server(hello: hello)
+        let client = await Client(try await server.machine(), video: true, timeout: .milliseconds(400))
+        await draw(try await client.nextStream(), [stripes], for: client)
+        _ = try await client.nextStream()
+        #expect(server.connections >= 2)
+        await client.connection.stop()
+
+        // Whole in time, after the same incomplete draw.
+        try await inTime { timeout in
+            let server = try Server(hello: hello), machine = try await server.machine()
+            let start = ContinuousClock.now
+            let client = await Client(machine, video: true, timeout: timeout), losses = Losses(of: client)
+            await draw(try await client.nextStream(), [stripes, 2], for: client)
+            guard start.duration(to: .now) < timeout else {
                 await client.connection.stop()
                 return false
             }
-            #expect(connections == 2)
             try await Task.sleep(for: timeout * 3)
-            #expect(server.connections == 2)
+            #expect(losses.isEmpty)
             await client.connection.stop()
             return true
         }

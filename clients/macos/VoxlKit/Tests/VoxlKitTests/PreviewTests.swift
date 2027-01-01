@@ -148,14 +148,17 @@ import VoxlProtocol
             let connection = await connect(machine, timeout: timeout)
             await connection.setPreview(true)
             try await wait("no video") { server.video.last == true }
-            let isInTime = start.duration(to: .now) < timeout
-            if isInTime {
-                try await Task.sleep(for: timeout * 6)
-                #expect(server.connections == 1)
+            guard start.duration(to: .now) < timeout else {
+                await connection.stop()
+                timeout *= 2
+                continue
             }
+            try await Task.sleep(for: timeout * 6)
+            #expect(server.connections == 1)
             await connection.stop()
-            if isInTime { return }
-            timeout *= 2
+            // Connecting again would only show seconds later, but losing it shows at once.
+            for await case .state(.reconnecting) in connection.events { Issue.record("lost") }
+            return
         }
     }
 
