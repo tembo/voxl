@@ -2,6 +2,7 @@ import AVFAudio
 import AudioToolbox
 import Foundation
 import Synchronization
+import VoxlProtocol
 
 /// Voxl sends one raw stereo Opus packet per 10 ms, without a container.
 final class OpusDecoder {
@@ -19,16 +20,13 @@ final class OpusDecoder {
         guard !bytes.isEmpty, bytes.count <= 4000,
               let pcm = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: 960) else { return nil }
         // The converter can ask for more input while filling a single PCM buffer.
-        let supplied = Mutex(false)
+        nonisolated(unsafe) var isSupplied = false
         let status = converter.convert(to: pcm, error: nil) { [input = converter.inputFormat] _, status in
-            let first = supplied.withLock { sent in
-                defer { sent = true }
-                return !sent
-            }
-            guard first else {
+            guard !isSupplied else {
                 status.pointee = .noDataNow
                 return nil
             }
+            isSupplied = true
             let packet = AVAudioCompressedBuffer(
                 format: input, packetCapacity: 1, maximumPacketSize: bytes.count)
             bytes.copyBytes(to: packet.data.assumingMemoryBound(to: UInt8.self), count: bytes.count)
@@ -44,44 +42,114 @@ final class OpusDecoder {
     }
 }
 
-/// The serial queue owns the decoder, engine and player. Device startup must never
-/// block the connection queue or delay the video and keyboard.
+/// The Mac's sound output, from when it starts until it's stopped or stops by itself: the
+/// device went away or changed, or the Mac slept.
+final class SoundOutput {
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let unheard = Counter()
+
+    init(_ format: AVAudioFormat) throws {
+        // Without a device the rate is 0, and connecting to that raises an exception.
+        guard engine.outputNode.outputFormat(forBus: 0).sampleRate > 0 else {
+            throw CocoaError(.featureUnsupported)
+        }
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        try engine.start()
+        player.play()
+    }
+
+    deinit {
+        player.stop()
+        engine.stop()
+    }
+
+    var isRunning: Bool { engine.isRunning && player.isPlaying }
+    /// How many packets haven't been heard yet.
+    var queued: Int { unheard.value }
+
+    func play(_ pcm: AVAudioPCMBuffer, packets: Int = 1) {
+        unheard.add(packets)
+        player.scheduleBuffer(pcm, completionCallbackType: .dataRendered) { [unheard] _ in unheard.add(-packets) }
+    }
+}
+
+private final class Counter: Sendable {
+    private let count = Atomic(0)
+    var value: Int { count.load(ordering: .relaxed) }
+    func add(_ n: Int) { count.add(n, ordering: .relaxed) }
+}
+
+/// Plays one machine's sound. The serial queue owns the decoder and the output. Device startup
+/// must never block the connection queue or delay the video and keyboard.
 final class StreamAudio: @unchecked Sendable {
     private let queue = DispatchQueue(label: "voxl.audio", qos: .userInitiated)
-    private let slots = DispatchSemaphore(value: 12)
+    private let waiting = Counter()
+    private let open: (AVAudioFormat) throws -> SoundOutput
+    private let retryDelay: Duration
     private var decoder: OpusDecoder?
-    private var engine: AVAudioEngine?
-    private var player: AVAudioPlayerNode?
+    private var output: SoundOutput?
+    private var pacer = SoundPacer()
+    /// The output didn't start: it isn't tried again before this.
+    private var retry: ContinuousClock.Instant?
+
+    init(
+        retryDelay: Duration = .seconds(1),
+        open: @escaping (AVAudioFormat) throws -> SoundOutput = { try SoundOutput($0) }
+    ) {
+        self.retryDelay = retryDelay
+        self.open = open
+    }
 
     func receive(_ data: Data) {
-        // Bound both pending work and scheduled audio to about 120 ms.
-        guard slots.wait(timeout: .now()) == .success else { return }
+        // While the device starts, the rest waits here.
+        guard waiting.value < SoundPacer.limit else { return }
+        waiting.add(1)
         queue.async { [self] in
-            if decoder == nil { decoder = OpusDecoder() }
-            guard let pcm = decoder?.decode(data) else { slots.signal(); return }
-            if engine?.isRunning != true || player?.isPlaying != true {
-                let engine = AVAudioEngine()
-                let player = AVAudioPlayerNode()
-                engine.attach(player)
-                engine.connect(player, to: engine.mainMixerNode, format: pcm.format)
-                do { try engine.start() } catch { slots.signal(); return }
-                self.engine = engine
-                self.player = player
-                player.play()
-            }
-            player?.scheduleBuffer(pcm, completionCallbackType: .dataRendered) { [slots] _ in
-                slots.signal()
-            }
+            waiting.add(-1)
+            play(data)
         }
     }
 
     func stop() {
         queue.async { [self] in
-            player?.stop()
-            engine?.stop()
-            player = nil
-            engine = nil
+            output = nil
             decoder = nil
+            retry = nil
+            pacer = SoundPacer()
         }
+    }
+
+    /// Waits until everything received or stopped before is dealt with.
+    func settle() { queue.sync {} }
+
+    private func play(_ data: Data) {
+        if let retry, retry > .now { return }
+        if decoder == nil { decoder = OpusDecoder() }
+        guard let pcm = decoder?.decode(data) else { return }
+        if output?.isRunning != true {
+            // The old one goes first, and what it still had with it.
+            output = nil
+            do {
+                output = try open(pcm.format)
+                retry = nil
+            } catch {
+                retry = .now + retryDelay
+                return
+            }
+        }
+        guard let output, let silence = pacer.next(queued: output.queued, waiting: waiting.value) else { return }
+        if silence > 0, let cushion = Self.silence(packets: silence, pcm.format) { output.play(cushion, packets: silence) }
+        output.play(pcm)
+    }
+
+    private static func silence(packets: Int, _ format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let frames = AVAudioFrameCount(packets * 480)
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames), let channels = pcm.floatChannelData
+        else { return nil }
+        pcm.frameLength = frames
+        for channel in 0..<Int(format.channelCount) { channels[channel].update(repeating: 0, count: Int(frames)) }
+        return pcm
     }
 }

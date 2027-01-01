@@ -21,6 +21,7 @@ import VoxlProtocol
         /// Keys, buttons, pointer and scrolling, but not letting go of everything.
         var input: [String] { texts.filter { ["k", "b", "m", "sp"].contains($0.split(separator: ",").first.map(String.init)) } }
         var hasVideo: Bool { texts.last { $0.hasPrefix("v,") } == "v,1" }
+        var hasSound: Bool { texts.last { $0.hasPrefix("au,") } == "au,1" }
 
         init() throws {
             let parameters = NWParameters.tcp
@@ -211,6 +212,27 @@ import VoxlProtocol
         try await until { self.servers[1].hasVideo }
         window.isCovered = true
         try await until { !self.servers[0].hasVideo && !self.servers[1].hasVideo }
+    }
+
+    @Test func theOverviewIsSilentAndTheMachineOnScreenIsHeardAfterIt() async throws {
+        defer { finish() }
+        try await until { self.servers[0].hasSound }
+        _ = open()
+        try await until { self.servers[0].hasVideo && self.servers[1].hasVideo && !self.servers[0].hasSound }
+        window.overview.leave()
+        try await until { self.servers[0].hasSound }
+        #expect(!servers[1].texts.contains("au,1"))
+    }
+
+    @Test func everyMachineThatCanBeSeenIsHeard() async throws {
+        defer { finish() }
+        model.expand(b.id)
+        let own = Window(model: model, machine: b.id) { _ in }
+        defer { own.close() }
+        own.orderFront(nil)
+        try await until { self.servers[0].hasSound && self.servers[1].hasSound }
+        own.isCovered = true
+        try await until { self.servers[0].hasSound && !self.servers[1].hasSound }
     }
 
     @Test func closingTheWindowEndsItAndItsPreviews() async throws {
