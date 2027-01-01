@@ -2,6 +2,8 @@
 
 const USAGE: &str = "
 Usage: voxl [--flag=value]...
+       voxl devices                       list paired devices
+       voxl devices remove <name or ID>   remove one and disconnect it
 
 Streams this machine's desktop to a browser at http://ADDR:PORT/ as H.264 over a
 WebSocket, and prints a link that signs you in. Flags take --name=value or
@@ -28,6 +30,8 @@ Login:
                                 made up and printed at startup)
   --basic-auth-user             the user name a browser's sign-in has to give
                                 (default: any)
+  Paired devices sign in with keys of their own, kept (hashed) where --tls keeps
+  its certificate. They need HTTPS, except from this machine.
 
 Video:
   --framerate                   max frames per second (default 60)

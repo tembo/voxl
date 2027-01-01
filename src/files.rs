@@ -272,9 +272,8 @@ const COMPRESSED: &[&str] = &[
     "pptx",
 ];
 
-/// Zip time (local fields, no zone) for a modification time, read as UTC.
-fn zip_time(t: std::time::SystemTime) -> Option<zip::DateTime> {
-    let secs = t.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+/// The UTC date and time (year, month, day, hour, minute, second) of a Unix time.
+pub(crate) fn utc(secs: i64) -> (i64, u8, u8, u8, u8, u8) {
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;
@@ -285,8 +284,8 @@ fn zip_time(t: std::time::SystemTime) -> Option<zip::DateTime> {
     let mp = (5 * doy + 2) / 153;
     let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
-    let year = (yoe + era * 400 + i64::from(month <= 2)) as u16;
-    zip::DateTime::from_date_and_time(
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (
         year,
         month,
         day,
@@ -294,7 +293,13 @@ fn zip_time(t: std::time::SystemTime) -> Option<zip::DateTime> {
         (rem % 3600 / 60) as u8,
         (rem % 60) as u8,
     )
-    .ok()
+}
+
+/// Zip time (local fields, no zone) for a modification time, read as UTC.
+fn zip_time(t: std::time::SystemTime) -> Option<zip::DateTime> {
+    let secs = t.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let (year, month, day, hour, minute, second) = utc(secs);
+    zip::DateTime::from_date_and_time(year as u16, month, day, hour, minute, second).ok()
 }
 
 fn write_zip(dir: &Path, top: &str, out: ChunkWriter) -> zip::result::ZipResult<()> {
@@ -398,6 +403,16 @@ fn unique(dir: &Path, name: &str) -> PathBuf {
         .unwrap()
 }
 
+/// An upload's temporary file, removed if the upload ends early, however it does: a
+/// removed device's upload is dropped mid-write. Once renamed there's nothing to remove.
+struct Partial(PathBuf);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 static UPLOADS: AtomicU64 = AtomicU64::new(0);
 
 pub async fn upload(
@@ -481,6 +496,7 @@ pub async fn upload(
             )
         }
     };
+    let _partial = Partial(part.clone());
     let mut written: u64 = 0;
     let mut stream = body.into_data_stream();
     let result: Result<(), Response> = async {
@@ -518,12 +534,10 @@ pub async fn upload(
     };
     drop(out);
     if let Err(e) = result {
-        let _ = tokio::fs::remove_file(&part).await;
         return e;
     }
     let dest = unique(&dir, name);
     if let Err(e) = tokio::fs::rename(&part, &dest).await {
-        let _ = tokio::fs::remove_file(&part).await;
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("cannot save: {e}"),

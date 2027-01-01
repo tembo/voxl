@@ -4,13 +4,18 @@
 //! link with the password in `?token=`, which the page passes on to its socket and its
 //! file requests. Programs send `Authorization: Bearer <password>` or Basic credentials
 //! (`curl -u :<password>`).
+//!
+//! A paired device (devices.rs) sends its own key instead, only ever as
+//! `Authorization: Bearer <key>` and only over HTTPS or from this machine.
 
-use axum::extract::{Query, Request, State};
+use crate::sessions::{self, Devices};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// What the page fetches before it has the password, and the health check.
@@ -64,12 +69,7 @@ impl Login {
         if PUBLIC.contains(&uri.path()) {
             return true;
         }
-        let authorization = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().split_once(' '));
-        if let Some((scheme, credentials)) = authorization {
-            let credentials = credentials.trim();
+        if let Some((scheme, credentials)) = authorization(headers) {
             if scheme.eq_ignore_ascii_case("bearer") && same(credentials, &self.password) {
                 return true;
             }
@@ -101,8 +101,29 @@ impl Login {
     }
 }
 
+/// The scheme and credentials of the `Authorization` header.
+fn authorization(headers: &HeaderMap) -> Option<(&str, &str)> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, credentials) = value.trim().split_once(' ')?;
+    Some((scheme, credentials.trim()))
+}
+
+/// Marks requests that came in over voxl's own TLS (an extension).
+#[derive(Clone)]
+pub struct OverTls;
+
+/// Whether nobody on the network could have read this request: it came over TLS or from
+/// this machine. If neither is known, it counts as readable.
+fn private(req: &Request) -> bool {
+    req.extensions().get::<OverTls>().is_some()
+        || req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|c| c.0.ip().to_canonical().is_loopback())
+}
+
 /// Compares in time that depends only on the lengths, not on where the bytes differ.
-fn same(a: &str, b: &str) -> bool {
+pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())
@@ -117,21 +138,49 @@ fn random_password() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What [`check`] lets through: the password, and paired devices' keys if voxl has
+/// somewhere to keep them.
+#[derive(Clone)]
+pub struct SignIn {
+    pub login: Arc<Login>,
+    pub devices: Option<Arc<Devices>>,
+}
+
 /// Middleware for every route: answers 401 with a Basic challenge, so a browser asks
 /// for the password, instead of running the handler for a request without it.
-pub async fn check(State(login): State<Arc<Login>>, req: Request, next: Next) -> Response {
-    if login.admits(req.uri(), req.headers()) {
+pub async fn check(State(s): State<SignIn>, req: Request, next: Next) -> Response {
+    if s.login.admits(req.uri(), req.headers()) {
         return next.run(req).await;
     }
+    let key = authorization(req.headers())
+        .filter(|(scheme, key)| {
+            scheme.eq_ignore_ascii_case("bearer") && crate::devices::key_hash(key).is_some()
+        })
+        .map(|(_, key)| key);
+    if let (Some(key), Some(devices)) = (key, &s.devices) {
+        if !private(&req) {
+            log::warn!("refused a device key sent over plain HTTP from another machine");
+            return refused("voxl only takes device keys over HTTPS (--tls)");
+        }
+        if let Some(session) = devices.admit(key).await {
+            return sessions::run(session, req, next).await;
+        }
+    }
     log::debug!("no password: {} {}", req.method(), req.uri().path());
+    refused(
+        "voxl needs its password: open the link voxl printed when it started, sign in when \
+         the browser asks, or send Authorization: Bearer <password>",
+    )
+}
+
+pub fn refused(why: &'static str) -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(
             header::WWW_AUTHENTICATE,
             r#"Basic realm="voxl", charset="UTF-8""#,
         )],
-        "voxl needs its password: open the link voxl printed when it started, sign in when \
-         the browser asks, or send Authorization: Bearer <password>",
+        why,
     )
         .into_response()
 }

@@ -2,12 +2,13 @@
 
 use crate::hub::{Client, Hub, Out};
 use crate::input::InputEvent;
+use crate::sessions::{self, Session};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
+use axum::{Extension, Router};
 use bytes::Bytes;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -212,12 +213,18 @@ async fn stats(State(s): State<AppState>) -> Response {
         .into_response()
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(s): State<AppState>) -> Response {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(s): State<AppState>,
+    session: Option<Extension<Arc<Session>>>,
+) -> Response {
     ws.max_message_size(64 << 20)
-        .on_upgrade(move |socket| handle_socket(socket, s))
+        .on_upgrade(move |socket| handle_socket(socket, s, session.map(|e| e.0)))
 }
 
-async fn handle_socket(socket: WebSocket, s: AppState) {
+/// Serves a viewer until it leaves or, if a paired device's `session` opened the socket,
+/// the device is removed.
+async fn handle_socket(socket: WebSocket, s: AppState, session: Option<Arc<Session>>) {
     use futures_util::{SinkExt, StreamExt};
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
@@ -273,7 +280,18 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         })
     };
     let mut rtts: std::collections::VecDeque<u32> = Default::default();
-    while let Some(Ok(msg)) = stream.next().await {
+    let revoked = sessions::revoked(session.as_deref());
+    tokio::pin!(revoked);
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = &mut revoked => {
+                log::info!("client {}'s device was removed", client.id);
+                break;
+            }
+            msg = stream.next() => msg,
+        };
+        let Some(Ok(msg)) = msg else { break };
         match msg {
             Message::Text(t) => handle_text(&s, &client, t.as_str(), &mut rtts),
             // Every binary message from a viewer acts on the desktop (clipboard images,
