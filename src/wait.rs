@@ -23,6 +23,8 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+#[cfg(all(target_os = "linux", feature = "portal"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -39,6 +41,20 @@ pub struct Activity {
     map: Mutex<Map>,
     /// The latest change's sequence number; wakes waiting requests.
     seq: watch::Sender<u64>,
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    stream: Stream,
+}
+
+/// What `/wait` and the portal backend's capture (portal/capture.rs) tell each other. The
+/// capture pauses its stream while nothing needs frames, and a waiting request does;
+/// while the stream is paused, or resumed with no frame in yet, changes may be missing.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+#[derive(Default)]
+struct Stream {
+    /// Requests waiting now.
+    waiting: AtomicUsize,
+    /// The capture may be behind the screen, so nothing counts as idle.
+    stale: AtomicBool,
 }
 
 struct Map {
@@ -90,6 +106,8 @@ impl Default for Activity {
                 reset: start,
             }),
             seq: watch::channel(0).0,
+            #[cfg(all(target_os = "linux", feature = "portal"))]
+            stream: Stream::default(),
         }
     }
 }
@@ -193,6 +211,43 @@ fn parse_region(v: &str) -> Option<Rect> {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "portal"))]
+impl Activity {
+    /// Whether a `/wait` is waiting.
+    pub fn watched(&self) -> bool {
+        self.stream.waiting.load(Ordering::Relaxed) > 0
+    }
+
+    /// The capture is (or is no longer) behind the screen. The capture thread notes the
+    /// changes it catches up on before clearing it.
+    pub fn set_stale(&self, stale: bool) {
+        if self.stream.stale.swap(stale, Ordering::SeqCst) && !stale {
+            // Wake waiting requests to look again.
+            self.seq.send_modify(|_| {});
+        }
+    }
+
+    pub fn stale(&self) -> bool {
+        self.stream.stale.load(Ordering::SeqCst)
+    }
+
+    /// Counts a waiting request until the guard is dropped, and wakes the capture thread
+    /// (`hub`'s) if the stream is paused, so it resumes.
+    fn waiting<'a>(&'a self, hub: &Hub) -> impl Drop + 'a {
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.stream.waiting.fetch_add(1, Ordering::Relaxed);
+        if self.stale() {
+            hub.wake();
+        }
+        Waiting(&self.stream.waiting)
+    }
+}
+
 pub async fn wait(
     State(hub): State<Arc<Hub>>,
     Query(q): Query<HashMap<String, String>>,
@@ -224,6 +279,9 @@ pub async fn wait(
         },
     };
     let deadline = start + timeout;
+    // The portal backend keeps its stream running for a waiting request.
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    let _waiting = a.waiting(&hub);
     let mut rx = a.seq.subscribe();
     let timed_out = loop {
         // Mark the current change seen before looking, so a later one wakes us.
@@ -235,6 +293,9 @@ pub async fn wait(
         } else {
             Some(at.max(start) + idle)
         };
+        // Not idle while the portal's capture may be missing changes (set_stale wakes us).
+        #[cfg(all(target_os = "linux", feature = "portal"))]
+        let done_at = done_at.filter(|_| change || !a.stale());
         if done_at.is_some_and(|t| t <= now) {
             break false;
         }
@@ -257,4 +318,45 @@ pub async fn wait(
             "waited_ms": start.elapsed().as_millis() as u64,
         }),
     )
+}
+
+#[cfg(all(test, target_os = "linux", feature = "portal"))]
+mod tests {
+    use super::*;
+
+    async fn body(r: Response) -> serde_json::Value {
+        let b = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&b).unwrap()
+    }
+
+    #[tokio::test]
+    async fn not_idle_while_the_capture_is_stale() {
+        let hub = Hub::new();
+        hub.activity.reset(64, 64);
+        // The portal's stream is paused: the screen may be changing unseen.
+        hub.activity.set_stale(true);
+        let q: HashMap<String, String> = [("idle", "50"), ("timeout", "3000")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let since = hub.activity.seq();
+        let t = tokio::spawn(wait(State(hub.clone()), Query(q.clone())));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!t.is_finished(), "called idle while stale");
+        assert!(hub.activity.watched());
+        // The first frame after the resume: what changed is noted, then it's current.
+        hub.activity.note(&[(0, 0, 16, 16)]);
+        hub.activity.set_stale(false);
+        let r = body(t.await.unwrap()).await;
+        assert_eq!(r["timed_out"], false);
+        assert!(r["seq"].as_u64().unwrap() > since);
+        assert!(r["waited_ms"].as_u64().unwrap() < 3000);
+        assert!(!hub.activity.watched());
+        // Not stale: idle as usual.
+        let r = body(wait(State(hub.clone()), Query(q)).await).await;
+        assert_eq!(r["timed_out"], false);
+        assert!(r["waited_ms"].as_u64().unwrap() < 1000);
+    }
 }
