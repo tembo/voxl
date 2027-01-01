@@ -7,8 +7,8 @@ export const paper = '#f2f2f1';
 
 // The app, as in MainWindow, TitleBar, MachineView, MachineGrid and MachineTile.
 export const app = { w: 1040, h: 688, bar: 40, margin: 8, radius: 11 };
-export const screen = { x: 8, y: 40, w: 1024, h: 640 };
-const tiles = [0, 1, 2, 3, 4, 5].map((i) => ({ x: 25 + (i % 3) * 337, y: 40 + (i < 3 ? 74 : 334), w: 317, h: 198 }));
+export const screen = { x: 8, y: 40, w: 1024, h: 640, top: app.radius, bottom: app.radius };
+export const tiles = [0, 1, 2, 3, 4, 5].map((i) => ({ x: 25 + (i % 3) * 337, y: 40 + (i < 3 ? 74 : 334), w: 317, h: 198, top: app.radius, bottom: app.radius }));
 const caption = 42;
 // Where its tab is before it's picked. The one in front is wider, so it moves a little after.
 const atlasTab = { from: 332, to: 451 }, atlasTabFront = { from: 304, to: 421 };
@@ -94,7 +94,7 @@ const pressed = (t) => {
 
 // MARK: Pictures
 
-const pictures = {};
+export const pictures = {};
 const load = async (url) => { const image = new Image(); image.src = url; await image.decode(); return image; };
 await Promise.all([
   ...['bar-workshop', 'bar-workshop-hover', 'bar-atlas-hover', 'bar-atlas', 'names-1', 'names-2', 'shadow'].map(async (n) => { pictures[n] = await load(`/chrome/${n}.png`); }),
@@ -108,15 +108,15 @@ export async function prepare(t) {
   }));
 }
 function desktop(c, i, r) { c.drawImage(pictures[names[i]], r.x, r.y, r.w, r.h); }
-function hairline(c, r, radius, alpha = 0.1) {
+function hairline(c, { top, bottom, ...r }, radius, alpha = 0.1) {
   c.strokeStyle = `rgba(255,255,255,${alpha})`;
   c.lineWidth = 1;
-  c.stroke(smoothRect({ x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1, h: r.h - 1, top: radius - 0.5, bottom: radius - 0.5 }));
+  c.stroke(smoothRect({ x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1, h: r.h - 1, top: (radius ?? top) - 0.5, bottom: (radius ?? bottom) - 0.5 }));
 }
 const rounded = (r, radius) => smoothRect({ ...r, top: radius, bottom: radius });
-const between = (a, b, p) => Object.fromEntries(Object.keys(b).filter((k) => typeof b[k] === 'number').map((k) => [k, lerp(a[k], b[k], p)]));
+export const between = (a, b, p) => Object.fromEntries(Object.keys(b).filter((k) => typeof b[k] === 'number').map((k) => [k, lerp(a[k], b[k], p)]));
 
-function shade(c, shape, stops) {
+export function shade(c, shape, stops) {
   const g = c.createLinearGradient(0, shape.y, 0, shape.y + shape.h);
   stops.forEach(([at, color]) => g.addColorStop(at, color));
   return g;
@@ -161,7 +161,7 @@ export function drawWindow(c, t) {
   c.restore();
 }
 
-function drawNames(c, alpha) {
+export function drawNames(c, alpha) {
   c.globalAlpha = alpha;
   c.drawImage(pictures['names-1'], 0, 312 + 4.5, app.w, 37.5);
   c.drawImage(pictures['names-2'], 0, 572 + 4.5, app.w, 37.5);
@@ -176,14 +176,16 @@ function ringed(t) {
   }
   return found;
 }
-function drawRing(c, t, alpha) {
+export function drawRing(c, t, alpha) {
   c.globalAlpha = alpha;
   c.strokeStyle = '#e0e0e0';
   c.lineWidth = 2;
   const r = tiles[ringed(t)];
-  c.stroke(rounded({ x: r.x - 3, y: r.y - 3, w: r.w + 6, h: r.h + 6 }, app.radius + 3));
+  c.stroke(smoothRect(grown(r, 3)));
   c.globalAlpha = 1;
 }
+/** A shape with a border around it, whose corners have the same centres. */
+export const grown = (r, by) => ({ x: r.x - by, y: r.y - by, w: r.w + 2 * by, h: r.h + 2 * by, top: r.top + by, bottom: r.bottom + by });
 /** The machine on screen goes into its tile, and the others appear around it. */
 function drawGrid(c, t, p) {
   drawNames(c, p);
@@ -192,25 +194,25 @@ function drawGrid(c, t, p) {
     const r = i === 1 ? between(screen, tiles[1], p) : tiles[i];
     c.globalAlpha = i === 1 ? 1 : p;
     c.save();
-    c.clip(rounded(r, app.radius));
+    c.clip(smoothRect(r));
     desktop(c, i, r);
     c.restore();
-    hairline(c, r, app.radius);
+    hairline(c, r);
   }
 }
 
 // MARK: The stack
 
 const body = { x: 750, y: 232, w: 420, h: 420 };
-const unit = body.w / icon.body.w;
+export const unit = body.w / icon.body.w;
 const placed = ({ x, y, w, h, top, bottom }) => ({
   x: body.x + (x - icon.body.x) * unit, y: body.y + (y - icon.body.y) * unit, w: w * unit, h: h * unit, top: top * unit, bottom: bottom * unit,
 });
-const places = { body: placed(icon.body), front: placed(icon.front), middle: placed(icon.middle), back: placed(icon.back) };
+export const places = { body: placed(icon.body), front: placed(icon.front), middle: placed(icon.middle), back: placed(icon.back) };
 const spare = document.createElement('canvas'), sc = spare.getContext('2d', { willReadFrequently: true });
 
 /** A screen on its way to being one layer of the icon: its detail goes soft, then plain. */
-function drawLayer(c, i, shape, path, fill, plain) {
+export function drawLayer(c, i, shape, path, fill, plain) {
   c.save();
   c.clip(path);
   if (plain < 1) {
