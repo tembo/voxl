@@ -10,7 +10,8 @@ no sound.
 ```
 
 `./render.sh glimpse` renders a quieter variation: the same performance from up close, at an angle, in
-black and white and mostly out of focus, which ends on the icon and the name alone.
+black and white and mostly out of focus, which ends on the icon and the name alone. It has music, made by
+`music.py`, and its cuts are on the beat.
 
 Both need Linux with Nix. To look at single moments first (the numbers are seconds):
 
@@ -22,6 +23,7 @@ nix-shell --run 'node frames.mjs out/stills at 0 2.5 4.9 6.2 7.1 9.7'
 | ----------------------- | ------------------------------------------------------------------------------ |
 | `src/film.js`           | camera, pointer, window, overview, stack, name. Times are in `at`, at the top  |
 | `src/glimpse.js`        | the variation: its shots, angle and lens. `FILM=glimpse` picks it in `frames.mjs` |
+| `music.py`              | the variation's music, made from sine waves and noise                            |
 | `src/icon.js`           | the icon's shapes, with the numbers of `clients/macos/App/Packaging/make-icon.swift` |
 | `src/index.html`        | averages up to 64 moments into each frame, for motion blur                     |
 | `capture/desktops/`     | the recorded machines: what they run, and what is done on them                 |
