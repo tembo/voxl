@@ -165,6 +165,7 @@ function main() {
 					app.desk.w = 0;
 					touchKeyboard?.update();
 					mic.stop();
+					resize.reconnecting();
 					statusEl.style.display = '';
 					statusEl.textContent = 'Reconnecting…';
 				}
