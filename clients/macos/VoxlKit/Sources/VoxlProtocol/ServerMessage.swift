@@ -14,6 +14,8 @@ public enum ServerMessage: Equatable, Sendable {
     case audio(Data)
     case cursor(CursorImage)
     case clipboardImage(Data)
+    /// This client has the machine's microphone, or lost it to another one.
+    case microphone(Bool)
 
     /// Parses a text message; nil for one that isn't understood.
     public static func parse(text: String) -> ServerMessage? {
@@ -30,6 +32,9 @@ public enum ServerMessage: Equatable, Sendable {
         case "clip":
             struct Clip: Decodable { let d: String }
             return (try? decoder.decode(Clip.self, from: data)).map { .clipboard($0.d) }
+        case "mic":
+            struct Microphone: Decodable { let on: Bool }
+            return (try? decoder.decode(Microphone.self, from: data)).map { .microphone($0.on) }
         case "close":
             return .close
         default:
@@ -91,8 +96,10 @@ public struct Hello: Decodable, Equatable, Sendable {
     public let readOnly: Bool
     /// Nil if the server doesn't transfer files.
     public let files: FileAccess?
+    /// It takes this client's microphone.
+    public let microphone: Bool
 
-    enum CodingKeys: String, CodingKey { case w, h, stripes, os, readOnly, files }
+    enum CodingKeys: String, CodingKey { case w, h, stripes, os, readOnly, files, mic }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -104,6 +111,8 @@ public struct Hello: Decodable, Equatable, Sendable {
         readOnly = try c.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
         let files = try? c.decodeIfPresent(FileAccess.self, forKey: .files)
         self.files = readOnly ? files?.withoutUploads : files
+        let mic = try c.decodeIfPresent(Bool.self, forKey: .mic) ?? false
+        microphone = mic && !readOnly
     }
 }
 

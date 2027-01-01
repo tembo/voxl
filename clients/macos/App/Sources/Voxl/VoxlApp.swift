@@ -40,10 +40,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSApp.activate()
         updateWindows()
         menuBar.update()
+        model.microphone.onProblem = { [unowned self] in show($0) }
         NotificationCenter.default.addObserver(
             self, selector: #selector(settleWindows), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(settleWindows), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        // A connection can outlive a short sleep, and the microphone must not.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -114,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !menuBar.isOn }
     /// Nothing is left of a download that isn't whole. voxl throws away a part of an upload.
     func applicationWillTerminate(_ notification: Notification) {
+        model.microphone.stop()
         model.sessions.values.forEach { $0.transfers.stop() }
         ScratchFolder.removeAll()
     }
@@ -152,6 +157,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("Reconnect", #selector(reconnect), "r"),
             item("Remove Machine…", #selector(removeMachine)),
             .separator(),
+            item("Use Microphone", #selector(toggleMicrophone), "m", [.command, .control]),
+            .separator(),
             item("Close Tab", #selector(closeTab), "w"),
         ])
         // The address and password fields need these; a machine gets its own shortcuts.
@@ -186,7 +193,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// Every window is closed, and the menu bar icon keeps voxl running.
     private var isWindowless: Bool { front === window && !window.isVisible && !window.isMiniaturized }
 
+    /// The machine on screen; nil in the overview and without a window.
+    private var microphoneSession: MachineSession? {
+        isWindowless || window.overview.isOpen && front === window ? nil : front.session
+    }
+
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        // With no machine on screen it can still be turned off, but never on.
+        if item.action == #selector(toggleMicrophone) {
+            let session = microphoneSession, user = model.microphone.user
+            item.state = user != nil && (session == nil || session?.id == user) ? .on : .off
+            return session.map(\.takesMicrophone) ?? (user != nil)
+        }
         // What's left opens the window. The rest would change tabs nobody sees.
         if isWindowless, ![
             #selector(addMachine), #selector(showSwitcher), #selector(showAllMachines), #selector(selectTab(_:)),
@@ -233,6 +251,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if isWindowless { open(nil) }
         window.openSwitcher()
     }
+    @objc private func toggleMicrophone() {
+        // A held shortcut repeats.
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
+        if let session = microphoneSession { model.microphone.toggle(for: session) } else { model.microphone.stop() }
+    }
+    @objc private func willSleep() { model.microphone.stop() }
+
+    private func show(_ problem: MicrophoneProblem) {
+        let alert = problem.alert
+        let answered = { (answer: NSApplication.ModalResponse) in
+            if problem == .denied, answer == .alertFirstButtonReturn { NSWorkspace.shared.open(MicrophoneProblem.settings) }
+        }
+        if front.isVisible, front.attachedSheet == nil {
+            alert.beginSheetModal(for: front, completionHandler: answered)
+        } else {
+            answered(alert.runModal())
+        }
+    }
+
     @objc private func toggleSharpening() { front.session?.toggleSharpening() }
     @objc private func reconnect() { front.session?.retry() }
     @objc private func showAllMachines() {

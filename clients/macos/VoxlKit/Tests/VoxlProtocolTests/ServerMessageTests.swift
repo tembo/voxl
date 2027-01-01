@@ -32,6 +32,18 @@ import Testing
         #expect(h.readOnly)
     }
 
+    @Test func theMicrophoneIsForViewersWhoMayUseIt() throws {
+        for (fields, takes) in [(#""mic":true"#, true), (#""mic":false"#, false), (#""os":"linux""#, false), (#""mic":true,"readOnly":true"#, false)] {
+            guard case .hello(let h)? = ServerMessage.parse(text: #"{"t":"hello","w":640,"h":480,\#(fields)}"#) else {
+                Issue.record("not a hello")
+                return
+            }
+            #expect(h.microphone == takes, "\(fields)")
+        }
+        #expect(ServerMessage.parse(text: #"{"t":"mic","on":true}"#) == .microphone(true))
+        #expect(ServerMessage.parse(text: #"{"t":"mic","on":false}"#) == .microphone(false))
+    }
+
     @Test func pingIsEchoedExactly() {
         // Past 2^53, where a detour through Double would change it.
         #expect(ServerMessage.parse(text: #"{"t":"ping","s":9007199254740993}"#) == .ping("9007199254740993"))
