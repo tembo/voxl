@@ -237,6 +237,31 @@ import VoxlProtocol
         }
     }
 
+    @Test(.timeLimit(.minutes(1))) func audioFollowsTabVisibility() async throws {
+        let server = try Server(hello: Self.hello)
+        let client = await Client(try await server.machine(), video: false, timeout: .seconds(10))
+        _ = try await client.nextStream()
+        await client.connection.setVideo(true)
+        await client.connection.setVideo(false)
+        while server.texts.filter({ $0.hasPrefix("au,") }) != ["au,0", "au,1", "au,0"] {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await client.connection.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPreviewHasNoSound() async throws {
+        let server = try Server(hello: Self.hello)
+        let client = await Client(try await server.machine(), video: false, timeout: .seconds(10))
+        _ = try await client.nextStream()
+        await client.connection.setPreview(true)
+        await client.connection.setPreview(false)
+        while server.texts.filter({ $0.hasPrefix("v,") }) != ["v,0", "v,1", "v,0"] {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(server.texts.filter { $0.hasPrefix("au,") } == ["au,0"])
+        await client.connection.stop()
+    }
+
     @Test(.timeLimit(.minutes(1))) func aStreamEndsWhenItIsHiddenOrTheConnectionStops() async throws {
         let server = try Server(hello: Self.hello)
         let (streams, begin) = AsyncStream<UInt64>.makeStream()

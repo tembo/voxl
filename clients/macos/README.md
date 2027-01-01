@@ -49,6 +49,9 @@ to a certificate of yours to avoid that.
 - Every open tab stays connected. Hidden ones send `v,0`, so they cost no video, and `v,1`
   when they're shown. So does a machine whose window is covered, minimised or in another
   space. Closing a tab disconnects; the machine stays in the switcher.
+- A machine is heard while it's seen: whatever turns its video on or off does the same to its
+  sound, with `au,1` and `au,0`. Machines in windows of their own are all heard while they can
+  be seen. The overview's previews have no sound.
 - **View → Show All Machines** (⇧⌘\) shows every saved machine as a tile over the window's
   content (`Overview`). A click or the arrow keys and Return go to one, Escape goes back.
   While it's open no machine gets any input, and what was held down there is let go of. With
