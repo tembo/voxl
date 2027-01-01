@@ -88,6 +88,7 @@ final class StreamAudio: @unchecked Sendable {
     private let waiting = Counter()
     private let open: (AVAudioFormat) throws -> SoundOutput
     private let retryDelay: Duration
+    private let idleDelay: Duration
     private var decoder: OpusDecoder?
     private var output: SoundOutput?
     private var pacer = SoundPacer()
@@ -95,10 +96,11 @@ final class StreamAudio: @unchecked Sendable {
     private var retry: ContinuousClock.Instant?
 
     init(
-        retryDelay: Duration = .seconds(1),
+        retryDelay: Duration = .seconds(1), idleDelay: Duration = .seconds(60),
         open: @escaping (AVAudioFormat) throws -> SoundOutput = { try SoundOutput($0) }
     ) {
         self.retryDelay = retryDelay
+        self.idleDelay = idleDelay
         self.open = open
     }
 
@@ -134,6 +136,7 @@ final class StreamAudio: @unchecked Sendable {
             do {
                 output = try open(pcm.format)
                 retry = nil
+                closeWhenSilent()
             } catch {
                 retry = .now + retryDelay
                 return
@@ -142,6 +145,15 @@ final class StreamAudio: @unchecked Sendable {
         guard let output, let silence = pacer.next(queued: output.queued, waiting: waiting.value) else { return }
         if silence > 0, let cushion = Self.silence(packets: silence, pcm.format) { output.play(cushion, packets: silence) }
         output.play(pcm)
+    }
+
+    /// An open output keeps the Mac from going to sleep, also while there's nothing to hear.
+    private func closeWhenSilent() {
+        let (seconds, attoseconds) = idleDelay.components
+        queue.asyncAfter(deadline: .now() + Double(seconds) + Double(attoseconds) / 1e18) { [weak self, weak output] in
+            guard let self, let output, output === self.output else { return }
+            if output.queued == 0 { self.output = nil } else { closeWhenSilent() }
+        }
     }
 
     private static func silence(packets: Int, _ format: AVAudioFormat) -> AVAudioPCMBuffer? {
