@@ -1,0 +1,133 @@
+From a8ce0b87786bc472eb6589795b150e6bf33b59f5 Mon Sep 17 00:00:00 2001
+From: "tembo[bot]" <208362400+tembo-io[bot]@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:45:06 +0000
+Subject: [PATCH] Skip lowres slicetype analysis for unchanged blocks
+
+In a P-frame without weighted prediction where mb_input_changed shows that a lowres
+8x8 block and the neighbouring blocks intra prediction reads have not changed since
+fref0, the inter residual at MV (0, 0) is zero (cost 0 < 64 fast-skip) and the cached
+intra score in fref0 is identical. Reuse fref0's intra score and record the zero MV
+and lowres_penalty cost directly without copying fenc or running SAD/intra SAD.
+
+The stream comes out bit for bit identical to stock x264 on single-threaded runs across
+CRF, VBV, tight VBV, non-mod-16 resolutions, keyframes, and paintover CRF shifts.
+---
+ encoder/slicetype.c | 98 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 98 insertions(+)
+
+diff --git a/encoder/slicetype.c b/encoder/slicetype.c
+index 160d979..e69dcd1 100644
+--- a/encoder/slicetype.c
++++ b/encoder/slicetype.c
+@@ -827,10 +827,108 @@ static void slicetype_slice_cost( x264_slicetype_slice_t *s )
+     int start_x = h->mb.i_mb_width - 2 + do_edges;
+     int end_x = 1 - do_edges;
+ 
++    x264_frame_t *fenc = s->frames[s->b];
++    x264_frame_t *fref0 = s->frames[s->p0];
++    x264_t *h0 = h->thread[0];
++    int *changed = h0->frames.mb_input_changed;
++    int ref_in = fref0 ? fref0->i_input_frame : -1;
++    int b_skip_unchanged = s->b == s->p1 && s->p0 != s->p1 && s->do_search[0]
++        && !s->w[0].weightfn && changed && ref_in >= 0 && fenc->i_input_frame > ref_in
++        && h0->frames.i_input_all_changed <= ref_in
++        && (fenc->b_intra_calculated || fref0->b_intra_calculated);
++
++    if( !b_skip_unchanged )
++    {
++        for( h->mb.i_mb_y = start_y; h->mb.i_mb_y >= end_y; h->mb.i_mb_y-- )
++            for( h->mb.i_mb_x = start_x; h->mb.i_mb_x >= end_x; h->mb.i_mb_x-- )
++                slicetype_mb_cost( h, s->a, s->frames, s->p0, s->p1, s->b, s->dist_scale_factor,
++                                   s->do_search, s->w, s->output_inter, s->output_intra );
++        return;
++    }
++
++    const int mb_w = h->mb.i_mb_width;
++    const int mb_h = h->mb.i_mb_height;
++    const int b_aq = h->param.rc.i_aq_mode;
++    const int b_intra_done = fenc->b_intra_calculated;
++    const int mv_range = 2 * h->param.analyse.i_mv_range;
++    const int dist = s->b - s->p0;
++    int16_t (*mvs)[2] = fenc->lowres_mvs[0][dist - 1];
++    int *mv_costs = fenc->lowres_mv_costs[0][dist - 1];
++    uint16_t *lowres_costs = fenc->lowres_costs[dist][0];
++    int *output_inter = s->output_inter;
++    int *output_intra = s->output_intra;
++
+     for( h->mb.i_mb_y = start_y; h->mb.i_mb_y >= end_y; h->mb.i_mb_y-- )
++    {
++        const int y = h->mb.i_mb_y;
++        const int y_above = X264_MAX( y - 1, 0 );
++        const int y_below = X264_MIN( y + 1, mb_h - 1 );
++        const int *row_a = changed + y_above * mb_w;
++        const int *row_c = changed + y * mb_w;
++        const int *row_b = changed + y_below * mb_w;
++        const int row_satd = ROW_SATD;
++        const int y_interior = (y > 0 && y < mb_h - 1) || mb_w <= 2 || mb_h <= 2;
++
++        /* slicetype_mb_cost only refreshes vertical MV limits on the rightmost two columns;
++         * set them once per row so skipped edge columns don't leave them stale. */
++        h->mb.mv_min_spel[1] = X264_MAX( 4*(-8*y - 12), -mv_range );
++        h->mb.mv_max_spel[1] = X264_MIN( 4*(8*(mb_h - y - 1) + 12), mv_range - 1 );
++        h->mb.mv_limit_fpel[0][1] = h->mb.mv_min_spel[1] >> 2;
++        h->mb.mv_limit_fpel[1][1] = h->mb.mv_max_spel[1] >> 2;
++
++#define COL_CLEAN( cx ) ( row_a[cx] <= ref_in && row_c[cx] <= ref_in && row_b[cx] <= ref_in )
++        int cx2 = X264_MIN( start_x + 2, mb_w - 1 );
++        int cx1 = X264_MIN( start_x + 1, mb_w - 1 );
++        int mask = (COL_CLEAN( cx2 ) << 2) | (COL_CLEAN( cx1 ) << 1) | COL_CLEAN( start_x );
++
+         for( h->mb.i_mb_x = start_x; h->mb.i_mb_x >= end_x; h->mb.i_mb_x-- )
++        {
++            const int x = h->mb.i_mb_x;
++            const int xm1 = X264_MAX( x - 1, 0 );
++            mask = ((mask << 1) | COL_CLEAN( xm1 )) & 0xf;
++            if( mask == 0xf )
++            {
++                const int mb_xy = x + y * mb_w;
++                int16_t (*fenc_mv)[2] = &mvs[mb_xy];
++                int zero_mvp = (x == mb_w - 1 || !M32( fenc_mv[1] ))
++                    && (y == h->i_threadslice_end - 1 || (
++                           !M32( fenc_mv[mb_w] )
++                        && (x == 0 || !M32( fenc_mv[mb_w - 1] ))
++                        && (x == mb_w - 1 || !M32( fenc_mv[mb_w + 1] ))));
++                int i_icost = b_intra_done ? fenc->i_intra_cost[mb_xy] : fref0->i_intra_cost[mb_xy];
++                if( zero_mvp && i_icost > 0 )
++                {
++                    const int b_score = y_interior && ((x > 0 && x < mb_w - 1) || mb_w <= 2 || mb_h <= 2);
++                    M32( fenc_mv[0] ) = 0;
++                    mv_costs[mb_xy] = 0;
++                    if( !b_intra_done )
++                    {
++                        fenc->i_intra_cost[mb_xy] = i_icost;
++                        int i_icost_aq = b_aq ? (i_icost * fenc->i_inv_qscale_factor[mb_xy] + 128) >> 8 : i_icost;
++                        output_intra[row_satd] += i_icost_aq;
++                        if( b_score )
++                        {
++                            output_intra[COST_EST] += i_icost;
++                            output_intra[COST_EST_AQ] += i_icost_aq;
++                        }
++                    }
++                    const int i_bcost = 4; /* lowres_penalty; zero inter residual */
++                    int i_bcost_aq = b_aq ? (i_bcost * fenc->i_inv_qscale_factor[mb_xy] + 128) >> 8 : i_bcost;
++                    output_inter[row_satd] += i_bcost_aq;
++                    if( b_score )
++                    {
++                        output_inter[COST_EST] += i_bcost;
++                        output_inter[COST_EST_AQ] += i_bcost_aq;
++                    }
++                    lowres_costs[mb_xy] = i_bcost + (1 << LOWRES_COST_SHIFT);
++                    continue;
++                }
++            }
+             slicetype_mb_cost( h, s->a, s->frames, s->p0, s->p1, s->b, s->dist_scale_factor,
+                                s->do_search, s->w, s->output_inter, s->output_intra );
++        }
++#undef COL_CLEAN
++    }
+ }
+ 
+ static int slicetype_frame_cost( x264_t *h, x264_mb_analysis_t *a,
+-- 
+2.54.0
+

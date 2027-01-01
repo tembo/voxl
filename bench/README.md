@@ -67,6 +67,16 @@ is its log. CBR from 30 Mbps, with congestion control down to 2 Mbps.
 - `scroll.html`: the long page `scrolltarget.mjs` smooth-scrolls, with a marker drawn every frame.
 - `cpu.sh <pid> <secs>`, `rate.sh <secs>` (voxl `/stats`), `srcfps.py` (true
   source frame rate from the Xvfb framebuffer), `measure.mjs` (in-browser unique FPS; `VIEWPORT=WxH`).
+- `e2e.mjs`: self-contained end-to-end streaming benchmark (`Xvfb :2` 2560×1600 + `voxl` + `bench/loadgen`
+  across 5 workloads, medians of 3 × 5 s runs reporting FPS, Mbps, `/stats` stage times, and process CPU).
+  Build `voxl` and `bench/loadgen` first, then run with `Xvfb` on `PATH` (e.g.
+  `nix-shell -p xorg.xorgserver --run 'node bench/e2e.mjs'`, or set `XVFB`).
+- `x264_parity.c` and `x264_parity.sh`: bit-for-bit H.264 bitstream parity check for
+  `patches/x264/*.patch` (`x264.nix`) against unpatched nixpkgs `x264`. Re-run
+  `./bench/x264_parity.sh` whenever bumping x264 or editing any x264 patch; it builds
+  `bench/x264_parity.c` against both stock `x264` and `x264.nix` and asserts identical
+  FNV-1a hashes and byte counts across all deterministic 1-thread (CRF/VBV/tight VBV)
+  and 4-thread sliced (CRF, plus 4-thread lookahead) cases (`param.b_deterministic = 1`).
 - `inputtest.mjs`, `keytest.sh`: input and clipboard checks through the web client.
 
 ## Feature tests
