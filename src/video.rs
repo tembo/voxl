@@ -250,12 +250,45 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     })
 }
 
+/// Unacknowledged frame age (ms) after which a client is treated as stalled.
+const STALL_MS: u128 = 4000;
+/// Consecutive `STALL_MS` stalls with no ack before a client is dropped as dead or frozen.
+const MAX_STALLS: u32 = 3;
+
 fn flow_ok(hub: &Hub, interval_ms: f64) -> bool {
     for c in hub.video_clients() {
-        let (n, age) = c.backlog();
-        if n == 0 {
-            continue;
-        }
+        let (n, age) = match c.check_backlog(STALL_MS) {
+            Ok((0, _)) => continue,
+            Ok(b) => b,
+            Err((n, age, stalls)) => {
+                c.started.store(false, Ordering::Relaxed);
+                if stalls >= MAX_STALLS {
+                    // Repeatedly stalled with no ack (frozen background tab, half-open socket):
+                    // stop sending and ask it to close so it cannot keep gating everyone else
+                    // or dragging RateCtl down to min_kbps.
+                    log::warn!(
+                        "client {} stalled {} times ({} frames, {} ms); dropping",
+                        c.id,
+                        stalls,
+                        n,
+                        age
+                    );
+                    c.video.store(false, Ordering::Relaxed);
+                    c.needs_keyframe.store(false, Ordering::Relaxed);
+                    c.send(Out::Text("{\"t\":\"close\",\"reason\":\"stalled\"}".into()));
+                } else {
+                    // Stalled client (hidden tab, dead socket): stop letting it gate everyone.
+                    log::warn!(
+                        "client {} stalled ({} frames, {} ms); resyncing",
+                        c.id,
+                        n,
+                        age
+                    );
+                    c.needs_keyframe.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
+        };
         let rtt = match c.min_rtt_ms.load(Ordering::Relaxed) {
             0 => 40,
             r => r,
@@ -263,19 +296,6 @@ fn flow_ok(hub: &Hub, interval_ms: f64) -> bool {
         // Enough frames in flight to cover one RTT plus decode, but never more than ~rtt+120ms of queue.
         let max_n = (((rtt + 40.0) / interval_ms).ceil() as usize + 2).clamp(3, 40);
         let max_age = rtt as u128 + 120;
-        if age > 4000 {
-            // Stalled client (hidden tab, dead socket): stop letting it gate everyone.
-            log::warn!(
-                "client {} stalled ({} frames, {} ms); resyncing",
-                c.id,
-                n,
-                age
-            );
-            c.inflight.lock().clear();
-            c.needs_keyframe.store(true, Ordering::Relaxed);
-            c.started.store(false, Ordering::Relaxed);
-            continue;
-        }
         if n >= max_n || age > max_age {
             return false;
         }
@@ -329,7 +349,7 @@ impl RateCtl {
         let mut rate = f64::MAX;
         let mut delivered = 0f64;
         for c in clients {
-            if !c.started.load(Ordering::Relaxed) {
+            if !c.started.load(Ordering::Relaxed) || c.stalls.load(Ordering::Relaxed) > 0 {
                 continue;
             }
             let q = c.delay.lock().queue_ms;
@@ -1635,5 +1655,236 @@ mod tests {
             after <= during / 2.0,
             "correction {after} after the paint-overs, {during} during the drag"
         );
+    }
+
+    #[test]
+    fn stalled_client_dropped_after_max_stalls() {
+        let hub = Hub::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.video.store(true, Ordering::Release);
+        c.started.store(true, Ordering::Relaxed);
+
+        let old = Instant::now() - Duration::from_millis(4500);
+        for attempt in 1..=MAX_STALLS {
+            c.inflight.lock().push_back(Inflight {
+                id: attempt,
+                sent: old,
+                bytes: 1000,
+            });
+            assert!(flow_ok(&hub, 16.67));
+            if attempt < MAX_STALLS {
+                assert!(c.video.load(Ordering::Relaxed));
+                assert!(c.needs_keyframe.load(Ordering::Relaxed));
+                assert!(rx.try_recv().is_err());
+            } else {
+                assert!(!c.video.load(Ordering::Relaxed));
+                assert!(!c.needs_keyframe.load(Ordering::Relaxed));
+                assert!(
+                    matches!(rx.try_recv(), Ok(Out::Text(s)) if s == "{\"t\":\"close\",\"reason\":\"stalled\"}")
+                );
+            }
+        }
+        assert!(hub.video_clients().is_empty());
+    }
+
+    #[test]
+    fn ack_resets_stall_count_and_rate_ctl_ignores_stalled() {
+        let hub = Hub::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.video.store(true, Ordering::Release);
+        c.started.store(true, Ordering::Relaxed);
+        c.stalls.store(1, Ordering::Relaxed);
+        c.inflight.lock().push_back(Inflight {
+            id: 1,
+            sent: Instant::now() - Duration::from_millis(500),
+            bytes: 1000,
+        });
+
+        let mut rc = RateCtl::new(8000.0, 500.0);
+        let before = rc.target;
+        rc.update(&hub, std::slice::from_ref(&c));
+        assert_eq!(
+            rc.target, before,
+            "stalled client must not drag RateCtl down"
+        );
+
+        c.on_ack(1);
+        assert_eq!(c.stalls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn ack_before_flow_check_requires_three_fresh_stalls_to_drop() {
+        let hub = Hub::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.video.store(true, Ordering::Release);
+        c.started.store(true, Ordering::Relaxed);
+
+        let old = Instant::now() - Duration::from_millis(4500);
+        // Two stalls, then an ack arrives and drains the aged frame before flow_ok checks.
+        for id in 1..MAX_STALLS {
+            c.inflight.lock().push_back(Inflight {
+                id,
+                sent: old,
+                bytes: 1000,
+            });
+            assert!(flow_ok(&hub, 16.67));
+        }
+        assert_eq!(c.stalls.load(Ordering::Relaxed), MAX_STALLS - 1);
+
+        c.inflight.lock().push_back(Inflight {
+            id: 10,
+            sent: old,
+            bytes: 1000,
+        });
+        c.on_ack(10);
+        assert!(flow_ok(&hub, 16.67));
+        assert_eq!(c.stalls.load(Ordering::Relaxed), 0);
+        assert!(c.video.load(Ordering::Relaxed));
+        assert!(rx.try_recv().is_err());
+
+        // Must take MAX_STALLS fresh stalls after recovery before dropping.
+        for attempt in 1..=MAX_STALLS {
+            c.inflight.lock().push_back(Inflight {
+                id: 10 + attempt,
+                sent: old,
+                bytes: 1000,
+            });
+            assert!(flow_ok(&hub, 16.67));
+            if attempt < MAX_STALLS {
+                assert!(c.video.load(Ordering::Relaxed));
+                assert!(rx.try_recv().is_err());
+            } else {
+                assert!(!c.video.load(Ordering::Relaxed));
+                assert!(
+                    matches!(rx.try_recv(), Ok(Out::Text(s)) if s == "{\"t\":\"close\",\"reason\":\"stalled\"}")
+                );
+            }
+        }
+    }
+
+    /// Races `on_ack` against the stall check: whichever runs first, the ack must win.
+    /// The threads start each round by spinning, as waking from a `Barrier` takes longer
+    /// than the race window, and the ack's delay sweeps across the stall check.
+    #[test]
+    fn concurrent_ack_and_stall_check_leave_no_stall() {
+        use std::sync::atomic::AtomicU32;
+
+        fn wait_for(round: &AtomicU32, i: u32) {
+            let mut spins = 0u32;
+            while round.load(Ordering::Acquire) != i {
+                spins += 1;
+                if spins % 10_000 == 0 {
+                    std::thread::yield_now();
+                }
+                std::hint::spin_loop();
+            }
+        }
+
+        let hub = Hub::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.video.store(true, Ordering::Release);
+        let (go, done) = (AtomicU32::new(0), AtomicU32::new(0));
+        let n = 100_000u32;
+        let mut bad = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 1..=n {
+                    wait_for(&go, i);
+                    for _ in 0..i % 128 {
+                        std::hint::spin_loop();
+                    }
+                    c.on_ack(i);
+                    done.store(i, Ordering::Release);
+                }
+            });
+            for i in 1..=n {
+                c.stalls.store(0, Ordering::Relaxed);
+                c.inflight.lock().clear();
+                c.inflight.lock().push_back(Inflight {
+                    id: i,
+                    sent: Instant::now() - Duration::from_millis(4500),
+                    bytes: 1,
+                });
+                go.store(i, Ordering::Release);
+                flow_ok(&hub, 16.67);
+                wait_for(&done, i);
+                if c.stalls.load(Ordering::Relaxed) != 0 {
+                    bad += 1;
+                }
+            }
+        });
+        assert_eq!(bad, 0, "stall counted despite an ack, out of {n} rounds");
+    }
+
+    /// Frames are injected already expired, so this covers only the drop and the rate
+    /// target once a stall has been counted. It does not cover the up to ~4 s before each
+    /// stall expires, when the client gates other viewers and, on a new connection, still
+    /// lowers the rate target, nor the web client's reconnect backoff.
+    #[test]
+    fn stalled_client_is_dropped_on_each_reconnect_and_ignored_by_rate_ctl_once_stalled() {
+        let hub = Hub::new();
+        let (htx, mut hrx) = tokio::sync::mpsc::unbounded_channel();
+        let healthy = hub.add_client(htx);
+        healthy.video.store(true, Ordering::Release);
+        healthy.started.store(true, Ordering::Relaxed);
+
+        let mut rc = RateCtl::new(8000.0, 500.0);
+        let initial_target = rc.target;
+        let old = Instant::now() - Duration::from_millis(4500);
+
+        for cycle in 0..3u32 {
+            let (btx, mut brx) = tokio::sync::mpsc::unbounded_channel();
+            let bad = hub.add_client(btx);
+            bad.video.store(true, Ordering::Release);
+            bad.started.store(true, Ordering::Relaxed);
+
+            for attempt in 1..=MAX_STALLS {
+                // Healthy viewer promptly acks its frame; bad viewer never acks.
+                healthy.inflight.lock().push_back(Inflight {
+                    id: cycle * 10 + attempt,
+                    sent: Instant::now(),
+                    bytes: 1000,
+                });
+                healthy.on_ack(cycle * 10 + attempt);
+
+                bad.inflight.lock().push_back(Inflight {
+                    id: cycle * 10 + attempt,
+                    sent: old,
+                    bytes: 1000,
+                });
+                assert!(flow_ok(&hub, 16.67));
+
+                if attempt < MAX_STALLS {
+                    // Simulate bad client receiving a keyframe and stalling again;
+                    // RateCtl must ignore it while stalls > 0.
+                    bad.started.store(true, Ordering::Relaxed);
+                    bad.inflight.lock().push_back(Inflight {
+                        id: 100 + cycle * 10 + attempt,
+                        sent: Instant::now() - Duration::from_millis(500),
+                        bytes: 1000,
+                    });
+                    rc.last_eval = Instant::now() - Duration::from_secs(1);
+                    rc.update(&hub, &hub.video_clients());
+                    assert_eq!(
+                        rc.target, initial_target,
+                        "stalled client on reconnect cycle {cycle} dragged RateCtl down"
+                    );
+                    bad.inflight.lock().clear();
+                }
+            }
+
+            assert!(!bad.video.load(Ordering::Relaxed));
+            assert!(
+                matches!(brx.try_recv(), Ok(Out::Text(s)) if s == "{\"t\":\"close\",\"reason\":\"stalled\"}")
+            );
+            hub.remove_client(bad.id);
+            assert_eq!(hub.video_clients().len(), 1);
+            assert_eq!(hub.video_clients()[0].id, healthy.id);
+            assert!(hrx.try_recv().is_err());
+        }
     }
 }
