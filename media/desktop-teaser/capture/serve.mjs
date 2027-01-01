@@ -24,7 +24,7 @@ names.forEach((name, i) => {
   server.on('upgrade', (req, socket) => {
     const key = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`);
-    socket.write(message(1, Buffer.from(JSON.stringify({ t: 'hello', w: 2048, h: 1280, stripes: [[0, 1280]], os: 'linux' }))));
+    socket.write(message(1, Buffer.from(JSON.stringify({ t: 'hello', w: 2560, h: 1600, stripes: [[0, 1600]], os: 'linux' }))));
     let n = 0, id = 0, timer, rest = Buffer.alloc(0);
     const send = () => {
       if (n >= frames.length) return clearInterval(timer);

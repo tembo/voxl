@@ -1,31 +1,46 @@
 <!doctype html>
 <meta charset="utf-8">
-<style>
-  @font-face { font-family: Inter; src: url(/inter.woff2); font-weight: 100 900; }
-  @font-face { font-family: "JetBrains Mono"; src: url(/mono.ttf); font-weight: 100 800; }
-  body { margin: 0; }
-</style>
+<style>@font-face { font-family: Inter; src: url(/inter.woff2); font-weight: 100 900; }</style>
 <canvas></canvas>
 <script type="module">
-  import { machines } from './desktops.js';
-  const canvas = document.querySelector('canvas'), c = canvas.getContext('2d', { willReadFrequently: true });
-  await Promise.all(['400 20px Inter', '400 20px "JetBrains Mono"'].map((f) => document.fonts.load(f)));
-  const size = (w, h) => { if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; } };
-  const film = await import('./film.js').catch((e) => { window.filmError = String(e); });
-  await film?.ready;
-  window.frame = async (what, t, scale) => {
-    c.reset();
-    if (what === 'film') {
-      size(film.width * scale, film.height * scale);
-      c.scale(scale, scale);
-      film.draw(c, t);
-    } else {
-      size(1600 * scale, 1000 * scale);
-      c.scale(scale, scale);
-      machines.find((m) => m.name === what).draw(c, t);
+  const film = await import('./film.js').catch((e) => { window.filmError = String(e?.stack ?? e); });
+  await document.fonts.load('400 20px Inter');
+  const { width, height } = film, canvas = document.querySelector('canvas');
+  // Drawn at twice the size and scaled down, so that edges are smooth wherever they fall.
+  const big = new OffscreenCanvas(2 * width, 2 * height), c = big.getContext('2d', { willReadFrequently: true });
+  canvas.width = width;
+  canvas.height = height;
+  const out = canvas.getContext('2d', { willReadFrequently: true });
+
+  /** The mean of moments spread over half the frame's time: a camera's 180 degree shutter. */
+  window.frame = async (t) => {
+    await film.prepare(t);
+    const shutter = 0.5 / film.fps, n = film.samples(t, shutter), sum = new Float32Array(width * height * 3);
+    for (let i = 0; i < n; i++) {
+      c.reset();
+      c.scale(2, 2);
+      film.draw(c, t + (n > 1 ? (i + 0.5) / n : 0) * shutter);
+      const data = c.getImageData(0, 0, 2 * width, 2 * height).data, row = 8 * width;
+      for (let y = 0, o = 0; y < height; y++) {
+        for (let p = 2 * y * row, end = p + row; p < end; p += 8, o += 3) {
+          sum[o] += data[p] + data[p + 4] + data[p + row] + data[p + row + 4];
+          sum[o + 1] += data[p + 1] + data[p + 5] + data[p + row + 1] + data[p + row + 5];
+          sum[o + 2] += data[p + 2] + data[p + 6] + data[p + row + 2] + data[p + row + 6];
+        }
+      }
     }
+    const image = out.createImageData(width, height), scale = 1 / (4 * n);
+    for (let i = 0, o = 0; i < image.data.length; i += 4, o += 3) {
+      image.data[i] = sum[o] * scale + 0.5;
+      image.data[i + 1] = sum[o + 1] * scale + 0.5;
+      image.data[i + 2] = sum[o + 2] * scale + 0.5;
+      image.data[i + 3] = 255;
+    }
+    out.putImageData(image, 0, 0);
     const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
     await fetch('/out', { method: 'POST', body: blob });
   };
+  /** For checks: where everything is, and how many moments are averaged. */
+  window.motion = (t) => ({ t, samples: film.samples(t, 0.5 / film.fps), ...film.marks(t) });
   window.ready = true;
 </script>

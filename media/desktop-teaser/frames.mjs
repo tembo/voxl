@@ -1,6 +1,7 @@
 // Draws frames in headless Chromium and saves them as PNG.
-//   node frames.mjs <out folder> <film | machine name> <scale> <from s> <to s> [fps=60]
-//   node frames.mjs <out folder> <film | machine name> <scale> at <s> <s> ...
+//   node frames.mjs <out folder>                 every frame of the film
+//   node frames.mjs <out folder> at <s> <s> ...  some moments
+//   node frames.mjs <out file.json> motion       where everything is in every frame, for checks
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -9,12 +10,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const here = import.meta.dirname;
-const [out, what, scale, from, ...rest] = process.argv.slice(2);
-const times = from === 'at' ? rest.map(Number)
-  : Array.from({ length: Math.round((rest[0] - from) * (rest[1] ?? 60)) }, (_, i) => +from + i / (rest[1] ?? 60));
-mkdirSync(out, { recursive: true });
+const [out, what, ...rest] = process.argv.slice(2), fps = 60;
+const footage = process.env.FOOTAGE ?? join(here, 'footage');
+const length = +readFileSync(join(here, 'src/film.js'), 'utf8').match(/length = ([\d.]+)/)[1];
+const times = what === 'at' ? rest.map(Number) : Array.from({ length: Math.round(length * fps) }, (_, i) => i / fps);
+if (what !== 'motion') mkdirSync(out, { recursive: true });
 
-const types = { html: 'text/html', js: 'text/javascript', png: 'image/png' };
+const types = { html: 'text/html', js: 'text/javascript', png: 'image/png', jpg: 'image/jpeg', json: 'application/json' };
 async function worker(next) {
   let save;
   const server = createServer((req, res) => {
@@ -25,7 +27,7 @@ async function worker(next) {
     }
     const path = req.url === '/' ? '/index.html' : req.url;
     const file = path === '/inter.woff2' ? join(here, '../../web/inter.woff2')
-      : path === '/mono.ttf' ? join(process.env.MONO_FONT, 'JetBrainsMono[wght].ttf')
+      : path.startsWith('/footage/') ? join(footage, path.slice(9))
       : path.startsWith('/chrome/') ? join(here, path) : join(here, 'src', path);
     try {
       res.setHeader('content-type', types[file.split('.').pop()] ?? 'application/octet-stream');
@@ -52,19 +54,23 @@ async function worker(next) {
   };
   await call('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/` });
   for (let i = 0; !(await run('window.ready === true')); i++) {
-    if (i > 200) throw new Error('the page did not load');
+    if (await run('window.filmError')) break;
+    if (i > 600) throw new Error('the page did not load');
     await new Promise((r) => setTimeout(r, 50));
   }
   const problem = await run('window.filmError');
-  if (problem && what === 'film') throw new Error(problem);
+  if (problem) throw new Error(problem);
   for (let i = next(); i < times.length; i = next()) {
     save = (data) => writeFile(join(out, `${String(i).padStart(5, '0')}.png`), data);
-    await run(`frame(${JSON.stringify(what)}, ${times[i]}, ${scale})`);
+    if (what === 'motion') motion[i] = await run(`motion(${times[i]})`);
+    else await run(`frame(${times[i]})`);
   }
   ws.close();
   server.close();
   await new Promise((r) => { browser.on('exit', r); browser.kill(); });
   rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
 }
+const motion = [];
 let taken = 0;
-await Promise.all(Array.from({ length: Math.min(+(process.env.JOBS ?? 6), times.length) }, () => worker(() => taken++)));
+await Promise.all(Array.from({ length: Math.min(+(process.env.JOBS ?? 8), times.length) }, () => worker(() => taken++)));
+if (what === 'motion') await writeFile(out, JSON.stringify(motion));
