@@ -145,13 +145,14 @@ import VoxlProtocol
         let server = try Server()
         let connection = await connect(try await server.machine())
         await connection.setPreview(true)
+        // Both turn video on, so each has to arrive before what follows is counted.
+        try await wait("no preview") { server.video == [false, true] }
         await connection.setVideo(true)
-        try await wait("no video") { server.video.last == true }
-        let before = server.video
+        try await wait("no video") { server.video == [false, true, true] }
         for _ in 1...3 { try await move(server) }
         await connection.setPreview(false)
         try await Task.sleep(for: .milliseconds(200))
-        #expect(server.video == before)
+        #expect(server.video == [false, true, true])
         await connection.stop()
     }
 
