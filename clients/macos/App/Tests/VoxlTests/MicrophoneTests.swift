@@ -160,10 +160,12 @@ import VoxlKit
 
         let input = try await turnOn(model, server)
         #expect(model.microphone.user == model.tabs[0].id && input.isRunning)
+        try await wait { model.microphone.notice?.isOn == true }
         input.say("one")
         input.say("two")
         model.microphone.toggle(for: model.tabs[0])
         #expect(model.microphone.user == nil && !input.isRunning)
+        #expect(model.microphone.notice?.isOn == false && model.microphone.notice?.reason == nil)
         try await wait { server.heard.last == "mi,0" }
         #expect(server.heard == ["mi,1", "one", "two", "mi,0"])
     }
@@ -176,6 +178,7 @@ import VoxlKit
         server.send(#"{"t":"mic","on":false}"#)
         try await wait { model.microphone.user == nil }
         #expect(!input.isRunning && model.tabs[0].takesMicrophone && problems.isEmpty)
+        #expect(model.microphone.notice?.isOn == false && model.microphone.notice?.reason != nil, "nobody here turned it off")
     }
 
     @Test func itStaysOffAfterAReconnect() async throws {
@@ -185,6 +188,7 @@ import VoxlKit
         server.send(#"{"t":"close"}"#)
         try await wait { session.state != .connected }
         #expect(model.microphone.user == nil && !input.isRunning && !session.takesMicrophone)
+        #expect(model.microphone.notice?.isOn == false && model.microphone.notice?.reason != nil)
         session.retry()
         try await wait { session.state == .connected && session.takesMicrophone }
         #expect(server.connections == 2 && model.microphone.user == nil && inputs.count == 1)
@@ -225,6 +229,7 @@ import VoxlKit
         model.microphone.toggle(for: model.tabs[0])
         try await wait { self.problems == [.denied] }
         #expect(model.microphone.user == nil && inputs[0].starts == 0)
+        #expect(model.microphone.notice == nil, "it was never on")
 
         (allowed, problem) = (true, .noInput)
         model.microphone.toggle(for: model.tabs[0])

@@ -136,8 +136,8 @@ final class AppModel {
         session.loadPassword = { [weak self, weak session] in
             if let self, let session { loadPassword(for: session) }
         }
-        session.onMicrophoneLost = { [weak self, weak session] in
-            if let self, let session { microphone.stop(for: session) }
+        session.onMicrophoneLost = { [weak self, weak session] loss in
+            if let self, let session { microphone.lost(by: session, loss) }
         }
         sessions[id] = session
         loadPassword(for: session)
@@ -188,7 +188,7 @@ final class MachineSession: Identifiable {
     /// Reads the password again and connects.
     @ObservationIgnored var loadPassword: (() -> Void)?
     /// It can't have the microphone any more: disconnected, closed or taken by another client.
-    @ObservationIgnored var onMicrophoneLost: (() -> Void)?
+    @ObservationIgnored var onMicrophoneLost: ((Microphone.Loss) -> Void)?
     /// The one in use; nil until it's read from the Keychain.
     @ObservationIgnored private(set) var password: String?
     @ObservationIgnored private var connection: MachineConnection?
@@ -251,7 +251,7 @@ final class MachineSession: Identifiable {
     }
 
     func stop() {
-        loseMicrophone()
+        loseMicrophone(.closed)
         transfers.stop()
         fileAccess = nil
         view.releaseKeys()
@@ -268,9 +268,9 @@ final class MachineSession: Identifiable {
     /// Where packets go, from any thread: this connection only, not one that replaces it.
     var microphonePackets: @Sendable (Data) -> Void { { [weak connection] in connection?.sendMicrophone($0) } }
 
-    private func loseMicrophone() {
+    private func loseMicrophone(_ loss: Microphone.Loss) {
         takesMicrophone = false
-        onMicrophoneLost?()
+        onMicrophoneLost?(loss)
     }
 
     func waitForPassword(of machine: Machine) {
@@ -305,7 +305,7 @@ final class MachineSession: Identifiable {
         state = new
         if new != .connected {
             readiness.disconnected()
-            loseMicrophone()
+            loseMicrophone(.disconnected)
             view.resetClipboard()
         }
         // Its password or certificate isn't good any more, for files either.
@@ -323,7 +323,7 @@ final class MachineSession: Identifiable {
             view.show(hello)
             fileAccess = hello.files
             transfers.connected(hello)
-            if hello.microphone { takesMicrophone = true } else { loseMicrophone() }
+            if hello.microphone { takesMicrophone = true } else { loseMicrophone(.closed) }
             desktop = CGSize(width: hello.width, height: hello.height)
             if let os = hello.os { onPlatform?(os) }
         case .cursor(let image):
@@ -331,7 +331,7 @@ final class MachineSession: Identifiable {
         case .clipboard(let item):
             view.receiveClipboard(item)
         case .microphone(let on):
-            if !on { onMicrophoneLost?() }
+            if !on { onMicrophoneLost?(.taken) }
         }
     }
 }

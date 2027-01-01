@@ -101,7 +101,8 @@ after every ad-hoc build that changed.
   its voxl runs with `--microphone-enabled` (see below). One machine has it at a time
   (`Microphone`). It stays on in another tab or app, and goes off when the machine
   disconnects, its tab closes, the Mac sleeps or another client takes it. Only the user turns
-  it on: it isn't saved, and doesn't come back after a reconnect.
+  it on: it isn't saved, and doesn't come back after a reconnect. A notice
+  says when it goes on or off, and why if the user didn't do it.
 - `MicrophoneCapture` sends 20 ms Opus packets and follows the default input device. It
   doesn't use Apple's voice processing, which turned other sound on the Mac down by 8 dB at
   its lowest setting. So there is no echo cancellation: use headphones for calls.
