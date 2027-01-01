@@ -16,5 +16,5 @@ vtool -set-build-version macos 15.0 "$(xcrun --show-sdk-version)" -replace -outp
 cp App/Packaging/Info.plist "$app/Contents/Info.plist"
 swift App/Packaging/make-icon.swift build/AppIcon.iconset
 iconutil -c icns build/AppIcon.iconset -o "$app/Contents/Resources/AppIcon.icns"
-codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app"
+codesign --force --options runtime --entitlements App/Packaging/voxl.entitlements --sign "${SIGN_IDENTITY:--}" "$app"
 echo "Built $PWD/$app"

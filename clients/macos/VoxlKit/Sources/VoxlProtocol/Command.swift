@@ -16,6 +16,8 @@ public enum Command: Equatable, Sendable {
     /// Lets go of every key and button.
     case releaseAll
     case clipboard(String)
+    /// Takes the machine's microphone, from any other client that has it, or gives it up.
+    case microphone(Bool)
 
     public var text: String {
         switch self {
@@ -29,6 +31,7 @@ public enum Command: Equatable, Sendable {
         case .key(let keysym, let down): "k,\(keysym),\(down ? 1 : 0)"
         case .releaseAll: "r"
         case .clipboard(let text): "c,\(text)"
+        case .microphone(let on): "mi,\(on ? 1 : 0)"
         }
     }
 

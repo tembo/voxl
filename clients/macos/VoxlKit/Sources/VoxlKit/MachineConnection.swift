@@ -41,6 +41,8 @@ public actor MachineConnection {
         case stream(UInt64)
         case cursor(CursorImage)
         case clipboard(ClipboardItem)
+        /// This client has the machine's microphone, or lost it to another one.
+        case microphone(Bool)
     }
 
     /// State changes and everything but video, in order.
@@ -193,6 +195,11 @@ public actor MachineConnection {
         send(Data([0x11]) + png, opcode: .binary)
     }
 
+    /// 20 ms of sound: one mono Opus packet.
+    public nonisolated func sendMicrophone(_ packet: Data) {
+        send(Data([0x12]) + packet, opcode: .binary)
+    }
+
     private nonisolated func send(_ data: Data, opcode: NWProtocolWebSocket.Opcode) {
         guard let socket = open.withLock({ $0 }) else { return }
         let context = NWConnection.ContentContext(
@@ -312,6 +319,8 @@ public actor MachineConnection {
             if preview?.received(frame: packet.frame, parts: packet.parts) == true { restPreview() }
         case .cursor(let image):
             publish.yield(.cursor(image))
+        case .microphone(let on):
+            publish.yield(.microphone(on))
         case .close:
             lost()
         case .clipboard(let text):
