@@ -7,7 +7,7 @@ export const paper = '#f2f2f1';
 
 // The app, as in MainWindow, TitleBar, MachineView, MachineGrid and MachineTile.
 export const app = { w: 1040, h: 688, bar: 40, margin: 8, radius: 11 };
-const screen = { x: 8, y: 40, w: 1024, h: 640 };
+export const screen = { x: 8, y: 40, w: 1024, h: 640 };
 const tiles = [0, 1, 2, 3, 4, 5].map((i) => ({ x: 25 + (i % 3) * 337, y: 40 + (i < 3 ? 74 : 334), w: 317, h: 198 }));
 const caption = 42;
 // Where its tab is before it's picked. The one in front is wider, so it moves a little after.

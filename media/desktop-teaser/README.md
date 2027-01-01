@@ -10,7 +10,7 @@ no sound.
 ```
 
 `./render.sh glimpse` renders a quieter variation: the same performance from up close, at an angle, in
-black and white and mostly out of focus, which ends on the icon and the name alone. It has music, made by
+black and white with one thing in focus at a time, which ends on the icon and the name alone. It has music, made by
 `music.py`, and its cuts are on the beat.
 
 Both need Linux with Nix. To look at single moments first (the numbers are seconds):
