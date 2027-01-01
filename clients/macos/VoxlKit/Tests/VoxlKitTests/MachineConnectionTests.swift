@@ -80,21 +80,26 @@ import VoxlProtocol
 
     /// A connection, with the streams it started.
     private struct Client {
+        /// The streams nobody took yet.
+        private final class Started: Sendable { let streams = Mutex<[VideoStream]>([]) }
+
         let connection: MachineConnection
-        private let started: AsyncStream<VideoStream>
+        private let started = Started()
 
         init(_ machine: Machine, video: Bool, timeout: Duration) async {
-            let (started, add) = AsyncStream<VideoStream>.makeStream()
             connection = MachineConnection(
-                machine: machine, password: "synthetic", timeout: timeout, onStream: { add.yield($0) }, onFrame: { _, _ in })
-            self.started = started
+                machine: machine, password: "synthetic", timeout: timeout,
+                onStream: { [started] new in started.streams.withLock { $0.append(new) } }, onFrame: { _, _ in })
             await connection.setVideo(video)
             await connection.start()
         }
 
-        func nextStream() async throws -> VideoStream {
-            for await stream in started { return stream }
-            throw CancellationError()
+        func nextStream(by deadline: ContinuousClock.Instant? = nil) async throws -> VideoStream {
+            while true {
+                if let next = started.streams.withLock({ $0.isEmpty ? nil : $0.removeFirst() }) { return next }
+                try deadline?.check()
+                try await Task.sleep(for: .milliseconds(5))
+            }
         }
     }
 
@@ -104,15 +109,19 @@ import VoxlProtocol
         private let count = Mutex(0)
         var isEmpty: Bool { count.withLock { $0 == 0 } }
         init(of client: Client) {
-            Task { for await case .state(.reconnecting) in client.connection.events { count.withLock { $0 += 1 } } }
+            Task { [events = client.connection.events] in
+                for await case .state(.reconnecting) in events { count.withLock { $0 += 1 } }
+            }
         }
     }
 
-    /// Tries `attempt` with a timeout its first steps have to beat. Only a busy Mac is too slow
-    /// for that: nothing is checked then, and it's tried again with twice the time.
-    private func inTime(_ attempt: (_ timeout: Duration) async throws -> Bool) async throws {
+    /// Tries `attempt` with a timeout that some of its steps have to beat. Only a busy Mac is too
+    /// slow for that: then nothing was checked, and it's tried again with twice the time.
+    private func inTime(_ attempt: (_ timeout: Duration) async throws -> Void) async throws {
         var timeout = Duration.milliseconds(400)
-        while !(try await attempt(timeout)) { timeout *= 2 }
+        while true {
+            do { return try await attempt(timeout) } catch is TooSlow { timeout *= 2 }
+        }
     }
 
     @Test(.timeLimit(.minutes(1))) func aServerThatSaysNothingIsTriedAgain() async throws {
@@ -123,72 +132,59 @@ import VoxlProtocol
     }
 
     @Test(.timeLimit(.minutes(1))) func aVisibleStreamWithoutAPictureIsTriedAgain() async throws {
-        let server = try Server(hello: Self.hello)
-        let client = await Client(try await server.machine(), video: true, timeout: .milliseconds(300))
-        let first = try await client.nextStream()
-        let second = try await client.nextStream()
-        #expect(second.id > first.id && server.connections >= 2)
-        await client.connection.stop()
+        try await inTime { timeout in
+            let server = try Server(hello: Self.hello), machine = try await server.machine()
+            let deadline = ContinuousClock.now + timeout
+            let client = await Client(machine, video: true, timeout: timeout)
+            let first = try await client.nextStream(by: deadline)
+            let second = try await client.nextStream()
+            #expect(second.id > first.id && server.connections >= 2)
+            await client.connection.stop()
+        }
     }
 
     @Test(.timeLimit(.minutes(1))) func aHiddenTabDoesNotWaitForAPictureUntilItIsShown() async throws {
         try await inTime { timeout in
             let server = try Server(hello: Self.hello), machine = try await server.machine()
-            let start = ContinuousClock.now
+            var deadline = ContinuousClock.now + timeout
             let client = await Client(machine, video: false, timeout: timeout), losses = Losses(of: client)
-            let first = try await client.nextStream()
-            guard start.duration(to: .now) < timeout else {
-                await client.connection.stop()
-                return false
-            }
+            let first = try await client.nextStream(by: deadline)
+            try deadline.check()
             try await Task.sleep(for: timeout * 3)
             #expect(losses.isEmpty)
 
-            let show = ContinuousClock.now
+            deadline = .now + timeout
             await client.connection.setVideo(true)
-            let shown = try await client.nextStream()
-            let connections = server.connections
-            guard show.duration(to: .now) < timeout else {
-                await client.connection.stop()
-                return false
-            }
+            let shown = try await client.nextStream(by: deadline), connections = server.connections
+            try deadline.check()
             #expect(connections == 1 && shown.id > first.id, "showing it starts a stream, on the same connection")
             _ = try await client.nextStream()
             #expect(server.connections >= 2, "no picture came, so it's tried again")
             await client.connection.stop()
-            return true
         }
     }
 
     @Test(.timeLimit(.minutes(1))) func aPictureEndsTheWaitUntilTheNextStream() async throws {
         try await inTime { timeout in
             let server = try Server(hello: Self.hello), machine = try await server.machine()
-            let start = ContinuousClock.now
+            var deadline = ContinuousClock.now + timeout
             let client = await Client(machine, video: true, timeout: timeout), losses = Losses(of: client)
-            let first = try await client.nextStream()
+            let first = try await client.nextStream(by: deadline)
             await client.connection.presented(stream: first.id)
-            guard start.duration(to: .now) < timeout else {
-                await client.connection.stop()
-                return false
-            }
+            try deadline.check()
             try await Task.sleep(for: timeout * 3)
             #expect(losses.isEmpty)
 
             // The desktop is resized, and a picture from before that doesn't count.
-            let resize = ContinuousClock.now
+            deadline = .now + timeout
             server.send(Self.hello)
-            let second = try await client.nextStream()
-            let connections = server.connections
-            guard resize.duration(to: .now) < timeout else {
-                await client.connection.stop()
-                return false
-            }
+            let second = try await client.nextStream(by: deadline), connections = server.connections
+            try deadline.check()
             #expect(connections == 1 && second.id > first.id)
             await client.connection.presented(stream: first.id)
             _ = try await client.nextStream()
             #expect(server.connections >= 2, "no picture came, so it's tried again")
             await client.connection.stop()
-            return true
         }
     }
 
@@ -219,27 +215,25 @@ import VoxlProtocol
             }
         }
         // Never whole, so the connection is tried again.
-        let server = try Server(hello: hello)
-        let client = await Client(try await server.machine(), video: true, timeout: .milliseconds(400))
-        await draw(try await client.nextStream(), [stripes], for: client)
-        _ = try await client.nextStream()
-        #expect(server.connections >= 2)
-        await client.connection.stop()
-
+        try await inTime { timeout in
+            let server = try Server(hello: hello), machine = try await server.machine()
+            let deadline = ContinuousClock.now + timeout
+            let client = await Client(machine, video: true, timeout: timeout)
+            await draw(try await client.nextStream(by: deadline), [stripes], for: client)
+            _ = try await client.nextStream()
+            #expect(server.connections >= 2)
+            await client.connection.stop()
+        }
         // Whole in time, after the same incomplete draw.
         try await inTime { timeout in
             let server = try Server(hello: hello), machine = try await server.machine()
-            let start = ContinuousClock.now
+            let deadline = ContinuousClock.now + timeout
             let client = await Client(machine, video: true, timeout: timeout), losses = Losses(of: client)
-            await draw(try await client.nextStream(), [stripes, 2], for: client)
-            guard start.duration(to: .now) < timeout else {
-                await client.connection.stop()
-                return false
-            }
+            await draw(try await client.nextStream(by: deadline), [stripes, 2], for: client)
+            try deadline.check()
             try await Task.sleep(for: timeout * 3)
             #expect(losses.isEmpty)
             await client.connection.stop()
-            return true
         }
     }
 
@@ -291,4 +285,11 @@ import VoxlProtocol
         #expect(received == [.text("copied on remote"), .png(png)])
         await client.connection.stop()
     }
+}
+
+private struct TooSlow: Error {}
+
+private extension ContinuousClock.Instant {
+    /// Throws `TooSlow` if this deadline has passed.
+    func check() throws { if self <= .now { throw TooSlow() } }
 }
