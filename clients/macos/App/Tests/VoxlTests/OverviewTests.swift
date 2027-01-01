@@ -102,7 +102,8 @@ import VoxlProtocol
         }
         model.restore()
         window.orderFront(nil)
-        try await until { self.model.tabs.allSatisfy { $0.state == .connected } }
+        // Connecting can be faster than SwiftUI, which puts the views in the window.
+        try await until { self.model.tabs.allSatisfy { $0.state == .connected && $0.view.window === self.window } }
     }
 
     private func finish() {
@@ -165,6 +166,16 @@ import VoxlProtocol
         try await Task.sleep(for: .milliseconds(300))
         #expect(!view.acceptsInput && window.firstResponder === grid)
         #expect(servers[0].input == ["k,97,1"] && servers[1].input.isEmpty)
+    }
+
+    @Test func aMachineShownJustBeforeDoesNotTakeTheKeyboardFromIt() async throws {
+        defer { finish() }
+        model.select(b.id)
+        // SwiftUI gives the machine the keyboard a moment after this.
+        window.contentView?.layoutSubtreeIfNeeded()
+        let grid = open()
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(window.firstResponder === grid)
     }
 
     @Test func arrowsAndReturnChooseAndEscapeGoesBack() async throws {

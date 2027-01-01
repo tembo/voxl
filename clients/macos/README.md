@@ -7,6 +7,7 @@ speaks the same WebSocket protocol as the browser client, so any voxl server wor
 ```sh
 ./build.sh                     # makes "build/voxl.app" (built with Xcode 27; needs Swift 6)
 open "build/voxl.app"
+swift test --no-parallel       # the app's tests share its windows, so one at a time
 cd VoxlKit && swift test       # on Linux this runs the protocol tests only
 ```
 
