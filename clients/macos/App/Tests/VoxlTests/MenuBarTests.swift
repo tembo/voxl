@@ -195,8 +195,6 @@ import VoxlKit
         defer { finish() }
         let (delegate, window) = try launch()
         let view = try #require(NSApp.mainMenu?.items.lazy.compactMap(\.submenu).first { $0.title == "View" })
-        // OverviewTests runs at the same time, and its window would count as one of voxl's.
-        for other in NSApp.windows where other is MainWindow { other.orderOut(nil) }
         window.close()
         try perform("Show in Menu Bar", in: view)
         #expect(delegate.applicationShouldTerminateAfterLastWindowClosed(NSApp))

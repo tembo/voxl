@@ -14,7 +14,7 @@ class MainWindow: NSWindow, NSWindowDelegate {
     /// Of the window and of the desktop's frame in it.
     static let cornerRadius: CGFloat = 11
 
-    private let model: AppModel
+    let model: AppModel
     /// The one machine in this window; nil in the main window.
     let machine: UUID?
     /// Brings a machine to the front, in whichever window it is.

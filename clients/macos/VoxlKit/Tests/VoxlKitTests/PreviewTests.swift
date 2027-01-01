@@ -81,6 +81,16 @@ import VoxlProtocol
         return connection
     }
 
+    /// Something moves until the video goes off, however slowly the pictures come.
+    private func moveUntilRest(_ server: Server) async throws {
+        var id: UInt8 = 0
+        while server.video.last != false {
+            id &+= 1
+            server.sendFrame(id)
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
     /// A quarter of a second of something moving.
     private func move(_ server: Server) async throws {
         for i in 1...10 {
@@ -116,12 +126,10 @@ import VoxlProtocol
         let connection = await connect(try await server.machine())
         await connection.setPreview(true)
         try await wait("no video") { server.video.last == true }
-        try await move(server)
-        try await wait("no rest") { server.video.last == false }
+        try await moveUntilRest(server)
         let count = server.video.count
         try await wait("no second picture") { server.video.count == count + 1 && server.video.last == true }
-        try await move(server)
-        try await wait("no second rest") { server.video.last == false }
+        try await moveUntilRest(server)
         // Closed during a rest: that doesn't end with video.
         await connection.setPreview(false)
         let closed = server.video
@@ -132,13 +140,23 @@ import VoxlProtocol
 
     /// A Mac whose display sleeps sends no picture, and connecting again would turn it on.
     @Test(.timeLimit(.minutes(1))) func noPictureIsNoReasonToConnectAgain() async throws {
-        let server = try Server()
-        let connection = await connect(try await server.machine(os: "macos"), timeout: .milliseconds(200))
-        await connection.setPreview(true)
-        try await wait("no video") { server.video.last == true }
-        try await Task.sleep(for: .milliseconds(1200))
-        #expect(server.connections == 1)
-        await connection.stop()
+        // The hello has to beat the timeout. If a busy Mac is too slow for that, it gets more time.
+        var timeout = Duration.milliseconds(200)
+        while true {
+            let server = try Server(), machine = try await server.machine(os: "macos")
+            let start = ContinuousClock.now
+            let connection = await connect(machine, timeout: timeout)
+            await connection.setPreview(true)
+            try await wait("no video") { server.video.last == true }
+            let isInTime = start.duration(to: .now) < timeout
+            if isInTime {
+                try await Task.sleep(for: timeout * 6)
+                #expect(server.connections == 1)
+            }
+            await connection.stop()
+            if isInTime { return }
+            timeout *= 2
+        }
     }
 
     @Test(.timeLimit(.minutes(1))) func theMachineOnScreenIsNotSlowedDown() async throws {

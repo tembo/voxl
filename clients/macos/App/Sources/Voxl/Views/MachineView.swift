@@ -102,6 +102,8 @@ private struct StreamHost: NSViewRepresentable {
         DispatchQueue.main.async {
             guard let window = view.window, view.superview === host else { return }
             if hasKeyboard {
+                // The overview may have opened since, and has the keyboard then.
+                if (window as? MainWindow)?.model.isShowingAll == true { return }
                 if window.firstResponder !== view { window.makeFirstResponder(view) }
             } else if window.firstResponder === view {
                 window.makeFirstResponder(nil)
