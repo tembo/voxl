@@ -12,7 +12,8 @@ import { join } from 'node:path';
 const here = import.meta.dirname;
 const [out, what, ...rest] = process.argv.slice(2), fps = 60;
 const footage = process.env.FOOTAGE ?? join(here, 'footage');
-const length = +readFileSync(join(here, 'src/film.js'), 'utf8').match(/length = ([\d.]+)/)[1];
+const film = process.env.FILM ?? 'film';
+const length = +readFileSync(join(here, `src/${film}.js`), 'utf8').match(/length = ([\d.]+)/)[1];
 const times = what === 'at' ? rest.map(Number) : Array.from({ length: Math.round(length * fps) }, (_, i) => i / fps);
 if (what !== 'motion') mkdirSync(out, { recursive: true });
 
@@ -25,7 +26,7 @@ async function worker(next) {
       req.on('data', (d) => parts.push(d)).on('end', async () => { await save(Buffer.concat(parts)); res.end(); });
       return;
     }
-    const path = req.url === '/' ? '/index.html' : req.url;
+    const { pathname } = new URL(req.url, 'http://x'), path = pathname === '/' ? '/index.html' : pathname;
     const file = path === '/inter.woff2' ? join(here, '../../web/inter.woff2')
       : path.startsWith('/footage/') ? join(footage, path.slice(9))
       : path.startsWith('/chrome/') ? join(here, path) : join(here, 'src', path);
@@ -52,7 +53,7 @@ async function worker(next) {
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
     return result.result.value;
   };
-  await call('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/` });
+  await call('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/?film=${film}` });
   for (let i = 0; !(await run('window.ready === true')); i++) {
     if (await run('window.filmError')) break;
     if (i > 600) throw new Error('the page did not load');

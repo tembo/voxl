@@ -3,7 +3,7 @@
 <style>@font-face { font-family: Inter; src: url(/inter.woff2); font-weight: 100 900; }</style>
 <canvas></canvas>
 <script type="module">
-  const film = await import('./film.js').catch((e) => { window.filmError = String(e?.stack ?? e); });
+  const film = await import(`./${new URLSearchParams(location.search).get('film') ?? 'film'}.js`).catch((e) => { window.filmError = String(e?.stack ?? e); });
   await document.fonts.load('400 20px Inter');
   const { width, height } = film, canvas = document.querySelector('canvas');
   // Drawn at twice the size and scaled down, so that edges are smooth wherever they fall.
@@ -29,11 +29,12 @@
         }
       }
     }
-    const image = out.createImageData(width, height), scale = 1 / (4 * n);
+    for (let i = 0, scale = 1 / (4 * n); i < sum.length; i++) sum[i] *= scale;
+    const seen = film.develop ? film.develop(sum, t) : sum, image = out.createImageData(width, height);
     for (let i = 0, o = 0; i < image.data.length; i += 4, o += 3) {
-      image.data[i] = sum[o] * scale + 0.5;
-      image.data[i + 1] = sum[o + 1] * scale + 0.5;
-      image.data[i + 2] = sum[o + 2] * scale + 0.5;
+      image.data[i] = seen[o] + 0.5;
+      image.data[i + 1] = seen[o + 1] + 0.5;
+      image.data[i + 2] = seen[o + 2] + 0.5;
       image.data[i + 3] = 255;
     }
     out.putImageData(image, 0, 0);

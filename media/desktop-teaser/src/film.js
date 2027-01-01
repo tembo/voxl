@@ -3,10 +3,10 @@
 import { cutRect, icon, smoothRect } from './icon.js';
 
 export const width = 1920, height = 1080, fps = 60, length = 9.8;
-const paper = '#f2f2f1';
+export const paper = '#f2f2f1';
 
 // The app, as in MainWindow, TitleBar, MachineView, MachineGrid and MachineTile.
-const app = { w: 1040, h: 688, bar: 40, margin: 8, radius: 11 };
+export const app = { w: 1040, h: 688, bar: 40, margin: 8, radius: 11 };
 const screen = { x: 8, y: 40, w: 1024, h: 640 };
 const tiles = [0, 1, 2, 3, 4, 5].map((i) => ({ x: 25 + (i % 3) * 337, y: 40 + (i < 3 ? 74 : 334), w: 317, h: 198 }));
 const caption = 42;
@@ -29,9 +29,9 @@ export const at = { click: 0.34, workshop: frames(43), tab: frames(228), grid: 5
 const grab = at.workshop + frames(takes[0].times.grab), drop = at.workshop + frames(takes[0].times.drop);
 const turned = at.tab + frames(takes[1].times.drop);
 
-const clamp = (x) => Math.min(Math.max(x, 0), 1);
-const lerp = (a, b, p) => a + (b - a) * p;
-const smooth = (p) => p * p * (3 - 2 * p);
+export const clamp = (x) => Math.min(Math.max(x, 0), 1);
+export const lerp = (a, b, p) => a + (b - a) * p;
+export const smooth = (p) => p * p * (3 - 2 * p);
 
 /** cubic-bezier(), as in CSS and Core Animation. */
 function bezier(x1, y1, x2, y2) {
@@ -44,9 +44,9 @@ function bezier(x1, y1, x2, y2) {
     return f(y1, y2, (lo + hi) / 2);
   };
 }
-const part = (t, from, to) => clamp((t - from) / (to - from));
+export const part = (t, from, to) => clamp((t - from) / (to - from));
 /** Off quickly, then a soft landing. */
-const swift = bezier(0.3, 0, 0.12, 1);
+export const swift = bezier(0.3, 0, 0.12, 1);
 /** What the app opens its overview with, in 0.28 s: MachineTile.animation. */
 const overview = bezier(0.2, 0.8, 0.2, 1);
 
@@ -125,7 +125,7 @@ function shade(c, shape, stops) {
 // MARK: The window, up to the overview
 
 const opening = (t) => swift(part(t, at.click - 0.03, at.click + 0.4));
-function drawWindow(c, t) {
+export function drawWindow(c, t) {
   // It opens from where the pointer clicked, in the middle of the page.
   const size = lerp(0.04, 1, opening(t));
   if (t < at.click) return;
@@ -214,7 +214,7 @@ function drawLayer(c, i, shape, path, fill, plain) {
   c.save();
   c.clip(path);
   if (plain < 1) {
-    const k = c.getTransform().a, pad = 1 + 0.16 * plain;
+    const { a, b } = c.getTransform(), k = Math.hypot(a, b), pad = 1 + 0.16 * plain;
     // As wide as the shape needs, in the desktop's own proportions.
     const w = Math.max(shape.w, shape.h * 1.6) * pad, h = w / 1.6;
     const r = { x: shape.x + (shape.w - w) / 2, y: shape.y + (shape.h - h) / 2, w, h };
@@ -253,7 +253,7 @@ function stack(t, view) {
   };
 }
 
-function drawStack(c, t, view) {
+export function drawStack(c, t, view) {
   const places = stack(t, view), { tile, front, second, third } = places, shape = smoothRect(tile);
   const whole = swift(part(t, at.stack, at.stack + 0.72));
 
@@ -318,7 +318,7 @@ function drawStack(c, t, view) {
   drawLayer(c, 1, front, smoothRect(front), shade(c, front, icon.lit), plain(0.378, 0.819));
 }
 
-function drawName(c, t) {
+export function drawName(c, t, all = true) {
   const line = (text, y, font, color, from) => {
     const p = part(t, from, from + 0.45);
     if (p <= 0) return;
@@ -332,7 +332,7 @@ function drawName(c, t) {
     c.letterSpacing = '0px';
   };
   line('voxl', 744, '600 62px Inter', '#111111', at.stack + 0.76);
-  line('Every machine, one window.', 800, '400 27px Inter', '#6b6b69', at.stack + 0.86);
+  if (all) line('Every machine, one window.', 800, '400 27px Inter', '#6b6b69', at.stack + 0.86);
 }
 
 /** The Mac's arrow, or the one of the desktop it's on. Just as tall, so it doesn't jump. */
@@ -365,8 +365,8 @@ const onPage = (view, [x, y]) => [width / 2 + (x - view.x) * view.zoom, height /
 
 /** Points on the page that show how fast things move: the pointer, and the corners of the
  *  window, of the front screen and, in the stack, of everything in it. */
-export function marks(t) {
-  const view = look(t), corners = (r) => [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]];
+export function marks(t, view = look(t)) {
+  const corners = (r) => [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]];
   const points = { pointer: [onPage(view, pointer(t))] };
   if (t < at.stack) {
     const size = lerp(0.04, 1, opening(t));
@@ -376,8 +376,8 @@ export function marks(t) {
   return points;
 }
 /** How many moments to average for a frame: one when all is still, else about one a pixel. */
-export function samples(t, shutter) {
-  const a = marks(t), b = marks(t + shutter);
+export function samples(t, shutter) { return moments(t, shutter, marks(t), marks(t + shutter)); }
+export function moments(t, shutter, a, b) {
   const far = Math.max(...Object.keys(a).filter((k) => b[k] && !(k === 'pointer' && t > at.stack)).flatMap((k) => a[k].map((p, i) => Math.hypot(p[0] - b[k][i][0], p[1] - b[k][i][1]))));
   const fades = [[at.grid, 0.3], [at.stack - 0.14, 1.04], [at.stack + 0.76, 0.6]].some(([from, long]) => t >= from - shutter && t < from + long);
   return Math.min(Math.max(Math.ceil(far * 1.2), fades ? 4 : 1), 64);

@@ -9,6 +9,9 @@ no sound.
 ./render.sh                     # writes out/voxl-desktop-teaser.mp4, in about a minute
 ```
 
+`./render.sh glimpse` renders a quieter variation: the same performance from up close, at an angle, in
+black and white and mostly out of focus, which ends on the icon and the name alone.
+
 Both need Linux with Nix. To look at single moments first (the numbers are seconds):
 
 ```sh
@@ -18,6 +21,7 @@ nix-shell --run 'node frames.mjs out/stills at 0 2.5 4.9 6.2 7.1 9.7'
 | File                    |                                                                                |
 | ----------------------- | ------------------------------------------------------------------------------ |
 | `src/film.js`           | camera, pointer, window, overview, stack, name. Times are in `at`, at the top  |
+| `src/glimpse.js`        | the variation: its shots, angle and lens. `FILM=glimpse` picks it in `frames.mjs` |
 | `src/icon.js`           | the icon's shapes, with the numbers of `clients/macos/App/Packaging/make-icon.swift` |
 | `src/index.html`        | averages up to 64 moments into each frame, for motion blur                     |
 | `capture/desktops/`     | the recorded machines: what they run, and what is done on them                 |
