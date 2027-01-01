@@ -2,6 +2,7 @@
 # Renders a film to out/.
 #   render.sh            voxl-desktop-teaser.mp4, from src/film.js, without sound
 #   render.sh glimpse    voxl-desktop-teaser-glimpse.mp4, from src/glimpse.js, with music.py
+#   render.sh launch     voxl-desktop-launch.mp4, from src/launch.js, with launch-music.py
 set -euo pipefail
 cd "$(dirname "$0")"
 [ -n "${IN_NIX_SHELL:-}" ] || exec nix-shell --run "./render.sh ${1:-}"
@@ -9,11 +10,13 @@ cd "$(dirname "$0")"
 
 export FILM=${1:-film}
 name=voxl-desktop-teaser${1:+-$1}
+score=music.py
+[ "$FILM" != launch ] || { name=voxl-desktop-launch; score=launch-music.py; }
 rm -rf "out/$FILM"
 node frames.mjs "out/$FILM"
 music=()
-if [ "$FILM" = glimpse ]; then
-  python3 music.py out/music.wav
+if [ "$FILM" != film ]; then
+  python3 "$score" out/music.wav
   music=(-i out/music.wav -c:a aac -b:a 256k)
 fi
 ffmpeg -v error -y -framerate 60 -i "out/$FILM/%05d.png" "${music[@]}" \
