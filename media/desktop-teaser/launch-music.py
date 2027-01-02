@@ -9,14 +9,14 @@ import wave
 
 import numpy as np
 
-RATE, BEAT, LENGTH = 48000, 0.5, 23.75
+RATE, BEAT, LENGTH = 48000, 0.5, 29.25
 N, TAIL = int(RATE * LENGTH), RATE * 4
-DROP, GRID, ICON = 6.5, 19.78, 21.75
-QUIET, FULL = 14, 15
+DROP, GRID, ICON = 10, 24.78, 27.25
+QUIET, FULL = 18.25, 19.5
 # When the film changes tab, and the lines it types: start, letters, letters a second.
-TABS = [1.5, 2.5, 3.25, 4, 4.25, 4.5, 4.75, 6.5, 8.5, 11, 12.25, 17, 17.5, 18, 18.5, 19]
-TYPED = [(-0.45, 18, 20), (1.52, 10, 26), (2.52, 8, 26), (3.27, 9, 26), (4.77, 17, 24), (6.52, 10, 24), (8.52, 13, 30), (11.02, 10, 30), (12.85, 12, 30),
-         (14.02, 15, 24), (15.77, 18, 24)]
+TABS = [2, 3.25, 4.5, 5.75, 6.25, 6.75, 7.25, 10, 12, 14.75, 16.5, 22, 22.5, 23, 23.5, 24]
+TYPED = [(-0.45, 18, 20), (2.02, 10, 26), (3.27, 8, 26), (4.52, 9, 26), (7.27, 16, 24), (8.35, 12, 22), (10.02, 10, 24), (12.02, 13, 30),
+         (14.77, 10, 30), (17.07, 12, 30), (18.27, 15, 24), (20.27, 18, 24)]
 rng = np.random.default_rng(5)
 dry, wet, held = (np.zeros((N + TAIL, 2)) for _ in range(3))
 kicks = []
@@ -74,7 +74,7 @@ for start, letters, speed in TYPED:
     for k in range(letters):
         at = start + k / speed
         if at >= 0:
-            loud = rng.uniform(0.6, 1) * (1 if (at < DROP and not 3 < at < 4.7) or QUIET <= at < FULL else 0.55)
+            loud = rng.uniform(0.6, 1) * (1 if (at < DROP and not 4.5 < at < 7.2) or QUIET <= at < FULL else 0.55)
             put(dry, at, noise(0.04, 0.005, rng.uniform(1300, 1900), 6500), 0.75 * loud, rng.uniform(-0.25, 0.25))
             t = times(0.05)
             put(dry, at, np.sin(2 * np.pi * rng.uniform(170, 210) * t) * np.exp(-t * 90) * fade(t, 0.001, 0.01), 0.3 * loud)
@@ -98,24 +98,24 @@ def hit(at, names, level=1.0, low=True):
 
 
 # A low note under the first line, and one that opens up before the game.
-for start, end, name in [(0, 1.5, "A1"), (1.5, 2.5, "A1"), (2.5, 3.25, "F1"), (4.75, DROP, "E1"), (QUIET, FULL, "E1")]:
+for start, end, name in [(0, 2, "A1"), (2, 3.25, "A1"), (3.25, 4.5, "F1"), (7.25, DROP, "E1"), (QUIET, FULL, "E1")]:
     t = times(end - start)
     put(held, start, saw(hz(name), t, 130 + 420 * (t / t[-1]) ** 3, 0.3) * fade(t, 0.01, 0.06), 0.08)
 
-hit(1.5, ["A3", "C4", "E4"])
-hit(2.5, ["A3", "C4", "F4"])
-hit(3.25, ["B3", "D4", "G4"])
+hit(2, ["A3", "C4", "E4"])
+hit(3.25, ["A3", "C4", "F4"])
+hit(4.5, ["B3", "D4", "G4"])
 # The quick run back through them climbs.
 for k, (at, names) in enumerate(zip(TABS[3:6], [["C4", "E4"], ["D4", "G4"], ["E4", "A4"]])):
     hit(at, names, 0.8 + 0.08 * k, low=k != 1)
-hit(4.75, ["A3", "E4", "A4"], 1.1)
+hit(7.25, ["A3", "E4", "A4"], 1.1)
 t = times(0.75)
 for at in (DROP, FULL):
     put(wet, at - 0.75, band(rng.standard_normal(len(t)), 600, 7000) * (t / t[-1]) ** 3 * fade(t, 0.01, 0.01), 0.1)
 
 # The beat, from the game to the overview, but for the second before full screen: a kick, a clap, hats, and a bass between the kicks.
-roots = {6.5: "A1", 8.5: "F1", 10.5: "G1", 11: "A1", 12.5: "E1", 15: "A1", 17: "F1", 18: "G1", 19: "E1"}
-for k in range(int((19.75 - DROP) / 0.125)):
+roots = {10: "A1", 12: "F1", 14: "G1", 14.75: "A1", 16.5: "E1", 19.5: "A1", 22: "F1", 23: "G1", 24: "E1"}
+for k in range(int((24.75 - DROP) / 0.125)):
     at, step = DROP + k * 0.125, k % 16
     if QUIET <= at < FULL:
         continue
@@ -132,19 +132,19 @@ for k in range(int((19.75 - DROP) / 0.125)):
         put(wet, at, noise(0.25, 0.045, 1000, 6500), 0.12)
     put(dry, at, noise(0.08, 0.03 if k % 4 == 2 else 0.01, 7000, 13000), 0.09 if k % 4 == 2 else 0.035, 0.25)
 
-hit(6.5, ["A3", "C4", "E4", "A4"], 1.2)
-hit(8.5, ["A3", "C4", "F4"])
-hit(11, ["A3", "C4", "E4"])
-hit(12.25, ["B3", "D4", "G4"], low=False)
+hit(DROP, ["A3", "C4", "E4", "A4"], 1.2)
+hit(12, ["A3", "C4", "F4"])
+hit(14.75, ["A3", "C4", "E4"])
+hit(16.5, ["B3", "D4", "G4"], low=False)
 # Full screen, through the machines in it, and out again.
 hit(FULL, ["A2", "A3", "C4", "E4", "A4"], 1.3)
 for at, names in zip(TABS[-5:], [["A3", "C4", "F4"], ["C4", "E4", "A4"], ["B3", "D4", "G4"], ["D4", "G4", "B4"], ["A3", "E4", "A4"]]):
     hit(at, names, low=False)
-for at in (7.25, 8.0, 9.25):  # off the beat, and quieter
-    chord(at, ["A3", "C4", "E4"] if at < 8.5 else ["A3", "C4", "F4"], 0.035, 0.3, 1900, 11)
-# The file lands at 10 and is there at 10.12, and the text is pasted at 12.62.
-kick(10.0, 0.35, 70, 2, 14)
-for at, name in [(10.0, "C5"), (10.125, "G5"), (12.62, "B4"), (12.69, "E5")]:
+for at in (10.75, 11.5, 12.75):  # off the beat, and quieter
+    chord(at, ["A3", "C4", "E4"] if at < 12 else ["A3", "C4", "F4"], 0.035, 0.3, 1900, 11)
+# The file lands at 13.47 and is there at 13.6, and the text is pasted at 16.84.
+kick(13.47, 0.35, 70, 2, 14)
+for at, name in [(13.47, "C5"), (13.595, "G5"), (16.84, "B4"), (16.91, "E5")]:
     t = times(0.7)
     note = np.sin(2 * np.pi * hz(name) * t + 1.2 * np.exp(-t * 20) * np.sin(4 * np.pi * hz(name) * t)) * np.exp(-t * 8) * fade(t, 0.002, 0.1)
     put(dry, at, note, 0.1)
@@ -152,7 +152,7 @@ for at, name in [(10.0, "C5"), (10.125, "G5"), (12.62, "B4"), (12.69, "E5")]:
 
 # The overview: everything stops but one chord, and air that rises to the icon.
 kick(GRID, 0.5, 44, 4, 5)
-t = times(2.05)
+t = times(2.5)
 for i, name in enumerate(["F2", "C3", "A3", "C4", "E4"]):
     put(held, GRID, saw(hz(name), t, 500 + 1300 * (t / 2) ** 2, 0.1) * fade(t, 0.01, 0.1), 0.055, (i - 2) * 0.3)
 t = times(1.0)

@@ -6,7 +6,7 @@
 // in seconds.
 import { cutRect, icon, smoothRect } from './icon.js';
 
-export const width = 1920, height = 1200, fps = 60, length = 23.75;
+export const width = 1920, height = 1200, fps = 60, length = 29.25;
 const paper = '#f2f2f1', ink = '#111111';
 
 // The screen is 1600 by 1000 points, with the window in the middle of it. The window is drawn in its own
@@ -20,7 +20,20 @@ const inside = { x: 8, y: 40, w: 1027, h: 642 };
 // The overview, in the window's points.
 const tiles = [0, 1, 2, 3].map((i) => ({ x: 108.5 + (i % 2) * 423, y: i < 2 ? 60.5 : 374.5, w: 403, h: 252 })), tileCorner = 9;
 
-/** When things happen. What's before `line` is as capture/tabs/r/plan.json has it. */
+/** The film takes longer over things than the recordings do. Each line is a shot: when it starts in the film,
+ *  and the part of the recordings it shows, which then holds still until the next one. */
+const shots = [
+  [0, 0, 1.45], [2, 1.53, 2.45], [3.25, 2.53, 3.2], [4.5, 3.28, 3.95],  // this is a computer, so is this, and this, even this
+  [5.75, 4.03, 4.2], [6.25, 4.27, 4.45], [6.75, 4.53, 4.7],  // and back through them
+  [7.25, 4.78, 6.45], [10, 6.53, 8.45], [12, 8.53, 10.95], [14.75, 11.03, 12.2], [16.5, 12.28, 13.4],
+  [18.25, 14, 14.99], [19.5, 15, 16.99], [22, 17, 18.99], [24, 19, 19.74], [24.75, 19.75, 20.99], [26.5, 21, 99],
+];
+const recorded = (t) => { const [from, a, b] = shots.findLast(([from]) => t >= from); return Math.min(a + t - from, b); };
+/** Shots whose screen was recorded on its own: folder, when, and how far into it they start. */
+const inserts = [['hello', 3.25, 4.5, 0], ['hello', 6.25, 6.75, 1.25], ['tabs', 7.25, 10, 0]];
+const insert = (t) => inserts.find(([, from, to]) => t >= from && t < to);
+
+/** When things happen in the recordings. What's before `line` is as capture/tabs/r/plan.json has it. */
 const at = { line: 14, full: 15, tabs: [[17, 'mac'], [17.5, 'windows'], [18, 'pi'], [18.5, 'linux']], leave: 19, grid: 19.75, stack: 21, name: 21.75 };
 
 // MARK: Timing
@@ -54,14 +67,16 @@ const order = ['linux', 'mac', 'windows', 'pi'];
 /** Each machine's picture at a moment. */
 const source = {
   linux: (t) => `linux/${frame(Math.min(t, 23), 13.9)}`, mac: () => 'mac/0001', pi: () => 'pi/0001',
-  windows: (t) => `windows/${frame(t < 18.5 ? t - 17.5 : t - at.grid + 0.5, 0)}`,
+  windows: (t, film) => `windows/${frame(t < 18.5 ? t - 17.5 : Math.min(film - 24.25, 2.4), 0)}`,
 };
 const filmed = {};
 const front = (t) => at.tabs.findLast(([from]) => t >= from)?.[1] ?? 'linux';
-export async function prepare(t) {
-  const want = {};
+export async function prepare(film) {
+  const t = recorded(film), want = {}, own = insert(film);
+  filmed.own = undefined;
+  if (own) want.own = `/footage/full/${own[0]}/${frame(film - own[1] + own[3], 0)}.jpg`;
   if (t < at.full + 0.6 || t >= at.leave) want.film = `/footage/win/${frame(Math.min(t, 13.4), 0)}.jpg`;
-  if (t >= at.line) for (const m of t < at.grid ? [front(t)] : order) want[m] = `/footage/full/${source[m](Math.min(t, at.stack))}.jpg`;
+  if (t >= at.line) for (const m of t < at.grid ? [front(t)] : order) want[m] = `/footage/full/${source[m](Math.min(t, at.stack), Math.min(film, 26.5))}.jpg`;
   await Promise.all(Object.entries(want).map(async ([k, url]) => { if (filmed[k]?.url !== url) { const p = await load(url); p.url = url; filmed[k] = p; } }));
 }
 
@@ -282,8 +297,16 @@ function drawWindow(c, t, p) {
   c.save();
   c.clip(round(grow(outer, -0.75 * m), (app.radius * big - 0.5) * m + 0.01));
   const bar = 1 - part(p, 0, 0.45);
-  if (t < at.line) c.drawImage(filmed.film, win.x, win.y, win.w, win.h);
-  else {
+  if (t < at.line) {
+    c.drawImage(filmed.film, win.x, win.y, win.w, win.h);
+    if (filmed.own) {
+      c.save();
+      c.clip(round(picture, 7.5 * big));
+      c.drawImage(filmed.own, picture.x, picture.y, picture.w, picture.h);
+      c.restore();
+      c.strokeStyle = 'rgba(255,255,255,.15)'; c.lineWidth = 1; c.stroke(round(grow(picture, -0.5), 7 * big));
+    }
+  } else {
     if (bar > 0) {
       c.globalAlpha = bar;
       c.drawImage(filmed.film, 0, 0, app.w * 2, inside.y * 2, outer.x, outer.y, win.w, inside.y * big);
@@ -362,7 +385,8 @@ function drawOverview(c, t) {
 }
 
 /** Points that show how fast things move, for the motion blur. */
-export function marks(t) {
+export function marks(film) {
+  const t = recorded(film);
   if (t < at.stack) return {};
   return Object.fromEntries(Object.entries(stack(t)).map(([k, r]) => [k, [[r.x, r.y], [r.x + r.w, r.y + r.h]]]));
 }
@@ -371,7 +395,8 @@ export function samples(t, shutter) {
   const far = Math.max(0, ...Object.keys(a).filter((k) => b[k]).flatMap((k) => a[k].map((p, i) => Math.hypot(p[0] - b[k][i][0], p[1] - b[k][i][1]))));
   return Math.min(Math.max(Math.ceil(far * 1.2), 1), 48);
 }
-export function draw(c, t) {
+export function draw(c, film) {
+  const t = recorded(film);
   c.imageSmoothingQuality = 'high';
   c.fillStyle = paper;
   c.fillRect(0, 0, width, height);

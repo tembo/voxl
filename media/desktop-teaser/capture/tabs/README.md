@@ -26,7 +26,8 @@ Crispy Doom for Windows and `freedoom1.wad`.
    `zsh r/film.sh a 1330 300 900 330`. `replay.mjs` sends the recorded bytes with the recorded timing, and
    `tools` presses the keys and drags the file into the real app.
 6. For the lines in full screen, put `share/lines2.json` in place of `lines.json`, and record Ubuntu once more
-   with `r/plan2.json` into `take2/`.
+   with `r/plan2.json` into `take2/`. For "now they're tabs on your mac.", do the same with `share/lines3.json`
+   and `r/plan3.json` into `take3/`. Connect before `start`, or the first letters are missed.
 7. `footage.sh cap/a <media/desktop-teaser>/footage` makes everything the film is drawn from.
 
 What's real is the window, everything in it, and what the machines show. The desktop around the window is
@@ -34,7 +35,7 @@ drawn by `src/launch.js`: a wallpaper from `scene/paper.py`, with the menu bar, 
 of the recording. So are full
 screen and the overview after it, which the app does the same way.
 
-Two more things are staged: the file the Mac drops is answered by `replay.mjs`, and arrives on the Pi
+Three more things are staged: the game behind "and this" is from a later visit to Windows; the file the Mac drops is answered by `replay.mjs`, and arrives on the Pi
 because `take.sh` copies it there; and the pasted line is printed by `type.py`.
 
 The Windows machine has no graphics card, and sends about 30 pictures a second. The game draws 35.

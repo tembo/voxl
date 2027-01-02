@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # footage.sh <take> <footage folder>: everything src/launch.js draws from. Run it in /tmp/tabs, with
-# take/ and take2/ there, and Python with numpy, pillow and scipy.
+# take/, take2/ and take3/ there, and Python with numpy, pillow and scipy.
 set -euo pipefail
 T=$1 F=$2; mkdir -p "$F"/{win,full,mac}
 Z=$(python3 -c "z=float(open('$T/keys.log').readline().split()[1]); s=float(open('$T/rec.log').readline().split()[1]); print(z-s+2/60)")
@@ -15,6 +15,11 @@ python3 scene/pics.py take2 linux 0 "$F/full/linux" 13.9 560
 python3 scene/pics.py take windows 4 "$F/full/windows" 13.55 170
 python3 scene/pics.py take mac 3 "$F/full/mac" 20 1
 python3 scene/pics.py take pi 3 "$F/full/pi" 20 1
+# What was filmed again to hold longer: Windows' first line, and Linux's second.
+python3 scene/pics.py take windows 1 first 2.5 75
+python3 scene/pics.py take windows 4 later 13.5 147
+python3 scene/longer.py first later "$F/full/hello"
+python3 scene/pics.py take3 linux 0 "$F/full/tabs" 0 165
 # The Mac around it: the wallpaper, and the menu bar, icons and file cut out of the recording.
 ffmpeg -v error -y -i "$T/desk.mov" -vf "$RGB" -frames:v 1 desk.png
 for t in 0.5 9.15; do ffmpeg -v error -y -ss "$(python3 -c "print($Z+$t)")" -i "$T/film.mov" -vf "$RGB" -frames:v 1 g$t.png; done
