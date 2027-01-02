@@ -17,7 +17,7 @@ struct StateView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .task(id: session.state) {
                 isSlow = false
-                try? await Task.sleep(for: .milliseconds(400))
+                try? await Task.sleep(for: Self.patience)
                 if !Task.isCancelled { isSlow = true }
             }
     }
@@ -59,8 +59,11 @@ struct StateView: View {
             ContentUnavailableView {
                 Label(change.title, systemImage: "exclamationmark.shield")
             } description: {
-                Text(change.explanation)
-                Fingerprints(change: change).padding(.top, 6)
+                Group {
+                    Text(change.explanation)
+                    Fingerprints(change: change).padding(.top, 6)
+                }
+                .foregroundStyle(Color(nsColor: Palette.secondaryText))
             } actions: {
                 Button("Trust New Certificate") { model.trust(fingerprint, for: session.id) }
             }
@@ -78,7 +81,7 @@ struct StateView: View {
     private func waiting(_ text: String) -> some View {
         ProgressView(text)
             .controlSize(.small)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Color(nsColor: Palette.secondaryText))
             .opacity(isSlow ? 1 : 0)
     }
 
@@ -88,7 +91,7 @@ struct StateView: View {
         ContentUnavailableView {
             Label(title, systemImage: symbol)
         } description: {
-            Text(detail)
+            Text(detail).foregroundStyle(Color(nsColor: Palette.secondaryText))
         } actions: {
             actions()
         }
@@ -98,6 +101,21 @@ struct StateView: View {
         guard !password.isEmpty else { return }
         problem = nil
         do { try model.setPassword(password, for: session.id) } catch { problem = error.localizedDescription }
+    }
+}
+
+extension StateView {
+    /// How long a wait goes unmentioned.
+    static let patience = Duration.milliseconds(400)
+}
+
+extension ConnectionState {
+    /// Nothing to tell the user yet.
+    var isWaiting: Bool {
+        switch self {
+        case .disconnected, .connecting, .connected, .reconnecting: true
+        default: false
+        }
     }
 }
 

@@ -84,7 +84,7 @@ struct TransferOverlay: View {
         ZStack(alignment: .bottom) {
             if let hint = transfers.dropHint {
                 RoundedRectangle(cornerRadius: MainWindow.cornerRadius, style: .continuous)
-                    .strokeBorder(Color(white: 0.88), lineWidth: 2)
+                    .strokeBorder(Color(nsColor: Palette.ring), lineWidth: 2)
                     .allowsHitTesting(false)
                 capsule { Text(hint) }.allowsHitTesting(false)
             } else if transfers.current(directions) != nil {
@@ -99,11 +99,7 @@ struct TransferOverlay: View {
 
     private func capsule(@ViewBuilder _ content: () -> some View) -> some View {
         content()
-            .font(.callout.weight(.medium))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+            .noticeStyle(in: RoundedRectangle(cornerRadius: 17, style: .continuous))
             .frame(maxWidth: 560)
             .padding(16)
     }

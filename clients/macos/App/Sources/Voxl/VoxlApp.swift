@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var machineWindows: [UUID: MainWindow] = [:]
     private(set) lazy var menuBar = MenuBarIcon(
         model: model, open: { [unowned self] in open($0) }, add: { [unowned self] in open(nil); window.edit(nil) })
+    private let appearance = AppearanceSetting()
+    private lazy var settings = SettingsWindow(appearance: appearance, menuBar: menuBar)
     private lazy var files = FilesPanel(model: model) { [unowned self] in front }
     /// The one in front, also while it has a sheet.
     private var front: MainWindow {
@@ -32,7 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     init(model: AppModel = AppModel()) { self.model = model }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.appearance = NSAppearance(named: .darkAqua)
+        appearance.apply()
         NSWindow.allowsAutomaticWindowTabbing = false
         NSApp.mainMenu = makeMenu()
         model.restore()
@@ -144,6 +146,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         menu("voxl", [
             item("About voxl", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
             .separator(),
+            item("Settings…", #selector(showSettings), ","),
+            .separator(),
             item("Hide voxl", #selector(NSApplication.hide(_:)), "h"),
             item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
             item("Show All", #selector(NSApplication.unhideAllApplications(_:))),
@@ -205,9 +209,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item.state = user != nil && (session == nil || session?.id == user) ? .on : .off
             return session.map(\.takesMicrophone) ?? (user != nil)
         }
+        // Closes the settings, also when there's no other window.
+        if item.action == #selector(closeTab), NSApp.keyWindow is SettingsWindow {
+            item.title = "Close Window"
+            return true
+        }
         // What's left opens the window. The rest would change tabs nobody sees.
         if isWindowless, ![
             #selector(addMachine), #selector(showSwitcher), #selector(showAllMachines), #selector(selectTab(_:)),
+            #selector(showSettings),
         ].contains(item.action) {
             return false
         }
@@ -241,6 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
+    @objc private func showSettings() { settings.show(on: front.screen) }
     @objc private func addMachine() {
         if isWindowless { open(nil) }
         front.edit(nil)

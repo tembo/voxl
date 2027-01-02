@@ -33,7 +33,6 @@ final class OverviewGrid: NSView {
         self.cancel = cancel
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = .black
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -51,6 +50,8 @@ final class OverviewGrid: NSView {
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
 
     override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { layer?.backgroundColor = Palette.frame.cgColor }
 
     // MARK: Content
 

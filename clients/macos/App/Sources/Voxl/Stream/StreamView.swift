@@ -302,7 +302,8 @@ final class StreamView: NSView {
     }
 
     private func paste(shift: Bool) {
-        guard acceptsInput, window?.firstResponder === self, let hello, !hello.readOnly, let send else { return }
+        // The menu's Paste looks for a view here while another window of voxl has the keyboard.
+        guard isInUse, window?.firstResponder === self, let hello, !hello.readOnly, let send else { return }
         let changeCount = pasteboard.changeCount
         if let text = pasteboard.string(forType: .string), !text.isEmpty {
             clipboard.noteSent(.text(text), pasteboardChangeCount: changeCount)
