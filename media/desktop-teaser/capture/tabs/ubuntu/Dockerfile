@@ -1,0 +1,2 @@
+FROM ubuntu:24.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ubuntu-session gnome-shell gnome-shell-extension-ubuntu-dock yaru-theme-gtk yaru-theme-icon yaru-theme-gnome-shell yaru-theme-sound ubuntu-wallpapers ubuntu-settings gnome-terminal nautilus gnome-text-editor dbus-x11 xdotool wmctrl fonts-ubuntu fonts-jetbrains-mono crispy-doom freedoom libgl1-mesa-dri mesa-utils gnome-system-monitor xvfb x11-xserver-utils python3 eog gnome-calendar | tail -3; useradd -m -s /bin/bash sam

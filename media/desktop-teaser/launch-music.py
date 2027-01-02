@@ -13,8 +13,8 @@ RATE, BEAT, LENGTH = 48000, 0.5, 17.5
 N, TAIL = int(RATE * LENGTH), RATE * 4
 DROP, GRID, ICON = 6.5, 13.56, 15.5
 # When the film changes tab, and the lines it types: start, letters, letters a second.
-TABS = [1.5, 2.5, 3.25, 3.5, 3.75, 4, 4.25, 4.5, 4.75, 6.5, 8.5, 11, 12.25]
-TYPED = [(-0.45, 18, 20), (1.52, 10, 26), (2.52, 8, 26), (4.8, 17, 24), (6.52, 7, 24), (8.52, 13, 30), (11.02, 12, 30)]
+TABS = [1.5, 2.5, 3.25, 4, 4.25, 4.5, 4.75, 6.5, 8.5, 11, 12.25]
+TYPED = [(-0.45, 18, 20), (1.52, 10, 26), (2.52, 8, 26), (3.27, 9, 26), (4.77, 17, 24), (6.52, 10, 24), (8.52, 13, 30), (11.02, 10, 30), (12.85, 12, 30)]
 rng = np.random.default_rng(5)
 dry, wet, held = (np.zeros((N + TAIL, 2)) for _ in range(3))
 kicks = []
@@ -102,10 +102,10 @@ for start, end, name in [(0, 1.5, "A1"), (1.5, 2.5, "A1"), (2.5, 3.25, "F1"), (4
 
 hit(1.5, ["A3", "C4", "E4"])
 hit(2.5, ["A3", "C4", "F4"])
-# The quick run through all six climbs.
-run = [["A3", "E4"], ["B3", "E4"], ["C4", "G4"], ["D4", "G4"], ["E4", "A4"], ["G4", "B4"]]
-for k, (at, names) in enumerate(zip(TABS[2:8], run)):
-    hit(at, names, 0.75 + 0.05 * k, low=k % 2 == 0)
+hit(3.25, ["B3", "D4", "G4"])
+# The quick run back through them climbs.
+for k, (at, names) in enumerate(zip(TABS[3:6], [["C4", "E4"], ["D4", "G4"], ["E4", "A4"]])):
+    hit(at, names, 0.8 + 0.08 * k, low=k != 1)
 hit(4.75, ["A3", "E4", "A4"], 1.1)
 t = times(0.75)
 put(wet, DROP - 0.75, band(rng.standard_normal(len(t)), 600, 7000) * (t / t[-1]) ** 3 * fade(t, 0.01, 0.01), 0.1)
@@ -133,9 +133,9 @@ hit(11, ["A3", "C4", "E4"])
 hit(12.25, ["B3", "D4", "G4"], low=False)
 for at in (7.25, 8.0, 9.25):  # off the beat, and quieter
     chord(at, ["A3", "C4", "E4"] if at < 8.5 else ["A3", "C4", "F4"], 0.035, 0.3, 1900, 11)
-# The file lands at 10 and is there at 10.12, and the text is pasted at 12.7.
+# The file lands at 10 and is there at 10.12, and the text is pasted at 12.62.
 kick(10.0, 0.35, 70, 2, 14)
-for at, name in [(10.0, "C5"), (10.125, "G5"), (12.7, "B4"), (12.75, "E5")]:
+for at, name in [(10.0, "C5"), (10.125, "G5"), (12.62, "B4"), (12.69, "E5")]:
     t = times(0.7)
     note = np.sin(2 * np.pi * hz(name) * t + 1.2 * np.exp(-t * 20) * np.sin(4 * np.pi * hz(name) * t)) * np.exp(-t * 8) * fade(t, 0.002, 0.1)
     put(dry, at, note, 0.1)

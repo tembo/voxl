@@ -13,9 +13,10 @@ no sound.
 with one thing in focus at a time, which ends on the icon and the name alone. It has music, made by
 `music.py`, and its cuts are on the beat.
 
-`FOOTAGE=footage/tabs ./render.sh launch` renders the launch film, 17.5 s at 1080x1350. The frame is the
-app's window, and every cut is a change of tab. It's footage of the real app, and `capture/tabs/`
-says how it's made. `launch-music.py` makes its music.
+`FOOTAGE=footage/tabs ./render.sh launch` renders the launch film, 17.5 s at 1920x1080: a Mac's screen with
+the app on it, and a Linux, a macOS, a Windows and a Raspberry Pi desktop as its tabs. Every cut is a
+change of tab. It's footage of the real app, and `capture/tabs/` says how it's made. `launch-music.py`
+makes its music.
 
 All need Linux with Nix. To look at single moments first (the numbers are seconds):
 

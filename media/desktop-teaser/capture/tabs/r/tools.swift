@@ -17,21 +17,22 @@ default:
   try! String(t0).write(toFile: "start", atomically: true, encoding: .utf8)
   func wait(_ t: Double) { while now() < t0 + t { usleep(300) } }
   print("zero", host() + t0 - now())
-  let icon = (Double(a[3])!, Double(a[4])!), to = (690.0, 870.0), park = (1600.0, 1100.0)
+  let icon = (Double(a[3])!, Double(a[4])!), to = (Double(a[5])!, Double(a[6])!), park = (1290.0, 560.0)
   // The file, from the Mac's desktop into the window.
   Thread.detachNewThread {
     mouse(.mouseMoved, park.0, park.1)
     wait(8.2); mouse(.mouseMoved, icon.0, icon.1); wait(8.5); mouse(.leftMouseDown, icon.0, icon.1); usleep(90000)
     let from = 8.7, until = 9.85
     while now() < t0 + until + 0.1 {
-      let p = min(max((now() - t0 - from) / (until - from), 0), 1), q = p * p * p * (p * (6 * p - 15) + 10), arc = -70 * sin(.pi * q)
+      let p = min(max((now() - t0 - from) / (until - from), 0), 1), q = p * p * p * (p * (6 * p - 15) + 10), arc = -40 * sin(.pi * q)
       mouse(.leftMouseDragged, icon.0 + (to.0 - icon.0) * q, icon.1 + (to.1 - icon.1) * q + arc); usleep(8000)
     }
     wait(10.0); mouse(.leftMouseUp, to.0, to.1)
     wait(10.25); mouse(.leftMouseDown, to.0, to.1); usleep(20000); mouse(.leftMouseUp, to.0, to.1)
     while now() < t0 + 10.95 { let p = min(max((now() - t0 - 10.45) / 0.45, 0), 1), q = p * p * (3 - 2 * p); mouse(.mouseMoved, to.0 + (park.0 - to.0) * q, to.1 + (park.1 - to.1) * q); usleep(8000) }
   }
-  let plan: [(Double, Int)] = [(-3.5,2),(-3.3,3),(-3.1,4),(-2.9,5),(-2.7,6),(-2.5,1),(1.5,2),(2.5,3),(3.25,4),(3.5,5),(3.75,6),(4,4),(4.25,5),(4.5,6),(4.75,1),(6.5,4),(8.5,2),(11,5),(12.25,3),(13.5,0)]
+  let json = try! JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "r/plan.json"))) as! [String: Any]
+  let plan = (json["switch"] as! [[Double]]).map { ($0[0], Int($0[1])) } + [(json["grid"] as! Double, 0)]
   for c: CGKeyCode in [55, 58, 56] { let e = CGEvent(keyboardEventSource: nil, virtualKey: c, keyDown: false)!; e.flags = []; e.post(tap: .cghidEventTap) }
   for (t, m) in plan { wait(t); print(t, m, host()); m == 0 ? press(42, [.maskCommand, .maskShift]) : press(codes[m]!, .maskCommand) }
   wait(14)

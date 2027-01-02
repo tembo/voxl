@@ -1,10 +1,10 @@
 // Plays the recorded voxl streams to the real app: machine n is port 7000+n. Each time the app
 // asks for video it gets that machine's next visit, every message as long after the request as it
-// was in the recording. node replay.mjs <folder with visits.json and .bin>
+// was in the recording. node replay.mjs <folder> <machine> ...   reads <machine>.json and .bin
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
-const dir = process.argv[2], visits = JSON.parse(readFileSync(`${dir}/visits.json`)), data = readFileSync(`${dir}/messages.bin`);
+const [dir, ...names] = process.argv.slice(2);
 // Answers an upload as voxl does. The recorded machine shows the same file arrive.
 function files(req, res) {
   if (!req.url.startsWith('/files/')) return res.end('ok');
@@ -16,13 +16,13 @@ function frame(op, body) {
   if (n >= 65536) { h[0] = 0x80 | op; h[1] = 127; h.writeUInt32BE(n, 6); }
   return Buffer.concat([h, body]);
 }
-for (let m = 1; m <= 6; m++) {
-  const mine = visits.filter((v) => v.machine === m); 
+names.forEach((name, i) => {
+  const m = i + 1, { hello, visits: mine } = JSON.parse(readFileSync(`${dir}/${name}.json`)), data = readFileSync(`${dir}/${name}.bin`);
   const server = createServer(files);
   server.on('upgrade', (req, s) => {
     s.setNoDelay(true);
     s.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')}\r\n\r\n`);
-    s.write(frame(1, Buffer.from(JSON.stringify({ t: 'hello', w: 1328, h: 1624, stripes: [[0, 1624]], os: 'linux', files: { upload: true, download: true, dir: 'Downloads', drop: false } }))));
+    s.write(frame(1, Buffer.from(JSON.stringify({ ...hello, files: { upload: true, download: true, dir: 'Downloads', drop: false } }))));
     let run = 0, rest = Buffer.alloc(0);
     const play = () => {
       // The visit that was made at this moment of the film, whose start is in the file "start".
@@ -51,4 +51,4 @@ for (let m = 1; m <= 6; m++) {
     }).on('close', () => run++).on('error', () => run++);
   });
   server.listen(7000 + m, '127.0.0.1');
-}
+});

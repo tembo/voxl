@@ -10,8 +10,8 @@ final class Recorder: NSObject, SCStreamOutput {
   init(_ url: URL, _ size: CGSize) throws {
     writer = try AVAssetWriter(url: url, fileType: .mov)
     input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-      AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
-      AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 60_000_000],
+      AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
+      AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 90_000_000],
     ])
     input.expectsMediaDataInRealTime = true
     writer.add(input)
@@ -35,7 +35,7 @@ let arguments = CommandLine.arguments
 let n = arguments.dropFirst().prefix(5).map { Double($0)! }
 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
 let display = content.displays.first { $0.displayID == CGMainDisplayID() }!
-let size = CGSize(width: n[2] * 1.6, height: n[3] * 1.6)
+let size = CGSize(width: n[2] * 2, height: n[3] * 2)
 let setup = SCStreamConfiguration()
 setup.sourceRect = CGRect(x: n[0], y: n[1], width: n[2], height: n[3])
 setup.width = Int(size.width)
