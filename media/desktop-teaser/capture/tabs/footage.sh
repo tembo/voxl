@@ -21,7 +21,7 @@ python3 scene/longer.py first later "$F/full/hello"
 # Windows in full screen, still with its first line.
 python3 scene/pics.py take windows 4 game 13.55 170
 mkdir -p "$F/full/windows"
-ffmpeg -v error -y -i game/%04d.jpg -i "$F/full/hello/0100.jpg" -filter_complex "[1]crop=724:220:100:482[line];[0][line]overlay=100:482:format=yuv444" -pix_fmt yuvj444p -q:v 2 "$F/full/windows/%04d.jpg"
+ffmpeg -v error -y -i game/%04d.jpg -i "$F/full/hello/0100.jpg" -filter_complex "[1]crop=724:224:100:478[line];[0][line]overlay=100:478:format=yuv444" -pix_fmt yuvj444p -q:v 2 "$F/full/windows/%04d.jpg"
 python3 scene/pics.py take3 linux 0 "$F/full/tabs" 0 165
 # The Mac around it: the wallpaper, and the menu bar, icons and file cut out of the recording.
 ffmpeg -v error -y -i "$T/desk.mov" -vf "$RGB" -frames:v 1 desk.png
