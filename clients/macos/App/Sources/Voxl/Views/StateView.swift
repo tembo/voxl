@@ -5,7 +5,6 @@ import VoxlKit
 struct StateView: View {
     let session: MachineSession
     let model: AppModel
-    static let patience = Duration.milliseconds(400)
     /// Connecting is usually quick, so its message only shows after a moment.
     @State private var isSlow = false
     @State private var password = ""
@@ -103,6 +102,11 @@ struct StateView: View {
         problem = nil
         do { try model.setPassword(password, for: session.id) } catch { problem = error.localizedDescription }
     }
+}
+
+extension StateView {
+    /// How long a wait goes unmentioned.
+    static let patience = Duration.milliseconds(400)
 }
 
 extension ConnectionState {
