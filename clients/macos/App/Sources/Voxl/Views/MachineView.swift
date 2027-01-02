@@ -57,6 +57,7 @@ struct MachineView: View {
                     Label("Open in Another Window", systemImage: "macwindow.on.rectangle")
                 } description: {
                     Text("Close a machine’s own window to have it here as a tab again.")
+                        .foregroundStyle(Color(nsColor: Palette.secondaryText))
                 } actions: {
                     ForEach(model.expanded) { session in
                         Button("Show “\(session.machine.name)”") { window.show(session.id) }
@@ -69,6 +70,7 @@ struct MachineView: View {
                     Text(model.machines.isEmpty
                         ? "Add a computer running voxl to see its screen here."
                         : "Choose a machine from the toolbar, or add another.")
+                        .foregroundStyle(Color(nsColor: Palette.secondaryText))
                 } actions: {
                     Button("Add Machine…") { window.edit(nil) }
                 }
@@ -78,7 +80,6 @@ struct MachineView: View {
             if live == nil { do { try await Task.sleep(for: StateView.patience) } catch { return } }
             last = live
         }
-        .foregroundStyle(Color(nsColor: Palette.text), Color(nsColor: Palette.secondaryText))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Over whatever is shown: the machine may be in another tab, or just disconnected.
         .overlay(alignment: .top) {

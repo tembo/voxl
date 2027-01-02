@@ -60,8 +60,11 @@ struct StateView: View {
             ContentUnavailableView {
                 Label(change.title, systemImage: "exclamationmark.shield")
             } description: {
-                Text(change.explanation)
-                Fingerprints(change: change).padding(.top, 6)
+                Group {
+                    Text(change.explanation)
+                    Fingerprints(change: change).padding(.top, 6)
+                }
+                .foregroundStyle(Color(nsColor: Palette.secondaryText))
             } actions: {
                 Button("Trust New Certificate") { model.trust(fingerprint, for: session.id) }
             }
@@ -79,7 +82,7 @@ struct StateView: View {
     private func waiting(_ text: String) -> some View {
         ProgressView(text)
             .controlSize(.small)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Color(nsColor: Palette.secondaryText))
             .opacity(isSlow ? 1 : 0)
     }
 
@@ -89,7 +92,7 @@ struct StateView: View {
         ContentUnavailableView {
             Label(title, systemImage: symbol)
         } description: {
-            Text(detail)
+            Text(detail).foregroundStyle(Color(nsColor: Palette.secondaryText))
         } actions: {
             actions()
         }
