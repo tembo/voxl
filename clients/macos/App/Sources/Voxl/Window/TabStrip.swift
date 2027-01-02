@@ -118,7 +118,7 @@ final class TabStrip: NSView {
         NSBezierPath(roundedRect: track, xRadius: track.height / 2, yRadius: track.height / 2).fill()
         Palette.tabSeparator.setFill()
         for i in tabs.indices.dropLast() where drag == nil && !tabs[i].isFilled && !tabs[i + 1].isFilled {
-            NSRect(x: frame(at: i).maxX, y: 5, width: 1, height: 18).fill()
+            NSRect(x: frame(at: i).maxX, y: 7, width: 1, height: 14).fill()
         }
     }
 
@@ -215,6 +215,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
         super.init(frame: .zero)
         wantsLayer = true
         label.alignment = .center
+        label.font = .systemFont(ofSize: 11)
         label.lineBreakMode = .byTruncatingTail
         for (button, symbol, title, action) in [
             (closeButton, "xmark", "Close Tab", #selector(closeTab)),
@@ -250,7 +251,6 @@ private final class TabButton: NSView, NSMenuItemValidation {
     func show(_ session: MachineSession, isSelected: Bool) {
         self.isSelected = isSelected
         label.stringValue = session.machine.name
-        label.font = .systemFont(ofSize: 11, weight: isSelected ? .medium : .regular)
         state = session.state
         updateToolTip()
         setAccessibilityLabel("\(session.machine.name), \(session.state.label)")
@@ -292,8 +292,8 @@ private final class TabButton: NSView, NSMenuItemValidation {
         // Not by the layer: AppKit sets the shadow of a view's layer itself.
         let soft = NSShadow()
         soft.shadowColor = Palette.tabShadow.usingColorSpace(.sRGB)
-        soft.shadowBlurRadius = 2.5
-        soft.shadowOffset = NSSize(width: 0, height: -0.5)
+        soft.shadowBlurRadius = 2.7
+        soft.shadowOffset = NSSize(width: 0, height: -0.75)
         shadow = isSelected && isInActiveWindow ? soft : nil
     }
 

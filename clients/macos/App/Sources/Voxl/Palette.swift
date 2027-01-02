@@ -14,17 +14,18 @@ enum Palette {
     static let edge = NSColor.separatorColor
 
     /// Behind the tabs.
-    static let track = color(0xE2E1E6, 0x191919)
-    static let tabSeparator = color(0xC9C8CE, 0x2E2E2E, contrast: (0x8A898F, 0x6E6E6E))
+    static let track = color(0xE4E1E5, 0x191919)
+    static let tabSeparator = color(0xCBC8CD, 0x2E2E2E, contrast: (0x8A898F, 0x6E6E6E))
     static let hoveredTab = color(0xD8D7DD, 0x242424)
-    static let selectedTab = color(0xFBFBFC, 0x373737)
-    static let selectedTabEdge = color(0xEAE9ED, 0x505050, contrast: (0x76757B, 0x969696))
-    static let inactiveTab = color(0xF3F3F5, 0x282828)
-    static let inactiveTabEdge = color(0xE6E5E9, 0x414141, contrast: (0x8A898F, 0x7D7D7D))
+    static let selectedTab = color(0xF4F3F5, 0x373737)
+    /// In light, a tab only has a visible edge with Increase Contrast. Its shadow sets it apart.
+    static let selectedTabEdge = color(0xF4F3F5, 0x505050, contrast: (0x76757B, 0x969696))
+    static let inactiveTab = color(0xEEECF0, 0x282828)
+    static let inactiveTabEdge = color(0xEEECF0, 0x414141, contrast: (0x8A898F, 0x7D7D7D))
     /// Under the selected tab. On the dark track there's nothing to see of one.
-    static let tabShadow = NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .clear : .black.withAlphaComponent(0.12) }
+    static let tabShadow = NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .clear : .black.withAlphaComponent(0.072) }
 
-    static let text = color(0x222226, 0xE0E0E0, contrast: (0x000000, 0xFFFFFF))
+    static let text = color(0x1E212A, 0xE0E0E0, contrast: (0x000000, 0xFFFFFF))
     static let secondaryText = color(0x5C5B61, 0x969696, contrast: (0x38373C, 0xC8C8C8))
     /// Small symbols.
     static let symbol = color(0x6E6D73, 0xA6A6A6, contrast: (0x38373C, 0xD0D0D0))
