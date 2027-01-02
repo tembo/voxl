@@ -12,13 +12,16 @@ ffmpeg -v error -y -i "$T/film.mov" -filter_complex "$S,split[a][b];[a]crop=2086
   -map "[a]" -q:v 2 "$F/win/%04d.jpg" -map "[b]" -frames:v 1 "$F/overview.png"
 # What each machine shows in full screen.
 python3 scene/pics.py take2 linux 0 "$F/full/linux" 13.9 560
-python3 scene/pics.py take windows 4 "$F/full/windows" 13.55 170
 python3 scene/pics.py take mac 3 "$F/full/mac" 20 1
 python3 scene/pics.py take pi 3 "$F/full/pi" 20 1
 # What was filmed again to hold longer: Windows' first line, and Linux's second.
 python3 scene/pics.py take windows 1 first 2.5 75
 python3 scene/pics.py take windows 4 later 13.5 147
 python3 scene/longer.py first later "$F/full/hello"
+# Windows in full screen, still with its first line.
+python3 scene/pics.py take windows 4 game 13.55 170
+mkdir -p "$F/full/windows"
+ffmpeg -v error -y -i game/%04d.jpg -i "$F/full/hello/0100.jpg" -filter_complex "[1]crop=724:220:100:482[line];[0][line]overlay=100:482:format=yuv444" -pix_fmt yuvj444p -q:v 2 "$F/full/windows/%04d.jpg"
 python3 scene/pics.py take3 linux 0 "$F/full/tabs" 0 165
 # The Mac around it: the wallpaper, and the menu bar, icons and file cut out of the recording.
 ffmpeg -v error -y -i "$T/desk.mov" -vf "$RGB" -frames:v 1 desk.png

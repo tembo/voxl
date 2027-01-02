@@ -13,7 +13,7 @@ no sound.
 with one thing in focus at a time, which ends on the icon and the name alone. It has music, made by
 `music.py`, and its cuts are on the beat.
 
-`./render.sh launch` renders the launch film, 29 s at 1920x1200, the shape of a MacBook's screen: the app on a
+`./render.sh launch` renders the launch film, 27 s at 1920x1200, the shape of a MacBook's screen: the app on a
 Mac's desktop, and a Linux, a macOS, a Windows and a Raspberry Pi desktop as its tabs, in full screen and side by side.
 The window is footage of the real app, and `capture/tabs/` says how it's made. `launch-music.py` makes its
 music.

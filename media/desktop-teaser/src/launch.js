@@ -6,7 +6,7 @@
 // in seconds.
 import { cutRect, icon, smoothRect } from './icon.js';
 
-export const width = 1920, height = 1200, fps = 60, length = 29.25;
+export const width = 1920, height = 1200, fps = 60, length = 27.25;
 const paper = '#f2f2f1', ink = '#111111';
 
 // The screen is 1600 by 1000 points, with the window in the middle of it. The window is drawn in its own
@@ -25,8 +25,8 @@ const tiles = [0, 1, 2, 3].map((i) => ({ x: 108.5 + (i % 2) * 423, y: i < 2 ? 60
 const shots = [
   [0, 0, 1.45], [2, 1.53, 2.45], [3.25, 2.53, 3.2], [4.5, 3.28, 3.95],  // this is a computer, so is this, and this, even this
   [5.75, 4.03, 4.2], [6.25, 4.27, 4.45], [6.75, 4.53, 4.7],  // and back through them
-  [7.25, 4.78, 6.45], [10, 6.53, 8.45], [12, 8.53, 10.95], [14.75, 11.03, 12.2], [16.5, 12.28, 13.4],
-  [18.25, 14, 14.99], [19.5, 15, 16.99], [22, 17, 18.99], [24, 19, 19.74], [24.75, 19.75, 20.99], [26.5, 21, 99],
+  [7.25, 4.78, 6.45], [10, 8.53, 10.95], [12.75, 11.03, 12.2], [14.5, 12.28, 13.4],
+  [16.25, 14, 14.99], [17.5, 15, 16.99], [20, 17, 18.99], [22, 19, 19.74], [22.75, 19.75, 20.99], [24.5, 21, 99],
 ];
 const recorded = (t) => { const [from, a, b] = shots.findLast(([from]) => t >= from); return Math.min(a + t - from, b); };
 /** Shots whose screen was recorded on its own: folder, when, and how far into it they start. */
@@ -67,7 +67,7 @@ const order = ['linux', 'mac', 'windows', 'pi'];
 /** Each machine's picture at a moment. */
 const source = {
   linux: (t) => `linux/${frame(Math.min(t, 23), 13.9)}`, mac: () => 'mac/0001', pi: () => 'pi/0001',
-  windows: (t, film) => `windows/${frame(t < 18.5 ? t - 17.5 : Math.min(film - 24.25, 2.4), 0)}`,
+  windows: (t, film) => `windows/${frame(t < 18.5 ? t - 17.5 : Math.min(film - 22.25, 2.4), 0)}`,
 };
 const filmed = {};
 const front = (t) => at.tabs.findLast(([from]) => t >= from)?.[1] ?? 'linux';
@@ -76,7 +76,7 @@ export async function prepare(film) {
   filmed.own = undefined;
   if (own) want.own = `/footage/full/${own[0]}/${frame(film - own[1] + own[3], 0)}.jpg`;
   if (t < at.full + 0.6 || t >= at.leave) want.film = `/footage/win/${frame(Math.min(t, 13.4), 0)}.jpg`;
-  if (t >= at.line) for (const m of t < at.grid ? [front(t)] : order) want[m] = `/footage/full/${source[m](Math.min(t, at.stack), Math.min(film, 26.5))}.jpg`;
+  if (t >= at.line) for (const m of t < at.grid ? [front(t)] : order) want[m] = `/footage/full/${source[m](Math.min(t, at.stack), Math.min(film, 24.5))}.jpg`;
   await Promise.all(Object.entries(want).map(async ([k, url]) => { if (filmed[k]?.url !== url) { const p = await load(url); p.url = url; filmed[k] = p; } }));
 }
 
@@ -266,7 +266,7 @@ function drawPointer(c, x, y) {
   c.restore();
   c.fillStyle = '#000'; c.fill(path);
 }
-/** The hand on the Mac: it comes for the file, takes it to the window, and comes back out. */
+/** The hand on the Mac: it comes for the file while the line before is up, takes it to the window, and comes back out. */
 function pointer(t, ghost) {
   const rest = { x: 1290 - footage.x - 62, y: 560 - footage.y }, grab = { x: file.x + 28, y: file.y + 18.5 };
   if (ghost) { const p = smooth(clamp(ghost.since / 14)); return { x: ghost.x + lerp(28, 15.7, p), y: ghost.y + lerp(18.5, 17, p) }; }
@@ -343,11 +343,11 @@ const darkLabel = (() => {
   return k;
 })();
 const empty = once((c) => drawDesk(c, false));
-function drawMac(c, t) {
+function drawMac(c, t, film) {
   const full = swift(part(t, at.full, at.full + 0.6)) - swift(part(t, at.leave, at.leave + 0.6)), drag = t < 10 ? dragged(t) : undefined;
   if (full === 1) { c.drawImage(filmed[front(t)], 0, 0, screen.w, screen.h); return; }
   drawDesk(c, t >= 8.5 && t < 10.3, full);
-  const shape = drawWindow(c, t, full), hand = pointer(t, drag);
+  const shape = drawWindow(c, t, full), hand = pointer(film < 10 ? film - 1.47 : t, drag);
   if (!drag && !hand) return;
   // What's over the window is in its footage already.
   c.save();
@@ -402,7 +402,7 @@ export function draw(c, film) {
   c.fillRect(0, 0, width, height);
   c.save();
   c.scale(zoom, zoom);
-  if (t < at.stack) drawMac(c, t);
+  if (t < at.stack) drawMac(c, t, film);
   else {
     c.globalAlpha = 1 - smooth(part(t, at.stack, at.stack + 0.5));
     if (c.globalAlpha > 0) empty(c);

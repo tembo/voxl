@@ -35,7 +35,7 @@ drawn by `src/launch.js`: a wallpaper from `scene/paper.py`, with the menu bar, 
 of the recording. So are full
 screen and the overview after it, which the app does the same way.
 
-Three more things are staged: the game behind "and this" is from a later visit to Windows; the file the Mac drops is answered by `replay.mjs`, and arrives on the Pi
+Three more things are staged: "and this" and the game behind it are from different visits to Windows; the file the Mac drops is answered by `replay.mjs`, and arrives on the Pi
 because `take.sh` copies it there; and the pasted line is printed by `type.py`.
 
 The Windows machine has no graphics card, and sends about 30 pictures a second. The game draws 35.
