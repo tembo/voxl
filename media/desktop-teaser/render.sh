@@ -10,8 +10,8 @@ cd "$(dirname "$0")"
 
 export FILM=${1:-film}
 name=voxl-desktop-teaser${1:+-$1}
-score=music.py
-[ "$FILM" != launch ] || { name=voxl-desktop-launch; score=launch-music.py; }
+score=music.py level=4.2
+[ "$FILM" != launch ] || { name=voxl-desktop-launch; score=launch-music.py level=5.1; }
 rm -rf "out/$FILM"
 node frames.mjs "out/$FILM"
 music=()
@@ -21,6 +21,6 @@ if [ "$FILM" != film ]; then
 fi
 ffmpeg -v error -y -framerate 60 -i "out/$FILM/%05d.png" "${music[@]}" \
   -vf "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p" \
-  -c:v libx264 -preset slow -crf 13 -profile:v high -level 4.2 -g 120 -bf 2 \
+  -c:v libx264 -preset slow -crf 13 -profile:v high -level "$level" -g 120 -bf 2 \
   -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
   -movflags +faststart "out/$name.mp4"

@@ -1,20 +1,22 @@
 """Makes the launch film's music from sine waves and noise: python3 launch-music.py <out.wav>
 
 120 beats a minute. It starts with nothing but the typing. Every change of tab in src/launch.js is a
-hit, on a half or a quarter of a beat; the beat comes in with the game, the overview holds its
-breath, and the icon lands on the last chord.
+hit, on a half or a quarter of a beat; the beat comes in with the game, stops before full screen and
+comes back with it, the overview holds its breath, and the icon lands on the last chord.
 """
 import sys
 import wave
 
 import numpy as np
 
-RATE, BEAT, LENGTH = 48000, 0.5, 17.5
+RATE, BEAT, LENGTH = 48000, 0.5, 23
 N, TAIL = int(RATE * LENGTH), RATE * 4
-DROP, GRID, ICON = 6.5, 13.56, 15.5
+DROP, GRID, ICON = 6.5, 19.03, 21
+QUIET, FULL = 14, 15
 # When the film changes tab, and the lines it types: start, letters, letters a second.
-TABS = [1.5, 2.5, 3.25, 4, 4.25, 4.5, 4.75, 6.5, 8.5, 11, 12.25]
-TYPED = [(-0.45, 18, 20), (1.52, 10, 26), (2.52, 8, 26), (3.27, 9, 26), (4.77, 17, 24), (6.52, 10, 24), (8.52, 13, 30), (11.02, 10, 30), (12.85, 12, 30)]
+TABS = [1.5, 2.5, 3.25, 4, 4.25, 4.5, 4.75, 6.5, 8.5, 11, 12.25, 17, 17.5, 18, 18.5]
+TYPED = [(-0.45, 18, 20), (1.52, 10, 26), (2.52, 8, 26), (3.27, 9, 26), (4.77, 17, 24), (6.52, 10, 24), (8.52, 13, 30), (11.02, 10, 30), (12.85, 12, 30),
+         (14.02, 15, 24), (15.77, 18, 24)]
 rng = np.random.default_rng(5)
 dry, wet, held = (np.zeros((N + TAIL, 2)) for _ in range(3))
 kicks = []
@@ -72,7 +74,7 @@ for start, letters, speed in TYPED:
     for k in range(letters):
         at = start + k / speed
         if at >= 0:
-            loud = rng.uniform(0.6, 1) * (1 if at < DROP and not 3 < at < 4.7 else 0.55)
+            loud = rng.uniform(0.6, 1) * (1 if (at < DROP and not 3 < at < 4.7) or QUIET <= at < FULL else 0.55)
             put(dry, at, noise(0.04, 0.005, rng.uniform(1300, 1900), 6500), 0.75 * loud, rng.uniform(-0.25, 0.25))
             t = times(0.05)
             put(dry, at, np.sin(2 * np.pi * rng.uniform(170, 210) * t) * np.exp(-t * 90) * fade(t, 0.001, 0.01), 0.3 * loud)
@@ -96,7 +98,7 @@ def hit(at, names, level=1.0, low=True):
 
 
 # A low note under the first line, and one that opens up before the game.
-for start, end, name in [(0, 1.5, "A1"), (1.5, 2.5, "A1"), (2.5, 3.25, "F1"), (4.75, DROP, "E1")]:
+for start, end, name in [(0, 1.5, "A1"), (1.5, 2.5, "A1"), (2.5, 3.25, "F1"), (4.75, DROP, "E1"), (QUIET, FULL, "E1")]:
     t = times(end - start)
     put(held, start, saw(hz(name), t, 130 + 420 * (t / t[-1]) ** 3, 0.3) * fade(t, 0.01, 0.06), 0.08)
 
@@ -108,12 +110,15 @@ for k, (at, names) in enumerate(zip(TABS[3:6], [["C4", "E4"], ["D4", "G4"], ["E4
     hit(at, names, 0.8 + 0.08 * k, low=k != 1)
 hit(4.75, ["A3", "E4", "A4"], 1.1)
 t = times(0.75)
-put(wet, DROP - 0.75, band(rng.standard_normal(len(t)), 600, 7000) * (t / t[-1]) ** 3 * fade(t, 0.01, 0.01), 0.1)
+for at in (DROP, FULL):
+    put(wet, at - 0.75, band(rng.standard_normal(len(t)), 600, 7000) * (t / t[-1]) ** 3 * fade(t, 0.01, 0.01), 0.1)
 
-# The beat, from the game to the overview: a kick, a clap, hats, and a bass between the kicks.
-roots = {6.5: "A1", 8.5: "F1", 10.5: "G1", 11: "A1", 12.5: "E1"}
-for k in range(int((13.5 - DROP) / 0.125)):
+# The beat, from the game to the overview, but for the second before full screen: a kick, a clap, hats, and a bass between the kicks.
+roots = {6.5: "A1", 8.5: "F1", 10.5: "G1", 11: "A1", 12.5: "E1", 15: "A1", 17: "F1", 18: "G1"}
+for k in range(int((19 - DROP) / 0.125)):
     at, step = DROP + k * 0.125, k % 16
+    if QUIET <= at < FULL:
+        continue
     root = hz(roots[max(r for r in roots if r <= at)])
     if k % 4 == 0:
         kick(at, 0.52)
@@ -131,6 +136,10 @@ hit(6.5, ["A3", "C4", "E4", "A4"], 1.2)
 hit(8.5, ["A3", "C4", "F4"])
 hit(11, ["A3", "C4", "E4"])
 hit(12.25, ["B3", "D4", "G4"], low=False)
+# Full screen, and through the machines in it.
+hit(FULL, ["A2", "A3", "C4", "E4", "A4"], 1.3)
+for at, names in zip(TABS[-4:], [["A3", "C4", "F4"], ["C4", "E4", "A4"], ["B3", "D4", "G4"], ["D4", "G4", "B4"]]):
+    hit(at, names, low=False)
 for at in (7.25, 8.0, 9.25):  # off the beat, and quieter
     chord(at, ["A3", "C4", "E4"] if at < 8.5 else ["A3", "C4", "F4"], 0.035, 0.3, 1900, 11)
 # The file lands at 10 and is there at 10.12, and the text is pasted at 12.62.

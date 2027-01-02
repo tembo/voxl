@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
-# footage.sh <take> <footage folder>: the take as 60 frames a second, from the film's start
-T=$1 F=$2 RGB=scale=in_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=rgb24,setparams=color_primaries=unknown:color_trc=unknown; rm -rf "$F"; mkdir -p "$F"
-Z=$(python3 -c "z=float(open('$T/keys.log').readline().split()[1]); s=float(open('$T/rec.log').readline().split()[1]); print(z-s+2/60)"); echo "from $Z"
-ffmpeg -v error -y -i $T/film.mov -filter_complex "setpts=PTS-$Z/TB,fps=60:start_time=0,tpad=stop_mode=clone:stop_duration=3,trim=end_frame=886,split[a][b];[a]scale=1920:1080:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt601:out_range=pc,format=yuvj444p[a];[b]select=eq(n\,885),$RGB[b]" -map "[a]" -q:v 1 -qmin 1 "$F/%04d.jpg" -map "[b]" -frames:v 1 "$F/overview.png"
-ffmpeg -v error -y -i $T/desk.mov -vf $RGB -frames:v 1 "$F/desk.png"; ls "$F" | wc -l
+# footage.sh <take> <footage folder>: everything src/launch.js draws from. Run it in /tmp/tabs, with
+# take/ and take2/ there, and Python with numpy, pillow and scipy.
+set -euo pipefail
+T=$1 F=$2; mkdir -p "$F"/{win,full,mac}
+Z=$(python3 -c "z=float(open('$T/keys.log').readline().split()[1]); s=float(open('$T/rec.log').readline().split()[1]); print(z-s+2/60)")
+RGB=scale=in_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=rgb24
+JPG=scale=in_color_matrix=bt709:out_color_matrix=bt601:out_range=pc:flags=accurate_rnd,format=yuvj444p
+S="setpts=PTS-$Z/TB,fps=60:start_time=0,tpad=stop_mode=clone:stop_duration=3,trim=end_frame=886"
+# The window alone, and the overview it ends on.
+ffmpeg -v error -y -i "$T/film.mov" -filter_complex "$S,split[a][b];[a]crop=2086:1380:240:66,$JPG[a];[b]select=eq(n\,885),$RGB[b]" \
+  -map "[a]" -q:v 2 "$F/win/%04d.jpg" -map "[b]" -frames:v 1 "$F/overview.png"
+# What each machine shows in full screen.
+python3 scene/pics.py take2 linux 0 "$F/full/linux" 13.9 560
+python3 scene/pics.py take windows 4 "$F/full/windows" 13.55 170
+python3 scene/pics.py take mac 3 "$F/full/mac" 20 1
+python3 scene/pics.py take pi 3 "$F/full/pi" 20 1
+# The Mac around it: the wallpaper, and the menu bar, icons and file cut out of the recording.
+ffmpeg -v error -y -i "$T/desk.mov" -vf "$RGB" -frames:v 1 desk.png
+for t in 0.5 9.15; do ffmpeg -v error -y -ss "$(python3 -c "print($Z+$t)")" -i "$T/film.mov" -vf "$RGB" -frames:v 1 g$t.png; done
+python3 scene/paper.py; python3 scene/assets.py "$F/mac/"; python3 scene/track.py "$T" "$Z" "$F/ghost.json"

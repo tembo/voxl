@@ -1,6 +1,6 @@
 # How the launch film was filmed
 
-A Mac's screen with the real app on it, and four machines as its tabs: Ubuntu 24.04 with GNOME,
+The real app on a Mac, with four machines as its tabs: Ubuntu 24.04 with GNOME,
 macOS, Windows 11, and the Raspberry Pi OS desktop. Each has a real voxl server and a desktop of
 1680x1050. What they say is typed on them, on the film's clock.
 
@@ -25,9 +25,15 @@ Crispy Doom for Windows and `freedoom1.wad`.
    the desktop at 1330,300: build voxl, `r/tools.swift` and `r/rec.swift`, and run
    `zsh r/film.sh a 1330 300 900 330`. `replay.mjs` sends the recorded bytes with the recorded timing, and
    `tools` presses the keys and drags the file into the real app.
-6. `footage.sh cap/a <media/desktop-teaser>/footage/tabs` makes the 886 frames the film is drawn from.
+6. For the lines in full screen, put `share/lines2.json` in place of `lines.json`, and record Ubuntu once more
+   with `r/plan2.json` into `take2/`.
+7. `footage.sh cap/a <media/desktop-teaser>/footage` makes everything the film is drawn from.
 
-Two things are staged: the file the Mac drops is answered by `replay.mjs`, and arrives on the Pi
+What's real is the window, everything in it, and what the machines show. The desktop around the window is
+drawn by `src/launch.js`: a wallpaper from `scene/paper.py`, with the menu bar, the icons and the file cut out
+of the recording. So are going full screen, and the overview there, which the app does the same way.
+
+Two more things are staged: the file the Mac drops is answered by `replay.mjs`, and arrives on the Pi
 because `take.sh` copies it there; and the pasted line is printed by `type.py`.
 
 The Windows machine has no graphics card, and sends about 30 pictures a second. The game draws 35.
