@@ -2,7 +2,7 @@ import AppKit
 import VoxlKit
 
 /// The tabs, in the title bar. AppKit only puts its own tab bar on a row below that, so this
-/// is that tab bar drawn again: the sizes, fonts and greys are measured from it.
+/// is that tab bar drawn again, with its sizes and fonts.
 @MainActor
 final class TabStrip: NSView {
     static let height: CGFloat = 28
@@ -114,9 +114,9 @@ final class TabStrip: NSView {
     // MARK: Drawing
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(white: 0.098, alpha: 1).setFill()
+        Palette.track.setFill()
         NSBezierPath(roundedRect: track, xRadius: track.height / 2, yRadius: track.height / 2).fill()
-        NSColor(white: 0.18, alpha: 1).setFill()
+        Palette.tabSeparator.setFill()
         for i in tabs.indices.dropLast() where drag == nil && !tabs[i].isFilled && !tabs[i + 1].isFilled {
             NSRect(x: frame(at: i).maxX, y: 5, width: 1, height: 18).fill()
         }
@@ -223,7 +223,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
                 .withSymbolConfiguration(.init(pointSize: 9, weight: .regular))
             button.isBordered = false
-            button.contentTintColor = .secondaryLabelColor
+            button.contentTintColor = Palette.symbol
             button.toolTip = title
             button.setAccessibilityLabel(title)
             button.target = self
@@ -263,8 +263,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
     private func updateToolTip() { toolTip = isInActiveWindow ? label.stringValue : nil }
 
     private func redraw() {
-        label.textColor = NSColor(
-            white: isInActiveWindow ? (isSelected ? 0.88 : 0.59) : (isSelected ? 0.365 : 0.32), alpha: 1)
+        label.textColor = !isInActiveWindow ? Palette.inactiveText : isSelected ? Palette.text : Palette.secondaryText
         dot.image = isInActiveWindow ? state.dot : state.dimmedDot
         needsDisplay = true
         superview?.needsDisplay = true
@@ -277,16 +276,25 @@ private final class TabButton: NSView, NSMenuItemValidation {
         let size = dot.image?.size ?? .zero
         dot.frame = NSRect(x: bounds.width - 5 - size.width, y: ((bounds.height - size.height) / 2).rounded(), width: size.width, height: size.height)
         label.frame = NSRect(x: 22, y: 5, width: max(bounds.width - 44, 0), height: 14)
+        let radius = bounds.height / 2
+        layer?.cornerRadius = radius
+        layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard isFilled else { return }
-        let radius = bounds.height / 2
-        NSColor(white: !isSelected ? 0.141 : isInActiveWindow ? 0.216 : 0.157, alpha: 1).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
-        guard isSelected else { return }
-        NSColor(white: isInActiveWindow ? 0.314 : 0.255, alpha: 1).setStroke()
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius - 0.5, yRadius: radius - 0.5).stroke()
+    /// The layer draws the shape, as its shadow falls outside the tab.
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        guard let layer else { return }
+        let fill = !isSelected ? Palette.hoveredTab : isInActiveWindow ? Palette.selectedTab : Palette.inactiveTab
+        layer.backgroundColor = isFilled ? fill.cgColor : nil
+        layer.borderColor = (isInActiveWindow ? Palette.selectedTabEdge : Palette.inactiveTabEdge).cgColor
+        layer.borderWidth = isSelected ? 1 : 0
+        // Not by the layer: AppKit sets the shadow of a view's layer itself.
+        let soft = NSShadow()
+        soft.shadowColor = Palette.tabShadow.usingColorSpace(.sRGB)
+        soft.shadowBlurRadius = 2.5
+        soft.shadowOffset = NSSize(width: 0, height: -0.5)
+        shadow = isSelected && isInActiveWindow ? soft : nil
     }
 
     // MARK: Mouse
@@ -317,7 +325,7 @@ private final class TabButton: NSView, NSMenuItemValidation {
 }
 
 /// The + at the end of the tabs, and the button in a machine's own window: just the symbol,
-/// brighter while the pointer is over it.
+/// stronger while the pointer is over it.
 @MainActor
 final class BarButton: NSButton {
     var isInActiveWindow = true { didSet { updateColor() } }
@@ -342,8 +350,6 @@ final class BarButton: NSButton {
     override func mouseExited(with event: NSEvent) { isHovered = false }
 
     private func updateColor() {
-        // At rest, a step brighter than the secondary label colour.
-        contentTintColor = !isInActiveWindow ? NSColor(white: 0.325, alpha: 1)
-            : isHovered ? .labelColor : NSColor(white: 0.65, alpha: 1)
+        contentTintColor = !isInActiveWindow ? Palette.inactiveText : isHovered ? .labelColor : Palette.symbol
     }
 }

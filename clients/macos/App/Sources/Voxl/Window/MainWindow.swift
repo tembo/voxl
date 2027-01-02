@@ -50,7 +50,7 @@ class MainWindow: NSWindow, NSWindowDelegate {
         tabbingMode = .disallowed
         contentMinSize = NSSize(width: 640, height: 400)
 
-        // The black shape is the content's, so its corners are the ones that show.
+        // The shape is the content's, so its corners are the ones that show.
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -279,7 +279,7 @@ extension ConnectionState {
     var dot: NSImage { dot(color) }
 
     /// Grey, for a window that isn't in front.
-    var dimmedDot: NSImage { dot(NSColor(white: 0.337, alpha: 1)) }
+    var dimmedDot: NSImage { dot(Palette.inactiveText) }
 
     private var color: NSColor {
         switch self {

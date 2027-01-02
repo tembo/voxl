@@ -28,13 +28,22 @@ after every ad-hoc build that changed.
 ## Behaviour worth knowing
 
 - The title bar is one row: the traffic lights, the switcher and the tabs. AppKit's own tabs
-  always take a second row, so `TabStrip` draws them again with the sizes and greys of the
-  real ones.
+  always take a second row, so `TabStrip` draws them again with the sizes of the real
+  ones.
+- **View → Appearance** has Light, Dark and Match System. Light is the default. The choice is
+  saved (`AppearanceSetting`) and applies to every open window at once. The menus in the menu
+  bar follow the Mac, as macOS draws those.
+- The app's own colours are in `Palette`, each with a light and a dark value, and some with a
+  stronger one for Increase Contrast. A `CGColor` on a layer doesn't follow the appearance, so
+  those are set in `updateLayer`.
+- The appearance never changes the picture: its edge line is just outside it. A notice over it
+  is solid, to be readable on any desktop.
 - The window has the same corner radius as the desktop in it, `MainWindow.cornerRadius`. A
-  titled window can't change its radius, so this one is borderless and draws its own black
+  titled window can't change its radius, so this one is borderless and draws its own
   shape. The shadow, the edge line and the traffic lights are still the system's.
 - The window keeps the shape of the selected machine's desktop, also while it's resized, so
-  the margin stays thin. In full screen or tiled, a different shape leaves black beside it.
+  the margin stays thin. Tiled, a different shape leaves the window's colour
+  beside it, and in full screen black, in both appearances.
 - The button on a tab, there while the pointer is over it, moves the machine to a window of
   its own, in full screen. Closing that window makes it a tab again, in its old place. The
   connection goes on through both: `Library` keeps the machine among the tabs and only notes
@@ -65,6 +74,8 @@ after every ad-hoc build that changed.
   asked for `/healthz` while the icon's menu is open, and at no other time: without a
   password, and never over a WebSocket, which would turn a Mac's display on. Without the icon,
   closing the last window quits.
+- While a tab waits for its picture, the one before stays up, for 0.4 seconds at most. The
+  empty panel would flash in between.
 - Each hello and each `v,1` starts a new `VideoStream`. The mouse and keyboard work once a
   picture of the current one is on screen. If the hello or that picture takes over 10
   seconds, the app reconnects. A hidden tab only waits for the hello.

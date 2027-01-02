@@ -5,6 +5,7 @@ import VoxlKit
 struct StateView: View {
     let session: MachineSession
     let model: AppModel
+    static let patience = Duration.milliseconds(400)
     /// Connecting is usually quick, so its message only shows after a moment.
     @State private var isSlow = false
     @State private var password = ""
@@ -17,7 +18,7 @@ struct StateView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .task(id: session.state) {
                 isSlow = false
-                try? await Task.sleep(for: .milliseconds(400))
+                try? await Task.sleep(for: Self.patience)
                 if !Task.isCancelled { isSlow = true }
             }
     }
@@ -98,6 +99,16 @@ struct StateView: View {
         guard !password.isEmpty else { return }
         problem = nil
         do { try model.setPassword(password, for: session.id) } catch { problem = error.localizedDescription }
+    }
+}
+
+extension ConnectionState {
+    /// Nothing to tell the user yet.
+    var isWaiting: Bool {
+        switch self {
+        case .disconnected, .connecting, .connected, .reconnecting: true
+        default: false
+        }
     }
 }
 

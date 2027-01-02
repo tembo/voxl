@@ -38,24 +38,21 @@ final class MachineTile: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = false
-        // The same as the card behind a message in MachineView, until there's a picture.
         card.isOpaque = false
-        card.backgroundColor = CGColor(gray: 0.075, alpha: 1)
         card.maximumDrawableCount = 2
         card.cornerRadius = MainWindow.cornerRadius
         card.cornerCurve = .continuous
         card.masksToBounds = true
         card.borderWidth = 1
         ring.borderWidth = 2
-        ring.borderColor = CGColor(gray: 0.88, alpha: 1)
         ring.cornerRadius = MainWindow.cornerRadius + 4
         ring.cornerCurve = .continuous
         ring.isHidden = true
         [ring, card].forEach { layer?.addSublayer($0) }
         name.font = .systemFont(ofSize: 13, weight: .medium)
-        name.textColor = NSColor(white: 0.88, alpha: 1)
+        name.textColor = Palette.text
         status.font = .systemFont(ofSize: 11)
-        status.textColor = NSColor(white: 0.59, alpha: 1)
+        status.textColor = Palette.secondaryText
         for label in [name, status] {
             label.alignment = .center
             label.lineBreakMode = .byTruncatingTail
@@ -69,6 +66,17 @@ final class MachineTile: NSView {
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a nib") }
 
     override var isFlipped: Bool { true }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // The same as the card behind a message in MachineView, until there's a picture.
+        card.backgroundColor = Palette.panel.cgColor
+        card.borderColor = Palette.edge.cgColor
+        ring.borderColor = Palette.ring.cgColor
+        CATransaction.commit()
+    }
 
     // MARK: Content
 
@@ -88,7 +96,6 @@ final class MachineTile: NSView {
         CATransaction.setDisableActions(true)
         // A picture from before the connection was lost.
         card.opacity = session == nil || state == .connected ? 1 : 0.35
-        effectiveAppearance.performAsCurrentDrawingAppearance { card.borderColor = NSColor.separatorColor.cgColor }
         CATransaction.commit()
         needsLayout = true
     }

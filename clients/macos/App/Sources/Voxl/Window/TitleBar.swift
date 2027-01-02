@@ -11,7 +11,7 @@ final class FullScreen {
     fileprivate(set) var covered: CGFloat = 0
 }
 
-/// What the window looks like: black, with the title bar above the content. In full screen
+/// What the window looks like: one colour, with the title bar above the content. In full screen
 /// the content has all of it, and the bar shows over that when BarReveal says so.
 @MainActor
 final class ChromeView: NSView {
@@ -39,7 +39,6 @@ final class ChromeView: NSView {
         self.content = content
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = .black
         [content, titleBar].forEach(addSubview)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInActiveApp, .inVisibleRect], owner: self))
     }
@@ -50,6 +49,13 @@ final class ChromeView: NSView {
         super.viewDidMoveToWindow()
         // Closed in full screen: this ends the event monitor and the timer.
         if window == nil { setFullScreen(false) }
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.backgroundColor = fullScreen.isOn ? .black : Palette.frame.cgColor
+        // In full screen it hides what's below it. In a window the picture's edge line reaches into it.
+        titleBar.layer?.backgroundColor = fullScreen.isOn ? Palette.frame.cgColor : nil
     }
 
     override func layout() {
@@ -89,6 +95,7 @@ final class ChromeView: NSView {
 
     private func setFullScreen(_ on: Bool) {
         fullScreen.isOn = on
+        needsDisplay = true
         fullScreen.covered = 0
         reveal = BarReveal()
         timer?.invalidate()
@@ -191,9 +198,7 @@ final class TitleBar: NSView {
         let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
         lights = [.closeButton, .miniaturizeButton, .zoomButton].compactMap { NSWindow.standardWindowButton($0, for: style) }
         super.init(frame: .zero)
-        // Hides what's below it in full screen.
         wantsLayer = true
-        layer?.backgroundColor = .black
         (lights + [symbols]).forEach(addSubview)
         switch content {
         case .tabs(let tabs, let switcher):
@@ -235,7 +240,7 @@ final class TitleBar: NSView {
     /// The system greys out what's in a window's title bar while another one is in front.
     func setActive(_ isActive: Bool) {
         switch content {
-        case .tabs(_, let switcher): switcher.alphaValue = isActive ? 1 : 0.4
+        case .tabs(_, let switcher): switcher.alphaValue = isActive ? 1 : 0.5
         case .machine(let label): label.isActive = isActive
         }
         symbols.isActive = isActive
@@ -279,7 +284,7 @@ final class MachineLabel: NSView {
     private let putBack = BarButton("arrow.down.right.and.arrow.up.left", "Put Back as Tab")
     var isActive = true {
         didSet {
-            name.textColor = NSColor(white: isActive ? 0.88 : 0.365, alpha: 1)
+            name.textColor = isActive ? Palette.text : Palette.inactiveText
             putBack.isInActiveWindow = isActive
         }
     }
@@ -287,7 +292,7 @@ final class MachineLabel: NSView {
     init(target: AnyObject, action: Selector) {
         super.init(frame: .zero)
         name.font = .systemFont(ofSize: 13, weight: .medium)
-        name.textColor = NSColor(white: 0.88, alpha: 1)
+        name.textColor = Palette.text
         name.alignment = .center
         name.lineBreakMode = .byTruncatingTail
         putBack.target = target
