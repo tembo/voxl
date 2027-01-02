@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # footage.sh <take> <footage folder>: everything src/launch.js draws from. Run it in /tmp/tabs, with
-# take/ and take2/ there, and Python with numpy, pillow and scipy.
+# take/ and take2/ there, and Python with numpy, pillow and scipy, and Blender.
 set -euo pipefail
 T=$1 F=$2; mkdir -p "$F"/{win,full,mac}
 Z=$(python3 -c "z=float(open('$T/keys.log').readline().split()[1]); s=float(open('$T/rec.log').readline().split()[1]); print(z-s+2/60)")
@@ -18,4 +18,5 @@ python3 scene/pics.py take pi 3 "$F/full/pi" 20 1
 # The Mac around it: the wallpaper, and the menu bar, icons and file cut out of the recording.
 ffmpeg -v error -y -i "$T/desk.mov" -vf "$RGB" -frames:v 1 desk.png
 for t in 0.5 9.15; do ffmpeg -v error -y -ss "$(python3 -c "print($Z+$t)")" -i "$T/film.mov" -vf "$RGB" -frames:v 1 g$t.png; done
-python3 scene/paper.py; python3 scene/assets.py "$F/mac/"; python3 scene/track.py "$T" "$Z" "$F/ghost.json"
+blender -b -P scene/voxels.py -- 2880 56 "$PWD/wallpaper.png" > /dev/null
+python3 scene/assets.py "$F/mac/"; python3 scene/track.py "$T" "$Z" "$F/ghost.json"

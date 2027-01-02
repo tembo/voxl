@@ -30,7 +30,7 @@ Crispy Doom for Windows and `freedoom1.wad`.
 7. `footage.sh cap/a <media/desktop-teaser>/footage` makes everything the film is drawn from.
 
 What's real is the window, everything in it, and what the machines show. The desktop around the window is
-drawn by `src/launch.js`: a wallpaper from `scene/paper.py`, with the menu bar, the icons and the file cut out
+drawn by `src/launch.js`: a wallpaper of little cubes, which Blender renders from `scene/voxels.py`, with the menu bar, the icons and the file cut out
 of the recording. So are full
 screen and the overview after it, which the app does the same way.
 
