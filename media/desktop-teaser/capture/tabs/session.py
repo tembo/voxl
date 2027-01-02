@@ -20,7 +20,7 @@ async def tab(m, ws):
 async def main():
     socks = {}
     for m in range(1, 7):
-        socks[m] = await websockets.connect(f'ws://127.0.0.1:{6910+m}/ws', max_size=None, compression=None)
+        socks[m] = await websockets.connect(f'ws://127.0.0.1:{6950+m}/ws', max_size=None, compression=None)
         await socks[m].send('v,0')
     jobs = [asyncio.create_task(tab(m, s)) for m, s in socks.items()]
     for v in visits:
@@ -35,5 +35,5 @@ async def main():
     pickle.dump(visits, open(f'{out}/visits.pkl', 'wb'))
     for v in visits:
         t = [a for a, _ in v['messages']]
-        print(v['machine'], v['at'], 'first picture after %.0f ms' % ((t[0] - v['sent']) * 1000), len(t), 'pictures', '%.1f/s' % ((len(t) - 1) / (t[-1] - t[0])), 'key' if v['messages'][0][1][1] else '')
+        print(v['machine'], v['at'], 'first picture after %.0f ms' % ((t[0] - v['sent']) * 1000), len(t), 'pictures', '%.1f/s' % ((len(t) - 1) / max(t[-1] - t[0], .01)), 'key' if v['messages'][0][1][1] else '')
 asyncio.run(main())

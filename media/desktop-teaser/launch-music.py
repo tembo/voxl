@@ -1,17 +1,20 @@
 """Makes the launch film's music from sine waves and noise: python3 launch-music.py <out.wav>
 
-120 beats a minute. Every key press in src/launch.js is on a beat or a half of one and has its own
-note; the overview holds its breath, and the icon lands on the last chord.
+120 beats a minute. It starts with nothing but the typing. Every change of tab in src/launch.js is a
+hit, on a half or a quarter of a beat; the beat comes in with the game, the overview holds its
+breath, and the icon lands on the last chord.
 """
 import sys
 import wave
 
 import numpy as np
 
-RATE, BEAT, LENGTH = 48000, 0.5, 13.0
+RATE, BEAT, LENGTH = 48000, 0.5, 17.5
 N, TAIL = int(RATE * LENGTH), RATE * 4
-GRID, ICON = 9.0, 11.0
-KEYS = [2, 3, 4, 5, 6, 7, 7.25, 7.5, 7.75, 8, 8.25]
+DROP, GRID, ICON = 6.5, 13.56, 15.5
+# When the film changes tab, and the lines it types: start, letters, letters a second.
+TABS = [1.5, 2.5, 3.25, 3.5, 3.75, 4, 4.25, 4.5, 4.75, 6.5, 8.5, 11, 12.25]
+TYPED = [(-0.45, 18, 20), (1.52, 10, 26), (2.52, 8, 26), (4.8, 17, 24), (6.52, 7, 24), (8.52, 13, 30), (11.02, 12, 30)]
 rng = np.random.default_rng(5)
 dry, wet, held = (np.zeros((N + TAIL, 2)) for _ in range(3))
 kicks = []
@@ -64,44 +67,92 @@ def noise(seconds, decay, low, high, attack=0.001):
     return band(rng.standard_normal(len(t)) * np.exp(-t / decay), low, high) * fade(t, attack, 0.02)
 
 
-# A low pulse in eighths and sixteenths, which opens up until the last key.
-for k in range(int(8.5 / 0.125)):
-    at, t = k * 0.125, times(0.19)
-    if k % 8 in (1, 5):
-        continue
-    root = hz("A1") if at < 4 else hz("F1") if at < 6 else hz("G1") if at < 7 else hz("A1")
-    peak = 220 + 1500 * (at / 8.5) ** 1.6
-    put(held, at, saw(root * (2 if k % 8 == 6 else 1), t, peak * np.exp(-t * 13) + 130, 0.6) * np.exp(-t * 7) * fade(t, 0.003, 0.03), 0.17)
+# The typing: a small dry switch for each letter, no two alike.
+for start, letters, speed in TYPED:
+    for k in range(letters):
+        at = start + k / speed
+        if at >= 0:
+            loud = rng.uniform(0.6, 1) * (1 if at < DROP and not 3 < at < 4.7 else 0.55)
+            put(dry, at, noise(0.04, 0.005, rng.uniform(1300, 1900), 6500), 0.75 * loud, rng.uniform(-0.25, 0.25))
+            t = times(0.05)
+            put(dry, at, np.sin(2 * np.pi * rng.uniform(170, 210) * t) * np.exp(-t * 90) * fade(t, 0.001, 0.01), 0.3 * loud)
 
-for b in range(0, 17):
-    kick(b * BEAT, 0.4 if b % 2 == 0 else 0.3)
-    put(dry, (b + 0.5) * BEAT, noise(0.1, 0.022, 7000, 12000), 0.06, 0.2)
-    if b % 2:
-        put(dry, b * BEAT, noise(0.25, 0.05, 900, 5500), 0.07)
-        put(wet, b * BEAT, noise(0.25, 0.05, 900, 5500), 0.08)
 
-# The keys: a switch going down, and a short note. The quick ones climb.
-notes = ["E4", "A4", "C5", "B4", "D5", "A4", "B4", "C5", "D5", "E5", "G5"]
-for at, name in zip(KEYS, notes):
-    put(dry, at, noise(0.05, 0.006, 1500, 6000), 0.3)
-    put(dry, at + 0.055, noise(0.04, 0.004, 2500, 8000), 0.1)
-    t = times(0.5)
-    note = saw(hz(name), t, 3200 * np.exp(-t * 9) + 300, 0.3) * np.exp(-t * 7) * fade(t, 0.002, 0.1)
-    put(held, at, note, 0.085, 0.15)
-    put(wet, at, note, 0.09, -0.3)
+def chord(at, names, level, seconds, bright, decay):
+    t = times(seconds)
+    for i, name in enumerate(names):
+        pan = (i - (len(names) - 1) / 2) * 0.35
+        note = saw(hz(name), t, bright * np.exp(-t * decay) + 220, 0.25) * np.exp(-t * decay * 0.55) * fade(t, 0.002, 0.08)
+        put(held, at, note, level, pan)
+        put(wet, at, note, level * 0.8, -pan)
+
+
+def hit(at, names, level=1.0, low=True):
+    """A change of tab."""
+    chord(at, names, 0.075 * level, 0.6, 3600, 7)
+    put(dry, at, noise(0.12, 0.018, 1200, 9000), 0.16 * level)
+    if low:
+        kick(at, 0.5 * level, 44, 4, 6)
+
+
+# A low note under the first line, and one that opens up before the game.
+for start, end, name in [(0, 1.5, "A1"), (1.5, 2.5, "A1"), (2.5, 3.25, "F1"), (4.75, DROP, "E1")]:
+    t = times(end - start)
+    put(held, start, saw(hz(name), t, 130 + 420 * (t / t[-1]) ** 3, 0.3) * fade(t, 0.01, 0.06), 0.08)
+
+hit(1.5, ["A3", "C4", "E4"])
+hit(2.5, ["A3", "C4", "F4"])
+# The quick run through all six climbs.
+run = [["A3", "E4"], ["B3", "E4"], ["C4", "G4"], ["D4", "G4"], ["E4", "A4"], ["G4", "B4"]]
+for k, (at, names) in enumerate(zip(TABS[2:8], run)):
+    hit(at, names, 0.75 + 0.05 * k, low=k % 2 == 0)
+hit(4.75, ["A3", "E4", "A4"], 1.1)
+t = times(0.75)
+put(wet, DROP - 0.75, band(rng.standard_normal(len(t)), 600, 7000) * (t / t[-1]) ** 3 * fade(t, 0.01, 0.01), 0.1)
+
+# The beat, from the game to the overview: a kick, a clap, hats, and a bass between the kicks.
+roots = {6.5: "A1", 8.5: "F1", 10.5: "G1", 11: "A1", 12.5: "E1"}
+for k in range(int((13.5 - DROP) / 0.125)):
+    at, step = DROP + k * 0.125, k % 16
+    root = hz(roots[max(r for r in roots if r <= at)])
+    if k % 4 == 0:
+        kick(at, 0.52)
+    else:
+        t = times(0.13)
+        up = 2 if step in (3, 11, 14) else 1
+        peak = 900 + 900 * np.sin(2 * np.pi * k / 32) ** 2
+        put(held, at, saw(root * up, t, peak * np.exp(-t * 16) + 150, 0.7) * np.exp(-t * 6) * fade(t, 0.003, 0.03), 0.2 if k % 4 == 2 else 0.14)
+    if k % 8 == 4:
+        put(dry, at, noise(0.25, 0.045, 1000, 6500), 0.14)
+        put(wet, at, noise(0.25, 0.045, 1000, 6500), 0.12)
+    put(dry, at, noise(0.08, 0.03 if k % 4 == 2 else 0.01, 7000, 13000), 0.09 if k % 4 == 2 else 0.035, 0.25)
+
+hit(6.5, ["A3", "C4", "E4", "A4"], 1.2)
+hit(8.5, ["A3", "C4", "F4"])
+hit(11, ["A3", "C4", "E4"])
+hit(12.25, ["B3", "D4", "G4"], low=False)
+for at in (7.25, 8.0, 9.25):  # off the beat, and quieter
+    chord(at, ["A3", "C4", "E4"] if at < 8.5 else ["A3", "C4", "F4"], 0.035, 0.3, 1900, 11)
+# The file lands at 10 and is there at 10.12, and the text is pasted at 12.7.
+kick(10.0, 0.35, 70, 2, 14)
+for at, name in [(10.0, "C5"), (10.125, "G5"), (12.7, "B4"), (12.75, "E5")]:
+    t = times(0.7)
+    note = np.sin(2 * np.pi * hz(name) * t + 1.2 * np.exp(-t * 20) * np.sin(4 * np.pi * hz(name) * t)) * np.exp(-t * 8) * fade(t, 0.002, 0.1)
+    put(dry, at, note, 0.1)
+    put(wet, at, note, 0.1)
 
 # The overview: everything stops but one chord, and air that rises to the icon.
+kick(GRID, 0.5, 44, 4, 5)
 t = times(2.05)
-for i, name in enumerate(["A2", "E3", "A3", "C4", "E4"]):
-    put(held, GRID, saw(hz(name), t, 420 + 900 * (t / 2) ** 2, 0.1) * fade(t, 0.02, 0.15), 0.05, (i - 2) * 0.3)
-t = times(1.4)
-put(wet, ICON - 1.4, band(rng.standard_normal(len(t)), 500, 5500) * (t / t[-1]) ** 3 * fade(t, 0.01, 0.02), 0.08)
-kick(GRID, 0.4)
+for i, name in enumerate(["F2", "C3", "A3", "C4", "E4"]):
+    put(held, GRID, saw(hz(name), t, 500 + 1300 * (t / 2) ** 2, 0.1) * fade(t, 0.01, 0.1), 0.055, (i - 2) * 0.3)
+t = times(1.0)
+put(wet, ICON - 1.0, band(rng.standard_normal(len(t)), 500, 6500) * (t / t[-1]) ** 3 * fade(t, 0.01, 0.02), 0.1)
 
-kick(ICON, 0.55, 43, 4, 4)
+kick(ICON, 0.6, 43, 4, 4)
 t = times(2.0)
 for i, name in enumerate(["A1", "A2", "E3", "B3", "C4", "E4"]):
-    put(held, ICON, saw(hz(name), t, 1900 * np.exp(-t * 1.6) + 240, 0.1) * fade(t, 0.006, 1.7), 0.2 if i == 0 else 0.055, (i - 2.5) * 0.25)
+    put(held, ICON, saw(hz(name), t, 2300 * np.exp(-t * 1.8) + 240, 0.1) * fade(t, 0.004, 1.7), 0.2 if i == 0 else 0.058, (i - 2.5) * 0.25)
 
 # Everything but the drums makes way for the kick, and a room around it.
 t, duck = np.arange(N + TAIL) / RATE, np.ones(N + TAIL)
@@ -114,6 +165,8 @@ for c in (0, 1):
     room /= np.sqrt((room ** 2).sum())
     mix[:, c] += np.fft.irfft(np.fft.rfft(wet[:, c] + 0.2 * held[:, c] * duck, size) * np.fft.rfft(room, size), size)[:N + TAIL]
 mix = np.stack([band(mix[:N, c], 30, 14000) for c in (0, 1)], 1)
+# Less of what a phone can't play.
+mix -= 0.45 * np.stack([band(mix[:, c], 1, 120) for c in (0, 1)], 1)
 middle = np.stack([band(mix[:, c], 120, 6000) for c in (0, 1)], 1)
 mix = np.tanh(mix * 10 ** (-20.5 / 20) / np.sqrt((middle ** 2).mean()) * 1.2) / 1.2
 n = np.arange(N)

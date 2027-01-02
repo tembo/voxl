@@ -13,9 +13,9 @@ no sound.
 with one thing in focus at a time, which ends on the icon and the name alone. It has music, made by
 `music.py`, and its cuts are on the beat.
 
-`FOOTAGE=footage/launch ./render.sh launch` renders the launch film, 13 s at 1080x1350: DOOM on six machines
-in noVNC and in voxl desktop, with the same keys pressed. Both windows are footage, and
-`capture/race/` says how it's made. `launch-music.py` makes its music.
+`FOOTAGE=footage/tabs ./render.sh launch` renders the launch film, 17.5 s at 1080x1350. The frame is the
+app's window, and every cut is a change of tab. It's footage of the real app, and `capture/tabs/`
+says how it's made. `launch-music.py` makes its music.
 
 All need Linux with Nix. To look at single moments first (the numbers are seconds):
 
@@ -28,7 +28,7 @@ nix-shell --run 'node frames.mjs out/stills at 0 2.5 4.9 6.2 7.1 9.7'
 | `src/film.js`           | camera, pointer, window, overview, stack, name. Times are in `at`, at the top  |
 | `src/glimpse.js`        | the variation: its shots, angle and lens. `FILM=glimpse` picks it in `frames.mjs` |
 | `music.py`              | the variation's music, made from sine waves and noise                            |
-| `src/launch.js`         | the launch film: its layout, keys and how the overview becomes the icon        |
+| `src/launch.js`         | the launch film: the footage, and how the overview becomes the icon        |
 | `src/icon.js`           | the icon's shapes, with the numbers of `clients/macos/App/Packaging/make-icon.swift` |
 | `src/index.html`        | averages up to 64 moments into each frame, for motion blur                     |
 | `capture/desktops/`     | the recorded machines: what they run, and what is done on them                 |

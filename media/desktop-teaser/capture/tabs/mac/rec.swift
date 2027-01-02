@@ -31,21 +31,23 @@ final class Recorder: NSObject, SCStreamOutput {
 }
 _ = NSApplication.shared
 let arguments = CommandLine.arguments
+// rec <x> <y> <width> <height> <seconds> <out.mov>: films a part of the main display, pointer and all.
+let n = arguments.dropFirst().prefix(5).map { Double($0)! }
 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-let window = content.windows.first { $0.windowID == UInt32(arguments[1])! }!
-let size = CGSize(width: window.frame.width * 2, height: window.frame.height * 2)
+let display = content.displays.first { $0.displayID == CGMainDisplayID() }!
+let size = CGSize(width: n[2] * 1.6, height: n[3] * 1.6)
 let setup = SCStreamConfiguration()
+setup.sourceRect = CGRect(x: n[0], y: n[1], width: n[2], height: n[3])
 setup.width = Int(size.width)
 setup.height = Int(size.height)
 setup.minimumFrameInterval = CMTime(value: 1, timescale: 60)
 setup.queueDepth = 8
-setup.showsCursor = false
-setup.ignoreShadowsSingleWindow = true
-let recorder = try Recorder(URL(fileURLWithPath: arguments[3]), size)
-let stream = SCStream(filter: SCContentFilter(desktopIndependentWindow: window), configuration: setup, delegate: nil)
+setup.showsCursor = true
+let recorder = try Recorder(URL(fileURLWithPath: arguments[6]), size)
+let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: setup, delegate: nil)
 try stream.addStreamOutput(recorder, type: .screen, sampleHandlerQueue: DispatchQueue(label: "frames"))
 try await stream.startCapture()
-try await Task.sleep(for: .seconds(Double(arguments[2])!))
+try await Task.sleep(for: .seconds(n[4]))
 try await stream.stopCapture()
 recorder.input.markAsFinished()
 await recorder.writer.finishWriting()
