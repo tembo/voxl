@@ -34,7 +34,19 @@ final class MenuBarIcon: NSObject, NSMenuDelegate, NSMenuItemValidation {
         menu.delegate = self
     }
 
-    var isOn: Bool { UserDefaults.standard.object(forKey: Self.key) as? Bool ?? true }
+    /// Saved, and applied at once.
+    var isOn: Bool {
+        get { UserDefaults.standard.object(forKey: Self.key) as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.key)
+            update()
+            // Without the icon voxl doesn't run without a window.
+            let hasWindow = NSApp.windows.contains { $0 is MainWindow && ($0.isVisible || $0.isMiniaturized) }
+            if !newValue, !hasWindow { open(nil) }
+        }
+    }
+    /// The setting may have changed.
+    var onUpdate: (() -> Void)?
 
     /// Puts the icon in the menu bar or takes it out, by the setting.
     func update() {
@@ -47,6 +59,7 @@ final class MenuBarIcon: NSObject, NSMenuDelegate, NSMenuItemValidation {
             new.menu = menu
             item = new
         }
+        onUpdate?()
     }
 
     // MARK: View menu
@@ -54,13 +67,7 @@ final class MenuBarIcon: NSObject, NSMenuDelegate, NSMenuItemValidation {
     /// Show in Menu Bar.
     func makeToggle() -> NSMenuItem { makeItem("Show in Menu Bar", #selector(toggle)) }
 
-    @objc private func toggle() {
-        UserDefaults.standard.set(!isOn, forKey: Self.key)
-        update()
-        // Without the icon voxl doesn't run without a window.
-        let hasWindow = NSApp.windows.contains { $0 is MainWindow && ($0.isVisible || $0.isMiniaturized) }
-        if !isOn, !hasWindow { open(nil) }
-    }
+    @objc private func toggle() { isOn.toggle() }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(toggle) { item.state = isOn ? .on : .off }

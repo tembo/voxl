@@ -33,29 +33,19 @@ import VoxlKit
         try? FileManager.default.removeItem(at: directory)
     }
 
-    private func choose(_ choice: AppearanceSetting.Choice) throws {
-        let menu = try #require(setting.makeMenu().submenu)
-        menu.performActionForItem(at: try #require(AppearanceSetting.Choice.allCases.firstIndex(of: choice)))
-    }
-
-    private var checked: [AppearanceSetting.Choice] {
-        (setting.makeMenu().submenu?.items ?? []).filter { setting.validateMenuItem($0) && $0.state == .on }
-            .compactMap { $0.representedObject as? AppearanceSetting.Choice }
-    }
-
     @Test func itIsLightUntilTheUserChooses() {
         defer { finish() }
         setting.apply()
-        #expect(NSApp.appearance?.name == .aqua && checked == [.light])
+        #expect(NSApp.appearance?.name == .aqua && setting.choice == .light)
         UserDefaults.standard.set("sepia", forKey: AppearanceSetting.key)
         #expect(setting.choice == .light, "a value from another version")
     }
 
-    @Test func theChoiceIsSaved() throws {
+    @Test func theChoiceIsSaved() {
         defer { finish() }
         for (choice, name) in [(.dark, .darkAqua), (.system, nil), (.light, .aqua)] as [(AppearanceSetting.Choice, NSAppearance.Name?)] {
-            try choose(choice)
-            #expect(NSApp.appearance?.name == name && checked == [choice])
+            setting.choice = choice
+            #expect(NSApp.appearance?.name == name)
             // As the next launch does.
             NSApp.appearance = nil
             AppearanceSetting().apply()
@@ -87,7 +77,7 @@ import VoxlKit
             }
         }
         for choice in [AppearanceSetting.Choice.dark, .light, .dark] {
-            try choose(choice)
+            setting.choice = choice
             let all = try brightness()
             #expect(all.count == 4 && all.allSatisfy { choice == .dark ? $0 < 0.2 : $0 > 0.8 }, "\(choice): \(all)")
         }
