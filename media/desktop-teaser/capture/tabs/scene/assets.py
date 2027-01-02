@@ -10,7 +10,7 @@ def white(a):   # white marks on a smooth sky: how much white is in each pixel
 white(film[8:52,30:650]).save(O+'menu.png')                      # apple voxl Machine Edit View Window
 # icons
 def crop(a,cx,cy,n=100): return Image.fromarray(a[cy-n//2:cy+n//2,cx-n//2:cx+n//2].astype(np.uint8))
-k={'finder':0,'safari':2,'messages':3,'photos':6,'calendar':9,'notes':12,'music':14}
+k={'finder':0,'safari':2,'messages':3,'calendar':9,'notes':12,'music':14}
 for i,(n,j) in enumerate(k.items()): im=crop(desk,round(302.7+103.85*j),1542); im.save(f'ic_{n}.png')
 vx=crop(film,1980+round(261*1.5158),1460+round((93-40)*1.5158)); vx.save('ic_voxl.png')
 from PIL import ImageDraw
@@ -18,7 +18,8 @@ def rounded(im,r):
     m=Image.new('L',(im.width*4,im.height*4),0); ImageDraw.Draw(m).rounded_rectangle((0,0,im.width*4-1,im.height*4-1),r*4,fill=255); im=im.convert('RGBA'); im.putalpha(m.resize(im.size,Image.LANCZOS)); return im
 white(film[8:52,2390:2590]).crop((0,0,184,44)).save(O+'status.png')
 r=white(desk[8:52,2460:2860]); r.crop((270,0,341,44)).save(O+'clock.png')
-for n in ('finder','safari','messages','photos','music','notes'): Image.open(f'ic_{n}.png').crop((11,11,89,89)).save(O+n+'.png')
+for n in ('finder','safari','messages','music','notes'): Image.open(f'ic_{n}.png').crop((11,11,89,89)).save(O+n+'.png')
+Image.open('scene/tembo.png').save(O+'tembo.png')                # Tembo's own app icon, which wasn't in that Dock
 Image.open('ic_voxl.png').crop((12,13,89,90)).save(O+'voxl.png')
 g=Image.open('g9.15.png').convert('RGB')
 rounded(g.crop((2604,563,2716,638)),7).save(O+'file.png')

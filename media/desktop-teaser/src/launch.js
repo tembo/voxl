@@ -55,7 +55,7 @@ const between = (a, b, p) => Object.fromEntries(Object.keys(b).filter((k) => typ
 // MARK: Footage
 
 const load = async (url) => { const image = new Image(); image.src = url; await image.decode(); return image; };
-const names = ['finder', 'safari', 'messages', 'voxl', 'photos', 'music', 'notes'];
+const names = ['finder', 'safari', 'messages', 'voxl', 'tembo', 'music', 'notes'];
 const pictures = Object.fromEntries(await Promise.all([
   ...['wallpaper.jpg', 'menu.png', 'status.png', 'clock.png', 'file.png', 'label.png', 'label-selected.png', ...names.map((n) => `${n}.png`)]
     .map(async (f) => [f.split('.')[0], await load(`/footage/mac/${f}`)]),
