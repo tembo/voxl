@@ -1,29 +1,19 @@
-# Paints the wallpaper: folds of cloth, each over the last.
+# Paints the wallpaper: a sunrise behind fluted glass.
+import sys
 import numpy as np
 from PIL import Image
-from scipy.ndimage import gaussian_filter
-W,H=2880,1800; S=1
-y,x=np.mgrid[0:H,0:W].astype(np.float32); u=x/W; v=y/H
+W,H=(int(sys.argv[1]),int(sys.argv[1])*5//8) if len(sys.argv)>1 else (3200,2000)
+y,x=np.mgrid[0:H,0:W].astype(np.float32); A=W/H; u=x/H; v=y/H
 hexc=lambda h: np.array([int(h[i:i+2],16) for i in (1,3,5)],np.float32)/255
-def ramp(t,cs):
-    t=np.clip(t,0,1)*(len(cs)-1); i=np.minimum(t.astype(int),len(cs)-2); f=(t-i)[...,None]; c=np.array([hexc(c) for c in cs]); return c[i]*(1-f)+c[i+1]*f
-img=ramp(v*1.25+0.10*u,['#8fc3ee','#bcdcf3','#f3e6da','#ffd3b4'])
-# folds of cloth: each lies over the last, lit along its edge, with a soft shadow under it
-folds=[
- (0.40,0.13,0.9,0.3,['#dcecf6','#a9d0ee','#6fb0e6'],0.10),
- (0.55,0.14,0.85,1.5,['#fff1e3','#ffcfa8','#ff9f7a'],0.05),
- (0.69,0.12,0.95,2.7,['#ffe3cf','#ff9a76','#f4685c'],0.02),
- (0.83,0.11,0.8,3.9,['#d6ecfa','#73b4ea','#2f7fd6'],0.0),
- (0.97,0.08,0.9,5.2,['#a8d3f4','#3f8fe0','#1d5fbe'],0.0)]
-for base,amp,freq,ph,cs,_ in folds:
-    edge=base+amp*np.sin(2*np.pi*freq*u+ph)+0.035*np.sin(2*np.pi*freq*2.1*u+ph*1.7)-0.10*(u-0.5)
-    d=(v-edge)*H                                  # pixels below the edge
-    slope=np.gradient(edge[0])*W/H; n=1/np.sqrt(1+(slope*H/W)**2); d=d*n
-    sh=(np.exp(-np.maximum(-d,0)/110)*(d<0))[...,None]; img=img*(1-sh*np.array([.17,.12,.07],np.float32))
-    t=np.clip(d/(0.42*H),0,1)**0.8
-    col=ramp(t+0.10*np.sin(2*np.pi*(u*0.8+ph)),cs)
-    col=col+ (0.07*np.exp(-np.maximum(d,0)/60)+0.05*np.exp(-np.maximum(d,0)/5))[...,None]
-    a=np.clip(d+0.5,0,1)[...,None]
-    img=img*(1-a)+col*a
-img=np.clip(img,0,1); img+=np.random.default_rng(1).normal(0,0.0035,img.shape[:2])[...,None]
-Image.fromarray((np.clip(img,0,1)*255+.5).astype(np.uint8)).save('wallpaper.png')
+def ramp(t,stops):
+    at=np.array([s[0] for s in stops]); c=np.array([hexc(s[1]) for s in stops])**2.0   # mixed as light
+    return np.stack([np.interp(t,at,c[:,i]) for i in range(3)],-1)**.5
+n=28; c=(u/A*n)%1-.5                                    # where on its flute, from edge to edge
+bent=u+.13*np.sin(c*np.pi)*np.abs(np.sin(c*np.pi))      # each flute bends the light sideways
+r=np.hypot((bent-A/2)*.80,(v-1.10)*1.0)+.035*np.sin(2.3*bent+1.2)+.02*np.cos(5*bent)
+im=ramp(r,[(.10,'#fff2c9'),(.27,'#ffd06a'),(.42,'#ff9a3d'),(.57,'#ff6a3c'),(.70,'#ff8d78'),(.82,'#f8c4bd'),(.93,'#a9d0fb'),(1.06,'#5ca6fb'),(1.25,'#2478f2'),(1.5,'#1560dc')])
+w=1.2/(W/n)
+im=im*(1-.13*np.clip(c*2,0,1)**2.2+.05*np.clip(-c*2,0,1)**2)[...,None]     # the flute turns away from the light
+im=im+(.13*np.exp(-((c+.455)/.022)**2)*(1-.5*v))[...,None]                   # and catches it on one edge
+im=np.clip(im,0,1)+np.random.default_rng(1).normal(0,.004,im.shape[:2])[...,None]
+Image.fromarray((np.clip(im,0,1)*255+.5).astype(np.uint8)).save('wallpaper.png')

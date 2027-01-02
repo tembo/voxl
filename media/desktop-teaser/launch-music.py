@@ -9,12 +9,12 @@ import wave
 
 import numpy as np
 
-RATE, BEAT, LENGTH = 48000, 0.5, 23
+RATE, BEAT, LENGTH = 48000, 0.5, 23.75
 N, TAIL = int(RATE * LENGTH), RATE * 4
-DROP, GRID, ICON = 6.5, 19.03, 21
+DROP, GRID, ICON = 6.5, 19.78, 21.75
 QUIET, FULL = 14, 15
 # When the film changes tab, and the lines it types: start, letters, letters a second.
-TABS = [1.5, 2.5, 3.25, 4, 4.25, 4.5, 4.75, 6.5, 8.5, 11, 12.25, 17, 17.5, 18, 18.5]
+TABS = [1.5, 2.5, 3.25, 4, 4.25, 4.5, 4.75, 6.5, 8.5, 11, 12.25, 17, 17.5, 18, 18.5, 19]
 TYPED = [(-0.45, 18, 20), (1.52, 10, 26), (2.52, 8, 26), (3.27, 9, 26), (4.77, 17, 24), (6.52, 10, 24), (8.52, 13, 30), (11.02, 10, 30), (12.85, 12, 30),
          (14.02, 15, 24), (15.77, 18, 24)]
 rng = np.random.default_rng(5)
@@ -114,8 +114,8 @@ for at in (DROP, FULL):
     put(wet, at - 0.75, band(rng.standard_normal(len(t)), 600, 7000) * (t / t[-1]) ** 3 * fade(t, 0.01, 0.01), 0.1)
 
 # The beat, from the game to the overview, but for the second before full screen: a kick, a clap, hats, and a bass between the kicks.
-roots = {6.5: "A1", 8.5: "F1", 10.5: "G1", 11: "A1", 12.5: "E1", 15: "A1", 17: "F1", 18: "G1"}
-for k in range(int((19 - DROP) / 0.125)):
+roots = {6.5: "A1", 8.5: "F1", 10.5: "G1", 11: "A1", 12.5: "E1", 15: "A1", 17: "F1", 18: "G1", 19: "E1"}
+for k in range(int((19.75 - DROP) / 0.125)):
     at, step = DROP + k * 0.125, k % 16
     if QUIET <= at < FULL:
         continue
@@ -136,9 +136,9 @@ hit(6.5, ["A3", "C4", "E4", "A4"], 1.2)
 hit(8.5, ["A3", "C4", "F4"])
 hit(11, ["A3", "C4", "E4"])
 hit(12.25, ["B3", "D4", "G4"], low=False)
-# Full screen, and through the machines in it.
+# Full screen, through the machines in it, and out again.
 hit(FULL, ["A2", "A3", "C4", "E4", "A4"], 1.3)
-for at, names in zip(TABS[-4:], [["A3", "C4", "F4"], ["C4", "E4", "A4"], ["B3", "D4", "G4"], ["D4", "G4", "B4"]]):
+for at, names in zip(TABS[-5:], [["A3", "C4", "F4"], ["C4", "E4", "A4"], ["B3", "D4", "G4"], ["D4", "G4", "B4"], ["A3", "E4", "A4"]]):
     hit(at, names, low=False)
 for at in (7.25, 8.0, 9.25):  # off the beat, and quieter
     chord(at, ["A3", "C4", "E4"] if at < 8.5 else ["A3", "C4", "F4"], 0.035, 0.3, 1900, 11)

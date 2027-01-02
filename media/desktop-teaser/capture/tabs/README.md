@@ -31,7 +31,8 @@ Crispy Doom for Windows and `freedoom1.wad`.
 
 What's real is the window, everything in it, and what the machines show. The desktop around the window is
 drawn by `src/launch.js`: a wallpaper from `scene/paper.py`, with the menu bar, the icons and the file cut out
-of the recording. So are going full screen, and the overview there, which the app does the same way.
+of the recording. So are full
+screen and the overview after it, which the app does the same way.
 
 Two more things are staged: the file the Mac drops is answered by `replay.mjs`, and arrives on the Pi
 because `take.sh` copies it there; and the pasted line is printed by `type.py`.

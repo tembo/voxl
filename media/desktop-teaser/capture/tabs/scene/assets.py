@@ -18,7 +18,7 @@ def rounded(im,r):
     m=Image.new('L',(im.width*4,im.height*4),0); ImageDraw.Draw(m).rounded_rectangle((0,0,im.width*4-1,im.height*4-1),r*4,fill=255); im=im.convert('RGBA'); im.putalpha(m.resize(im.size,Image.LANCZOS)); return im
 white(film[8:52,2390:2590]).crop((0,0,184,44)).save(O+'status.png')
 r=white(desk[8:52,2460:2860]); r.crop((270,0,341,44)).save(O+'clock.png')
-for n in ('finder','safari','messages','photos','music'): Image.open(f'ic_{n}.png').crop((11,11,89,89)).save(O+n+'.png')
+for n in ('finder','safari','messages','photos','music','notes'): Image.open(f'ic_{n}.png').crop((11,11,89,89)).save(O+n+'.png')
 Image.open('ic_voxl.png').crop((12,13,89,90)).save(O+'voxl.png')
 g=Image.open('g9.15.png').convert('RGB')
 rounded(g.crop((2604,563,2716,638)),7).save(O+'file.png')
