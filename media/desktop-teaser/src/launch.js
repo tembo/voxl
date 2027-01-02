@@ -115,7 +115,7 @@ function drawStack(c, t) {
   const finish = smooth(part(swift(part(t, at.stack, at.stack + 0.72)), 0.35, 1));
   const lifted = 1 - since(0, 0.2);
   c.save();
-  if (lifted > 0) { c.shadowColor = `rgba(20,20,50,${0.45 * lifted})`; c.shadowBlur = 54 * 2 * zoom; c.shadowOffsetY = 24 * 2 * zoom; }
+  if (lifted > 0) { c.shadowColor = `rgba(18,18,24,${0.45 * lifted})`; c.shadowBlur = 54 * 2 * zoom; c.shadowOffsetY = 24 * 2 * zoom; }
   c.fillStyle = '#000';
   c.fill(shape);
   c.restore();
@@ -170,14 +170,14 @@ const menu = once((c) => {
   mark(pictures.clock, screen.w - 18 - pictures.clock.naturalWidth / 2);
   mark(pictures.status, screen.w - 18 - pictures.clock.naturalWidth / 2 - 12 - pictures.status.naturalWidth / 2);
   c.globalCompositeOperation = 'source-in';
-  c.fillStyle = 'rgba(255,255,255,.97)';
+  c.fillStyle = 'rgba(0,0,0,.85)';
   c.fillRect(0, 0, screen.w, screen.h);
 });
 const dock = once((c) => {
   const size = 48, gap = 11, pad = 8, w = names.length * size + (names.length - 1) * gap + 2 * pad, h = size + 2 * pad;
   const r = { x: (screen.w - w) / 2, y: screen.h - 8 - h, w, h }, shape = round(r, 22);
   c.save();
-  c.shadowColor = 'rgba(60,20,10,.22)'; c.shadowBlur = 26 * 2 * zoom; c.shadowOffsetY = 8 * 2 * zoom;
+  c.shadowColor = 'rgba(18,18,24,.16)'; c.shadowBlur = 26 * 2 * zoom; c.shadowOffsetY = 8 * 2 * zoom;
   c.fillStyle = '#fff'; c.fill(shape);
   c.restore();
   c.save();
@@ -206,7 +206,7 @@ const dock = once((c) => {
 });
 /** The Mac's own shadow under the window in front. */
 const shadow = once((c) => {
-  for (const [blur, y, color] of [[54, 24, 'rgba(20,20,50,.45)'], [11, 3, 'rgba(20,20,50,.22)']]) {
+  for (const [blur, y, color] of [[54, 24, 'rgba(18,18,24,.45)'], [11, 3, 'rgba(18,18,24,.22)']]) {
     c.shadowColor = color; c.shadowBlur = blur * 2 * zoom; c.shadowOffsetY = y * 2 * zoom;
     c.fillStyle = '#000'; c.fill(round(win, app.radius * big));
   }
@@ -225,8 +225,8 @@ function dragged(t) {
 function drawFile(c, selected) {
   if (selected) {
     const box = round({ x: file.x - 7, y: file.y - 17.5, w: 70, h: 70 }, 7);
-    c.fillStyle = 'rgba(0,0,0,.16)'; c.fill(box);
-    c.strokeStyle = 'rgba(255,255,255,.32)'; c.lineWidth = 1.5; c.stroke(box);
+    c.fillStyle = 'rgba(0,0,0,.10)'; c.fill(box);
+    c.strokeStyle = 'rgba(0,0,0,.10)'; c.lineWidth = 1; c.stroke(box);
   }
   drawThumb(c, file.x, file.y, selected);
 }
@@ -235,9 +235,8 @@ function drawThumb(c, x, y, selected) {
   c.shadowColor = 'rgba(0,0,0,.28)'; c.shadowBlur = 4 * 2 * zoom; c.shadowOffsetY = 1.5 * 2 * zoom;
   c.drawImage(pictures.file, x, y, file.w, file.h);
   c.restore();
-  const p = selected ? pictures['label-selected'] : pictures.label;
+  const p = selected ? pictures['label-selected'] : darkLabel;
   c.save();
-  if (!selected) { c.shadowColor = 'rgba(0,0,0,.55)'; c.shadowBlur = 3 * 2 * zoom; c.shadowOffsetY = 0.5 * 2 * zoom; }
   c.drawImage(p, x + file.w / 2 - 30.5, y + 56.5, 61, 16.5);
   c.restore();
 }
@@ -274,7 +273,7 @@ function drawWindow(c, t, p) {
   if (p === 0) shadow(c);
   else {
     c.save();
-    c.shadowColor = `rgba(20,20,50,${0.45 * m})`; c.shadowBlur = 54 * 2 * zoom; c.shadowOffsetY = 24 * 2 * zoom;
+    c.shadowColor = `rgba(18,18,24,${0.45 * m})`; c.shadowBlur = 54 * 2 * zoom; c.shadowOffsetY = 24 * 2 * zoom;
     c.fillStyle = '#000'; c.fill(shape);
     c.restore();
   }
@@ -311,6 +310,15 @@ function drawDesk(c, selected, away = 0) {
   c.save(); c.translate(0, -34 * away); menu(c); c.restore();
   c.save(); c.translate(0, 96 * away); dock(c); c.restore();
 }
+/** The file's name, dark as the wallpaper is light. */
+const darkLabel = (() => {
+  const p = pictures.label, k = new OffscreenCanvas(p.naturalWidth, p.naturalHeight), l = k.getContext('2d');
+  l.drawImage(p, 0, 0);
+  l.globalCompositeOperation = 'source-in';
+  l.fillStyle = 'rgba(0,0,0,.85)';
+  l.fillRect(0, 0, k.width, k.height);
+  return k;
+})();
 const empty = once((c) => drawDesk(c, false));
 function drawMac(c, t) {
   const full = swift(part(t, at.full, at.full + 0.6)) - swift(part(t, at.leave, at.leave + 0.6)), drag = t < 10 ? dragged(t) : undefined;
